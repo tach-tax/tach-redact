@@ -1,0 +1,108 @@
+{
+  "name": "@tach-tax/redact",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Local-only PDF PII redaction core (browser-safe ESM), Web Worker adapters, and headless Node CLI for U.S. tax forms.",
+  "homepage": "https://tach.tax/redact",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tach-tax/tach-redact.git"
+  },
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "bin": {
+    "tach-redact": "./dist/cli/bin.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/core/index.d.ts",
+      "default": "./dist/core/index.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "default": "./dist/core/index.js"
+    },
+    "./browser": {
+      "types": "./dist/browser/index.d.ts",
+      "default": "./dist/browser/index.js"
+    },
+    "./worker": {
+      "types": "./dist/browser/workerEntry.d.ts",
+      "default": "./dist/browser/workerEntry.js"
+    },
+    "./types": {
+      "types": "./dist/core/types.d.ts",
+      "default": "./dist/core/types.js"
+    },
+    "./protocol": {
+      "types": "./dist/core/workerProtocol.d.ts",
+      "default": "./dist/core/workerProtocol.js"
+    },
+    "./cli": {
+      "browser": null,
+      "worker": null,
+      "workerd": null,
+      "node": {
+        "types": "./dist/cli/index.d.ts",
+        "import": "./dist/cli/index.js"
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "onnxruntime-web": "1.31.1",
+    "pdf-lib": "1.17.1",
+    "pdfjs-dist": "6.3.289",
+    "tesseract.js-core": "7.0.0"
+  },
+  "peerDependencies": {
+    "@napi-rs/canvas": "^1.0.13",
+    "onnxruntime-node": "^1.31.1"
+  },
+  "peerDependenciesMeta": {
+    "@napi-rs/canvas": {
+      "optional": true
+    },
+    "onnxruntime-node": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": "1.2.1",
+    "@types/node": "22.20.4",
+    "onnxruntime-node": "1.31.1",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "bugs": {
+    "url": "https://github.com/tach-tax/tach-redact/issues"
+  },
+  "keywords": [
+    "pdf",
+    "redaction",
+    "pii",
+    "tax",
+    "w-2",
+    "1099",
+    "privacy",
+    "ocr",
+    "onnx"
+  ]
+}

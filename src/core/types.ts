@@ -1,0 +1,257 @@
+/**
+ * Runtime-neutral domain types and adapter interfaces for Tach PDF redaction.
+ * All bounding boxes use top-left origin in PDF points (1 pt = 1/72 in):
+ *   x: left edge (0 .. pageWidth)
+ *   y: top edge (0 .. pageHeight)
+ *   w: width >= 0
+ *   h: height >= 0
+ */
+
+export type RedactionCategory =
+  | 'SSN'
+  | 'ITIN'
+  | 'NAME'
+  | 'STREET_ADDRESS'
+  | 'DOB'
+  | 'ACCOUNT_NUMBER'
+  | 'EIN'
+  | 'EMAIL'
+  | 'PHONE';
+
+export const REDACTION_CATEGORIES: readonly RedactionCategory[] = [
+  'SSN',
+  'ITIN',
+  'NAME',
+  'STREET_ADDRESS',
+  'DOB',
+  'ACCOUNT_NUMBER',
+  'EIN',
+  'EMAIL',
+  'PHONE',
+] as const;
+
+export type RedactionSource =
+  | 'pattern'
+  | 'spatial'
+  | 'ner'
+  | 'propagation'
+  | 'header_repeat'
+  | 'manual';
+
+export type OcrMode = 'auto' | 'always' | 'never';
+
+export type RotationDegrees = 0 | 90 | 180 | 270;
+
+export type ProtectedKind =
+  | 'DOLLAR'
+  | 'SHARE_COUNT'
+  | 'PERCENTAGE'
+  | 'TRADE_DATE'
+  | 'TAX_YEAR'
+  | 'US_STATE'
+  | 'COUNTRY'
+  | 'CUSIP'
+  | 'ISIN'
+  | 'TICKER'
+  | 'W2_CODE'
+  | 'FORM_8949_CODE'
+  | 'IRS_FORM_LABEL'
+  | 'FINANCIAL_INSTITUTION';
+
+export interface BBox {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
+export interface PageToken {
+  readonly str: string;
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly fontSize: number;
+  readonly page: number;
+  readonly tokenIndex: number;
+  readonly widgetRect?: BBox;
+  readonly widgetCategory?: 'SSN' | 'COMB9';
+  readonly isSubSpanSplit?: boolean;
+}
+
+export interface PageData {
+  readonly pageIndex: number;
+  readonly width: number;
+  readonly height: number;
+  readonly tokens: readonly PageToken[];
+  readonly rawCharCount: number;
+  readonly isImageOnly: boolean;
+  readonly ocrUsed: boolean;
+  /** Clockwise degrees applied to the source raster to make OCR tokens upright (0/90/180/270). */
+  readonly ocrRotationDeg?: RotationDegrees;
+  readonly hasRasterImages?: boolean;
+  readonly rasterImageCoverage?: number;
+  readonly hasOpaqueAnnotations?: boolean;
+  /** Single full-page unrotated raster image with zero text/opaque annotations (shared OCR + Burn choice). */
+  readonly useNativeRaster?: boolean;
+}
+
+export interface ProtectedSpan {
+  readonly page: number;
+  readonly kind: ProtectedKind;
+  readonly bbox: BBox;
+  readonly tokenIndices: readonly number[];
+  readonly label: string;
+}
+
+export interface RedactionSpan {
+  readonly id: string;
+  readonly page: number;
+  readonly category: RedactionCategory;
+  readonly bbox: BBox;
+  readonly confidence: number;
+  readonly source: RedactionSource;
+  readonly tokenIndices: readonly number[];
+  readonly anchorLabel?: string;
+  /** Internal only for propagation and in-memory self-audit; never serialized in RedactionReport. */
+  readonly value?: string;
+}
+
+/** Zero-PII public box included in RedactionReport and CLI JSON output. */
+export interface PublicRedactionBox {
+  readonly id: string;
+  readonly page: number;
+  readonly category: RedactionCategory;
+  readonly bbox: BBox;
+  readonly normalizedBBox: BBox;
+  readonly confidence: number;
+  readonly source: RedactionSource;
+}
+
+export interface SelfAuditResult {
+  readonly passed: boolean;
+  readonly leakedValueCount: number;
+  readonly leakedBytesCount: number;
+  readonly residualPatternCount: number;
+  readonly metadataClean: boolean;
+  readonly structuralClean: boolean;
+  readonly protectedTokensInput: number;
+  readonly protectedTokensPreserved: number;
+  readonly visualBarsVerified: boolean;
+  readonly issues: readonly string[];
+}
+
+export interface RedactionReport {
+  readonly pageCount: number;
+  readonly ocrPages: readonly number[];
+  readonly imageOnlyUnscannedPages: readonly number[];
+  readonly nerUsed: boolean;
+  readonly nerStatus?: 'loaded' | 'disabled' | 'unavailable';
+  readonly redactEin: boolean;
+  readonly formTypesDetected: readonly string[];
+  readonly countsByCategory: Readonly<Record<RedactionCategory, number>>;
+  readonly totalRedactions: number;
+  readonly boxes: readonly PublicRedactionBox[];
+  readonly protectedTokenCount: number;
+  readonly rejectedProtectedCount?: number;
+  readonly droppedHiddenTokenCount: number;
+  readonly selfAudit: SelfAuditResult;
+  readonly warnings: readonly string[];
+}
+
+export interface RedactOptions {
+  readonly redactEin?: boolean;
+  readonly ocrMode?: OcrMode;
+  readonly enableNer?: boolean;
+  readonly checkInk?: boolean;
+  readonly manualBoxes?: readonly RedactionSpan[];
+}
+
+export interface RedactResult {
+  readonly pdfBytes: Uint8Array;
+  readonly redactedText: string;
+  readonly pageTexts: readonly string[];
+  readonly report: RedactionReport;
+}
+
+export interface RenderedPageImage {
+  readonly width: number;
+  readonly height: number;
+  readonly dpi: number;
+  readonly pngBytes: Uint8Array;
+}
+
+/** Pixel-surface abstraction implemented by OffscreenCanvas/HTMLCanvas in browser or @napi-rs/canvas in Node. */
+export interface CanvasSurface {
+  readonly width: number;
+  readonly height: number;
+  sampleInkRatio(px: number, py: number, pw: number, ph: number): number;
+  drawRedactionBar(px: number, py: number, pw: number, ph: number, label: string): void;
+  rotateInPlace?(angleDeg: number): void;
+  toJpegBytes(quality: number): Promise<Uint8Array>;
+  toPngBytes(): Promise<Uint8Array>;
+}
+
+export interface CanvasAdapter {
+  createSurface(width: number, height: number): CanvasSurface;
+}
+
+export interface PdfExtractorAdapter {
+  extractPages(pdfBytes: Uint8Array): Promise<readonly PageData[]>;
+  renderPageToSurface(
+    pdfBytes: Uint8Array,
+    pageIndex: number,
+    dpi: number,
+    maxDimensionPx: number,
+    canvasAdapter: CanvasAdapter,
+    preferNativeRaster?: boolean,
+  ): Promise<{ readonly surface: CanvasSurface; readonly scale: number; readonly scaleX?: number; readonly scaleY?: number; readonly pageWidth: number; readonly pageHeight: number }>;
+}
+
+export interface OcrWordBox {
+  readonly text: string;
+  readonly x0: number;
+  readonly y0: number;
+  readonly x1: number;
+  readonly y1: number;
+  readonly confidence: number;
+}
+
+export interface OcrRecognitionResult {
+  readonly words: readonly OcrWordBox[];
+  readonly rotationDeg: RotationDegrees;
+  readonly uprightWidth: number;
+  readonly uprightHeight: number;
+}
+
+export interface OcrAdapter {
+  recognizePage(
+    imageBytes: Uint8Array,
+    imageWidth: number,
+    imageHeight: number,
+  ): Promise<readonly OcrWordBox[] | OcrRecognitionResult>;
+}
+
+export interface OnnxNerInput {
+  readonly inputIds: BigInt64Array;
+  readonly attentionMask: BigInt64Array;
+  readonly seqLen: number;
+}
+
+export interface OnnxNerOutput {
+  readonly logits: Float32Array;
+  readonly seqLen: number;
+  readonly numLabels: number;
+}
+
+export interface OnnxNerAdapter {
+  readonly tokenizerJson: string;
+  run(input: OnnxNerInput): Promise<OnnxNerOutput>;
+}
+
+export interface PipelineAdapters {
+  readonly pdf: PdfExtractorAdapter;
+  readonly canvas: CanvasAdapter;
+  readonly ocr?: OcrAdapter;
+  readonly ner?: OnnxNerAdapter;
+}
