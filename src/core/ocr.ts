@@ -34,17 +34,22 @@ function hasGarbledText(page: PageData): boolean {
   return totalChars > 0 && garbledChars / totalChars >= 0.25;
 }
 
-export function shouldRunOcrOnPage(page: PageData, mode: OcrMode): boolean {
-  if (mode === 'never') return false;
-  if (mode === 'always') return true;
+function pageRequiresAutoOcr(page: PageData): boolean {
   return (
     page.rawCharCount < OCR_AUTO_MIN_CHARS ||
     page.isImageOnly ||
     (page.rasterImageCoverage ?? 0) >= OCR_IMAGE_COVERAGE_THRESHOLD ||
     (page.hasRasterImages === true && page.rawCharCount < OCR_MIXED_IMAGE_MAX_CHARS) ||
     page.hasOpaqueAnnotations === true ||
+    page.hasVectorOutlinedText === true ||
     hasGarbledText(page)
   );
+}
+
+export function shouldRunOcrOnPage(page: PageData, mode: OcrMode): boolean {
+  if (mode === 'never') return false;
+  if (mode === 'always') return true;
+  return pageRequiresAutoOcr(page);
 }
 
 function normalizeOcrOutput(
@@ -97,19 +102,17 @@ export async function enrichPagesWithOcr(
   const warnings: string[] = [];
 
   for (const page of pages) {
-    const appearsImageOnly =
-      page.rawCharCount < OCR_AUTO_MIN_CHARS ||
-      page.isImageOnly ||
-      (page.rasterImageCoverage ?? 0) >= OCR_IMAGE_COVERAGE_THRESHOLD ||
-      (page.hasRasterImages === true && page.rawCharCount < OCR_MIXED_IMAGE_MAX_CHARS) ||
-      page.hasOpaqueAnnotations === true ||
-      hasGarbledText(page);
+    const appearsVisualOnly = pageRequiresAutoOcr(page);
     const needsOcr = shouldRunOcrOnPage(page, ocrMode);
     if (!needsOcr) {
-      if (ocrMode === 'never' && appearsImageOnly) {
+      if (ocrMode === 'never' && appearsVisualOnly) {
         imageOnlyUnscannedPages.push(page.pageIndex);
+        const reason =
+          page.hasVectorOutlinedText === true
+            ? 'contains vector-outlined text'
+            : `appears image-only (${page.rawCharCount} selectable characters)`;
         warnings.push(
-          `Page ${page.pageIndex + 1} appears image-only (${page.rawCharCount} selectable characters) and OCR is disabled (--ocr never); manual review required.`,
+          `Page ${page.pageIndex + 1} ${reason} and OCR is disabled (--ocr never); manual review required.`,
         );
       }
       enriched.push(page);
@@ -119,13 +122,14 @@ export async function enrichPagesWithOcr(
     if (ocrAdapter === undefined) {
       imageOnlyUnscannedPages.push(page.pageIndex);
       warnings.push(
-        `Page ${page.pageIndex + 1} has ${page.rawCharCount} selectable characters and no OCR adapter is enabled; manual review required.`,
+        `Page ${page.pageIndex + 1} requires OCR (${page.rawCharCount} selectable characters) and no OCR adapter is enabled; manual review required.`,
       );
       enriched.push({ ...page, isImageOnly: true, ocrUsed: false });
       continue;
     }
 
-    const isPureRasterScan = page.tokens.length === 0 && page.hasOpaqueAnnotations !== true;
+    const isPureRasterScan =
+      page.tokens.length === 0 && page.hasOpaqueAnnotations !== true && page.hasVectorOutlinedText !== true;
     const useNativeRaster = page.useNativeRaster === true && isPureRasterScan;
     const rendered = await pdfAdapter.renderPageToSurface(
       pdfBytes,
@@ -189,12 +193,21 @@ export async function enrichPagesWithOcr(
       for (const ot of ocrTokens) {
         const oBox = bboxFromToken(ot);
         const oNorm = normText(ot.str);
-        // Drop an OCR token only when an overlapping text-layer token has the same normalized text.
+        // Drop an OCR token when an overlapping text-layer token has the same normalized text,
+        // allowing moderate horizontal drift on proportional-font sub-span splits on the same visual line.
         const overlapsSameText = existingEntries.some((e) => {
-          if (!bboxIntersects(oBox, e.box, 3)) return false;
-          if (oNorm.length === 0) return true;
-          if (e.norm === oNorm) return true;
-          return oNorm.length >= 3 && e.norm.length >= 3 && (e.norm.includes(oNorm) || oNorm.includes(e.norm));
+          const sameLineY = oBox.y < e.box.y + e.box.h + 3 && oBox.y + oBox.h + 3 > e.box.y;
+          if (!sameLineY) return false;
+          if (bboxIntersects(oBox, e.box, 3)) {
+            if (oNorm.length === 0) return true;
+            if (e.norm === oNorm) return true;
+            return oNorm.length >= 3 && e.norm.length >= 3 && (e.norm.includes(oNorm) || oNorm.includes(e.norm));
+          }
+          if (oNorm.length > 0 && e.norm === oNorm) {
+            const xPad = Math.max(18, Math.min(36, oBox.w + 14));
+            return oBox.x < e.box.x + e.box.w + xPad && oBox.x + oBox.w + xPad > e.box.x;
+          }
+          return false;
         });
         if (overlapsSameText) continue;
         tokens.push({ ...ot, tokenIndex });
@@ -229,6 +242,7 @@ export async function enrichPagesWithOcr(
       ...(page.hasRasterImages !== undefined ? { hasRasterImages: page.hasRasterImages } : {}),
       ...(page.rasterImageCoverage !== undefined ? { rasterImageCoverage: page.rasterImageCoverage } : {}),
       ...(page.hasOpaqueAnnotations !== undefined ? { hasOpaqueAnnotations: page.hasOpaqueAnnotations } : {}),
+      ...(page.hasVectorOutlinedText !== undefined ? { hasVectorOutlinedText: page.hasVectorOutlinedText } : {}),
       ...(page.useNativeRaster !== undefined ? { useNativeRaster: page.useNativeRaster } : {}),
     });
   }

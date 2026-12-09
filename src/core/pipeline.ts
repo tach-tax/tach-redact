@@ -60,7 +60,24 @@ function deduplicateSpans(spans: readonly RedactionSpan[]): RedactionSpan[] {
       }
       return false;
     });
-    if (!dup) kept.push(cand);
+    if (dup) continue;
+    if (cand.tokenIndices.length > 0) {
+      const candSet = new Set(cand.tokenIndices);
+      for (let i = kept.length - 1; i >= 0; i -= 1) {
+        const existing = kept[i];
+        if (
+          existing !== undefined &&
+          existing.page === cand.page &&
+          existing.category === cand.category &&
+          existing.tokenIndices.length > 0 &&
+          existing.tokenIndices.length < cand.tokenIndices.length &&
+          existing.tokenIndices.every((idx) => candSet.has(idx))
+        ) {
+          kept.splice(i, 1);
+        }
+      }
+    }
+    kept.push(cand);
   }
   kept.sort((a, b) => (a.page !== b.page ? a.page - b.page : a.bbox.y - b.bbox.y || a.bbox.x - b.bbox.x));
   return kept;

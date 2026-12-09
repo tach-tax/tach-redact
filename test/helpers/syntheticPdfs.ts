@@ -235,3 +235,163 @@ export async function createSyntheticScannedW2Pdf(): Promise<Uint8Array> {
   page.drawImage(pngImg, { x: 0, y: 0, width: 612, height: 792 });
   return doc.save();
 }
+
+const OUTLINE_STROKES: Readonly<Record<string, readonly (readonly (readonly [number, number])[])[]>> = {
+  '0': [[[2, 2], [8, 2], [8, 12], [2, 12], [2, 2]]],
+  '1': [[[3, 3], [5, 1], [5, 13]], [[2, 13], [8, 13]]],
+  '2': [[[2, 3], [3, 1], [7, 1], [8, 3], [8, 6], [2, 13], [8, 13]]],
+  '3': [[[2, 2], [7, 2], [8, 4], [8, 6], [4, 7], [8, 8], [8, 11], [7, 13], [2, 13]]],
+  '4': [[[7, 13], [7, 1], [2, 9], [9, 9]]],
+  '5': [[[8, 2], [2, 2], [2, 7], [7, 7], [8, 9], [8, 11], [7, 13], [2, 13]]],
+  '6': [[[8, 2], [3, 2], [2, 5], [2, 11], [3, 13], [7, 13], [8, 11], [8, 8], [7, 7], [2, 7]]],
+  '7': [[[2, 2], [8, 2], [4, 13]]],
+  '8': [[[2.5, 4], [3.5, 1.5], [6.5, 1.5], [7.5, 4], [6.5, 6.8], [3.5, 6.8], [2.5, 4]], [[3.5, 6.8], [2, 10], [3.5, 13], [6.5, 13], [8, 10], [6.5, 6.8]]],
+  '9': [[[8, 7], [3, 7], [2, 5], [2, 3], [3, 2], [7, 2], [8, 3], [8, 11], [7, 13], [2, 13]]],
+  'A': [[[1, 13], [5, 1], [9, 13]], [[2.5, 9], [7.5, 9]]],
+  'B': [[[2, 1], [2, 13], [7, 13], [8, 11], [8, 8], [7, 7], [2, 7]], [[2, 1], [6.5, 1], [7.5, 3], [7.5, 5.5], [6.5, 7]]],
+  'C': [[[8, 3], [7, 1], [3, 1], [2, 3], [2, 11], [3, 13], [7, 13], [8, 11]]],
+  'D': [[[2, 1], [2, 13], [6, 13], [8, 11], [8, 3], [6, 1], [2, 1]]],
+  'E': [[[8, 1], [2, 1], [2, 13], [8, 13]], [[2, 7], [7, 7]]],
+  'F': [[[8, 1], [2, 1], [2, 13]], [[2, 7], [7, 7]]],
+  'G': [[[8, 3], [7, 1], [3, 1], [2, 3], [2, 11], [3, 13], [7, 13], [8, 11], [8, 8], [5, 8]]],
+  'H': [[[2, 1], [2, 13]], [[8, 1], [8, 13]], [[2, 7], [8, 7]]],
+  'I': [[[3, 1], [7, 1]], [[5, 1], [5, 13]], [[3, 13], [7, 13]]],
+  'J': [[[3, 1], [8, 1]], [[6, 1], [6, 11], [5, 13], [3, 13], [2, 11]]],
+  'K': [[[2, 1], [2, 13]], [[8, 1], [2, 7], [8, 13]]],
+  'L': [[[2, 1], [2, 13], [8, 13]]],
+  'M': [[[1.5, 13], [1.5, 1], [5, 8], [8.5, 1], [8.5, 13]]],
+  'N': [[[2, 13], [2, 1], [8, 13], [8, 1]]],
+  'O': [[[3, 1], [7, 1], [8, 3], [8, 11], [7, 13], [3, 13], [2, 11], [2, 3], [3, 1]]],
+  'P': [[[2, 13], [2, 1], [7, 1], [8, 3], [8, 6], [7, 7], [2, 7]]],
+  'Q': [[[3, 1], [7, 1], [8, 3], [8, 11], [7, 13], [3, 13], [2, 11], [2, 3], [3, 1]], [[6, 10], [9, 13]]],
+  'R': [[[2, 13], [2, 1], [7, 1], [8, 3], [8, 6], [7, 7], [2, 7]], [[5.5, 7], [8.5, 13]]],
+  'S': [[[8, 3], [7, 1], [3, 1], [2, 3], [2, 5.5], [3, 7], [7, 7.5], [8, 9], [8, 11], [7, 13], [3, 13], [2, 11]]],
+  'T': [[[1.5, 1], [8.5, 1]], [[5, 1], [5, 13]]],
+  'U': [[[2, 1], [2, 11], [3, 13], [7, 13], [8, 11], [8, 1]]],
+  'V': [[[1.5, 1], [5, 13], [8.5, 1]]],
+  'W': [[[1, 1], [3, 13], [5, 6], [7, 13], [9, 1]]],
+  'X': [[[2, 1], [8, 13]], [[8, 1], [2, 13]]],
+  'Y': [[[1.5, 1], [5, 7], [8.5, 1]], [[5, 7], [5, 13]]],
+  'Z': [[[2, 1], [8, 1], [2, 13], [8, 13]]],
+  '-': [[[2, 7], [8, 7]]],
+  '.': [[[4.5, 11.5], [5.5, 11.5], [5.5, 13], [4.5, 13], [4.5, 11.5]]],
+  ',': [[[5, 11.5], [5.5, 12.5], [4, 14.5]]],
+  ':': [[[4.5, 4.5], [5.5, 4.5]], [[4.5, 11.5], [5.5, 11.5]]],
+};
+
+function capsuleSvgPath(x1: number, y1: number, x2: number, y2: number, r = 0.85): string {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = Math.hypot(dx, dy) || 0.001;
+  const ux = dx / len;
+  const uy = dy / len;
+  const nx = -uy * r;
+  const ny = ux * r;
+  const ex = ux * r * 0.9;
+  const ey = uy * r * 0.9;
+  const p1x = x1 + nx;
+  const p1y = y1 + ny;
+  const p2x = x2 + nx;
+  const p2y = y2 + ny;
+  const p3x = x2 - nx;
+  const p3y = y2 - ny;
+  const p4x = x1 - nx;
+  const p4y = y1 - ny;
+  return (
+    `M ${p1x.toFixed(2)} ${p1y.toFixed(2)} ` +
+    `L ${p2x.toFixed(2)} ${p2y.toFixed(2)} ` +
+    `C ${(p2x + ex).toFixed(2)} ${(p2y + ey).toFixed(2)} ${(p3x + ex).toFixed(2)} ${(p3y + ey).toFixed(2)} ${p3x.toFixed(2)} ${p3y.toFixed(2)} ` +
+    `L ${p4x.toFixed(2)} ${p4y.toFixed(2)} ` +
+    `C ${(p4x - ex).toFixed(2)} ${(p4y - ey).toFixed(2)} ${(p1x - ex).toFixed(2)} ${(p1y - ey).toFixed(2)} ${p1x.toFixed(2)} ${p1y.toFixed(2)} Z`
+  );
+}
+
+/**
+ * Generates a synthetic vector-outlined W-2 PDF with 0 raster images, 1,100+ chars of digital
+ * header/footer boilerplate text, and all W-2 form content drawn as filled cubic-Bezier vector paths.
+ */
+export async function createSyntheticVectorOutlinedW2Pdf(): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([612, 792]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+
+  // Digital header banner + footer copyright text (>1,000 selectable chars, zero PII in text layer)
+  for (let i = 0; i < 8; i += 1) {
+    page.drawText(
+      'Notice: This electronic statement banner contains standard informational instructions and no taxpayer figures.',
+      { x: 36, y: 774 - i * 11, size: 8, font, color: rgb(0, 0, 0) },
+    );
+  }
+  for (let i = 0; i < 6; i += 1) {
+    page.drawText(
+      'Footer disclaimer: General tax reference copy only. Consult official IRS Form W-2 instructions for filing rules.',
+      { x: 36, y: 84 - i * 11, size: 8, font, color: rgb(0, 0, 0) },
+    );
+  }
+
+  const drawOutlined = (text: string, x: number, yFromTop: number, fontSize: number): void => {
+    const scale = fontSize / 14;
+    let cx = x;
+    for (const ch of text.toUpperCase()) {
+      const strokes = OUTLINE_STROKES[ch];
+      if (strokes !== undefined) {
+        const parts: string[] = [];
+        for (const poly of strokes) {
+          for (let i = 0; i < poly.length - 1; i += 1) {
+            const p0 = poly[i];
+            const p1 = poly[i + 1];
+            if (p0 !== undefined && p1 !== undefined) {
+              parts.push(capsuleSvgPath(p0[0], p0[1], p1[0], p1[1], 0.85));
+            }
+          }
+        }
+        page.drawSvgPath(parts.join(' '), { x: cx, y: 792 - yFromTop, scale, color: rgb(0, 0, 0) });
+      }
+      cx += (ch === ' ' ? 7 : 11.5) * scale;
+    }
+  };
+
+  drawOutlined('FORM W-2 WAGE AND TAX STATEMENT 2025', 40, 180, 14);
+  drawOutlined('EMPLOYEE SSA NUMBER', 40, 224, 10);
+  drawOutlined('XXX-XX-1234', 40, 246, 13);
+  drawOutlined('EMPLOYEE NAME AND ADDRESS', 40, 290, 10);
+  drawOutlined('JORDAN SMITH', 40, 312, 13);
+  drawOutlined('1234 S MAPLE ST', 40, 334, 13);
+  drawOutlined('ANYWHERE, CA 94105', 40, 356, 13);
+  drawOutlined('BOX 1 WAGES: 94,200.00', 40, 404, 13);
+  drawOutlined('BOX 2 FEDERAL TAX: 15,300.00', 40, 430, 13);
+  drawOutlined('BOX 15 STATE: CA', 40, 456, 13);
+
+  return doc.save();
+}
+
+/**
+ * Generates a normal digital W-2 PDF with heavy stroked table grid lines and shaded rectangles
+ * (~140 vector grid lines/boxes, zero outlined glyphs) to verify OCR does NOT spuriously trigger.
+ */
+export async function createSyntheticGridLinesW2Pdf(): Promise<Uint8Array> {
+  const bytes = await createSyntheticW2Pdf();
+  const doc = await PDFDocument.load(bytes);
+  const page = doc.getPage(0);
+
+  // Add 100 stroked grid lines + 40 filled shaded header/box rectangles
+  for (let i = 0; i < 50; i += 1) {
+    const y = 60 + i * 14;
+    page.drawLine({ start: { x: 32, y }, end: { x: 580, y }, thickness: 0.6, color: rgb(0.2, 0.2, 0.2) });
+  }
+  for (let i = 0; i < 50; i += 1) {
+    const x = 32 + i * 11;
+    page.drawLine({ start: { x, y: 60 }, end: { x, y: 740 }, thickness: 0.5, color: rgb(0.3, 0.3, 0.3) });
+  }
+  for (let i = 0; i < 40; i += 1) {
+    page.drawRectangle({
+      x: 34 + (i % 5) * 108,
+      y: 70 + Math.floor(i / 5) * 80,
+      width: 100,
+      height: 12,
+      color: rgb(0.92, 0.92, 0.95),
+    });
+  }
+
+  return doc.save();
+}

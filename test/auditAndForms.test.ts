@@ -1,5 +1,6 @@
 import { enrichPagesWithOcr } from "../src/core/ocr.ts";
 import { isSsnFieldName } from "../src/core/annotations.ts";
+import { mergeSparseOcrWords } from "../src/core/tesseractTsv.ts";
 import { createCanvas } from "@napi-rs/canvas";
 import { NodeCanvasAdapter } from "../src/cli/canvasAdapter.ts";
 import { NodeTesseractOcrAdapter } from "../src/cli/ocrAdapter.ts";
@@ -17,7 +18,11 @@ import { extractAnnotationItems } from '../src/core/annotations.ts';
 import { splitRawTextItemsToWordTokens } from '../src/core/geometry.ts';
 import { detectSpatialSpans, looksLikePersonName } from '../src/core/spatial.ts';
 import type { PageData, PageToken } from '../src/core/types.ts';
-import { createSyntheticScannedW2Pdf } from './helpers/syntheticPdfs.ts';
+import {
+  createSyntheticGridLinesW2Pdf,
+  createSyntheticScannedW2Pdf,
+  createSyntheticVectorOutlinedW2Pdf,
+} from './helpers/syntheticPdfs.ts';
 
 function makeLinePage(lines: readonly string[], pageIndex = 0): PageData {
   const tokens: PageToken[] = [];
@@ -451,5 +456,116 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     expect(isSsnFieldName("bank_routing_number")).toBe(false);
     expect(isSsnFieldName("employer_destination_id")).toBe(false);
     expect(isSsnFieldName("Martin")).toBe(false);
+  });
+
+  it('Vector-outlined W-2 with 1,000+ digital banner/footer chars auto-triggers OCR, scrubs masked SSN/name/street, and preserves wages & CA', async () => {
+    const input = await createSyntheticVectorOutlinedW2Pdf();
+    const res = await redactPdfBufferNode(input, { ocrMode: 'auto', enableNer: false });
+
+    expect(res.report.ocrPages).toEqual([0]);
+    expect(res.report.selfAudit.passed).toBe(true);
+    expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
+    expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
+    expect(res.report.countsByCategory.STREET_ADDRESS).toBeGreaterThanOrEqual(1);
+
+    expect(res.redactedText).not.toContain('XXX-XX-1234');
+    expect(res.redactedText).not.toContain('JORDAN');
+    expect(res.redactedText).not.toContain('SMITH');
+    expect(res.redactedText).not.toContain('MAPLE');
+    expect(res.redactedText).toContain('94,200.00');
+    expect(res.redactedText).toContain('15,300.00');
+    expect(res.redactedText).toContain('CA');
+
+    // Verify fail-closed warning & self-audit failure when --ocr never is passed on a vector-outlined PDF
+    const neverRes = await redactPdfBufferNode(input, { ocrMode: 'never', enableNer: false });
+    expect(neverRes.report.imageOnlyUnscannedPages).toEqual([0]);
+    expect(neverRes.report.selfAudit.passed).toBe(false);
+    expect(neverRes.report.warnings.some((w) => /vector-outlined text/i.test(w))).toBe(true);
+  });
+
+  it('mergeSparseOcrWords replaces low-confidence merged cell blobs with PSM 11 sparse words while keeping high-confidence table figures', () => {
+    const primary = [
+      { text: '23500.00', x0: 100, y0: 400, x1: 180, y1: 420, confidence: 94 },
+      { text: 'RKO', x0: 200, y0: 300, x1: 290, y1: 345, confidence: 4 },
+      { text: ';', x0: 210, y0: 298, x1: 214, y1: 306, confidence: 57 },
+    ];
+    const sparse = [
+      { text: '23500', x0: 100, y0: 400, x1: 160, y1: 420, confidence: 90 },
+      { text: "Employee's", x0: 200, y0: 295, x1: 270, y1: 312, confidence: 92 },
+      { text: 'XXX-XX-1234', x0: 205, y0: 320, x1: 295, y1: 342, confidence: 92 },
+    ];
+    const merged = mergeSparseOcrWords(primary, sparse);
+    const texts = merged.map((w) => w.text);
+    expect(texts).toContain('23500.00');
+    expect(texts).toContain("Employee's");
+    expect(texts).toContain('XXX-XX-1234');
+    expect(texts).not.toContain('RKO');
+    expect(texts).not.toContain(';');
+    expect(texts).not.toContain('23500');
+  });
+
+  it('Normal digital W-2 with heavy stroked table grid lines & shaded boxes does NOT spuriously trigger OCR', async () => {
+    const input = await createSyntheticGridLinesW2Pdf();
+    const res = await redactPdfBufferNode(input, { ocrMode: 'auto', enableNer: false });
+
+    expect(res.report.ocrPages).toEqual([]);
+    expect(res.report.selfAudit.passed).toBe(true);
+    expect(res.redactedText).not.toContain('900-00-1234');
+    expect(res.redactedText).not.toContain('ALEXANDER');
+    expect(res.redactedText).toContain('$185,400.00');
+  });
+
+  it('Cross-column Box 12c label does not falsely protect street directional S in "1234 S MAPLE ST", and SSA/FED ID anchors match', () => {
+    const tokens: PageToken[] = [
+      { str: 'b', x: 41, y: 100, w: 6, h: 7, fontSize: 7, page: 0, tokenIndex: 0 },
+      { str: "Employer's", x: 52, y: 100, w: 38, h: 7, fontSize: 7, page: 0, tokenIndex: 1 },
+      { str: 'FED', x: 94, y: 100, w: 16, h: 7, fontSize: 7, page: 0, tokenIndex: 2 },
+      { str: 'ID', x: 114, y: 100, w: 10, h: 7, fontSize: 7, page: 0, tokenIndex: 3 },
+      { str: 'number', x: 128, y: 100, w: 26, h: 7, fontSize: 7, page: 0, tokenIndex: 4 },
+      { str: 'a', x: 185, y: 100, w: 6, h: 7, fontSize: 7, page: 0, tokenIndex: 5 },
+      { str: "Employee's", x: 196, y: 100, w: 38, h: 7, fontSize: 7, page: 0, tokenIndex: 6 },
+      { str: 'SSA', x: 238, y: 100, w: 16, h: 7, fontSize: 7, page: 0, tokenIndex: 7 },
+      { str: 'number', x: 258, y: 100, w: 26, h: 7, fontSize: 7, page: 0, tokenIndex: 8 },
+      { str: '12-3456789', x: 55, y: 112, w: 50, h: 8, fontSize: 8, page: 0, tokenIndex: 9 },
+      { str: 'XXX-XX-1234', x: 196, y: 112, w: 58, h: 8, fontSize: 8, page: 0, tokenIndex: 10 },
+      // Right-column Employee Name & Address on same horizontal row as left-column Box 12c
+      { str: '2.', x: 300, y: 200, w: 8, h: 8, fontSize: 8, page: 0, tokenIndex: 11 },
+      { str: 'Employee', x: 312, y: 200, w: 36, h: 8, fontSize: 8, page: 0, tokenIndex: 12 },
+      { str: 'Name', x: 352, y: 200, w: 22, h: 8, fontSize: 8, page: 0, tokenIndex: 13 },
+      { str: 'and', x: 378, y: 200, w: 14, h: 8, fontSize: 8, page: 0, tokenIndex: 14 },
+      { str: 'Address', x: 396, y: 200, w: 30, h: 8, fontSize: 8, page: 0, tokenIndex: 15 },
+      { str: 'JOHN', x: 325, y: 218, w: 26, h: 9, fontSize: 9, page: 0, tokenIndex: 16 },
+      { str: 'SMITH', x: 356, y: 218, w: 30, h: 9, fontSize: 9, page: 0, tokenIndex: 17 },
+      { str: '12c', x: 150, y: 234, w: 14, h: 7, fontSize: 7, page: 0, tokenIndex: 18 },
+      { str: '1234', x: 325, y: 234, w: 20, h: 9, fontSize: 9, page: 0, tokenIndex: 19 },
+      { str: 'S', x: 350, y: 234, w: 7, h: 9, fontSize: 9, page: 0, tokenIndex: 20 },
+      { str: 'MAPLE', x: 362, y: 234, w: 32, h: 9, fontSize: 9, page: 0, tokenIndex: 21 },
+      { str: 'ST', x: 398, y: 234, w: 12, h: 9, fontSize: 9, page: 0, tokenIndex: 22 },
+      // Real Box 12a Code W right next to 12a stays protected!
+      { str: '12a', x: 150, y: 256, w: 14, h: 7, fontSize: 7, page: 0, tokenIndex: 23 },
+      { str: 'W', x: 174, y: 256, w: 9, h: 8, fontSize: 8, page: 0, tokenIndex: 24 },
+      { str: '500.00', x: 210, y: 256, w: 28, h: 8, fontSize: 8, page: 0, tokenIndex: 25 },
+    ];
+    const page: PageData = {
+      pageIndex: 0,
+      width: 792,
+      height: 612,
+      tokens,
+      rawCharCount: tokens.reduce((a, t) => a + t.str.length, 0),
+      isImageOnly: false,
+      ocrUsed: true,
+    };
+    const protectedSpans = detectProtectedSpans(page);
+    // S in "1234 S MAPLE ST" must NOT be tagged W2_CODE; W next to "12a" MUST stay W2_CODE.
+    expect(protectedSpans.some((p) => p.kind === 'W2_CODE' && p.tokenIndices.includes(20))).toBe(false);
+    expect(protectedSpans.some((p) => p.kind === 'W2_CODE' && p.tokenIndices.includes(24))).toBe(true);
+
+    const spatial = detectSpatialSpans(page, { redactEin: false });
+    expect(spatial.some((s) => s.category === 'SSN' && s.value === 'XXX-XX-1234')).toBe(true);
+    const { accepted } = enforceZeroCorruption(spatial, protectedSpans, new Map([[0, tokens]]));
+    // "1234 S MAPLE ST" must stay ONE intact STREET_ADDRESS span (not split around S)
+    const addrSpans = accepted.filter((s) => s.category === 'STREET_ADDRESS');
+    expect(addrSpans.length).toBe(1);
+    expect(addrSpans[0]!.value).toBe('1234 S MAPLE ST');
   });
 });

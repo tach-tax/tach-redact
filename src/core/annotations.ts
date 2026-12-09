@@ -173,6 +173,13 @@ export interface PdfOpsLike {
   readonly paintImageXObject: number;
   readonly paintInlineImageXObject: number;
   readonly paintImageMaskXObject: number;
+  readonly constructPath?: number;
+  readonly fill?: number;
+  readonly eoFill?: number;
+  readonly fillStroke?: number;
+  readonly eoFillStroke?: number;
+  readonly closeFillStroke?: number;
+  readonly closeEOFillStroke?: number;
 }
 
 function mulMatrix(m1: readonly number[], m2: readonly number[]): [number, number, number, number, number, number] {
@@ -266,4 +273,185 @@ export function computeRasterImageCoverage(
   }
 
   return { hasRasterImages, coverage: Math.min(1, maxImageArea / safeArea), isSingleFullPageImage };
+}
+
+const VECTOR_GLYPH_MIN_SUBPATHS_WITH_CURVES = 100;
+const VECTOR_GLYPH_MIN_CURVED_SUBPATHS = 75;
+const VECTOR_GLYPH_MIN_POLYGONAL_SUBPATHS = 220;
+
+export interface VectorOutlinedGlyphStats {
+  readonly glyphSubpaths: number;
+  readonly curvedGlyphSubpaths: number;
+  readonly hasVectorOutlinedText: boolean;
+}
+
+function isNumericBufferLike(val: unknown): val is ArrayLike<number> {
+  return (
+    val !== null &&
+    typeof val === 'object' &&
+    'length' in val &&
+    typeof val.length === 'number' &&
+    (Array.isArray(val) || ArrayBuffer.isView(val))
+  );
+}
+
+/**
+ * Detects vector-outlined text (glyphs converted to filled PDF Bezier/polygonal curves)
+ * outside extracted selectable text boxes so forms like ADP W-2s with a digital banner/footer
+ * still trigger local OCR cleanly without false positives on table grid lines or state logos.
+ */
+export function computeVectorOutlinedGlyphStats(
+  fnArray: readonly number[],
+  argsArray: readonly unknown[],
+  ops: PdfOpsLike,
+  viewportTransform: readonly number[],
+  textBoxes: readonly BBox[],
+): VectorOutlinedGlyphStats {
+  if (ops.constructPath === undefined) {
+    return { glyphSubpaths: 0, curvedGlyphSubpaths: 0, hasVectorOutlinedText: false };
+  }
+
+  const fillOps = new Set<number>();
+  if (ops.fill !== undefined) fillOps.add(ops.fill);
+  if (ops.eoFill !== undefined) fillOps.add(ops.eoFill);
+  if (ops.fillStroke !== undefined) fillOps.add(ops.fillStroke);
+  if (ops.eoFillStroke !== undefined) fillOps.add(ops.eoFillStroke);
+  if (ops.closeFillStroke !== undefined) fillOps.add(ops.closeFillStroke);
+  if (ops.closeEOFillStroke !== undefined) fillOps.add(ops.closeEOFillStroke);
+  if (fillOps.size === 0) {
+    return { glyphSubpaths: 0, curvedGlyphSubpaths: 0, hasVectorOutlinedText: false };
+  }
+
+  let ctm: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
+  const stack: [number, number, number, number, number, number][] = [];
+  let glyphSubpaths = 0;
+  let curvedGlyphSubpaths = 0;
+
+  const finishSubpath = (
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number,
+    lineCount: number,
+    curveCount: number,
+    m: readonly number[],
+  ): void => {
+    if (!Number.isFinite(minX)) return;
+    // Skip simple filled rectangles, table cell shading, underlines, and rules.
+    if (curveCount === 0 && lineCount <= 4) return;
+    const a = m[0] ?? 1;
+    const b = m[1] ?? 0;
+    const c = m[2] ?? 0;
+    const d = m[3] ?? 1;
+    const e = m[4] ?? 0;
+    const f = m[5] ?? 0;
+    const x0 = a * minX + c * minY + e;
+    const x1 = a * maxX + c * minY + e;
+    const x2 = a * minX + c * maxY + e;
+    const x3 = a * maxX + c * maxY + e;
+    const y0 = b * minX + d * minY + f;
+    const y1 = b * maxX + d * minY + f;
+    const y2 = b * minX + d * maxY + f;
+    const y3 = b * maxX + d * maxY + f;
+    const bx = Math.min(x0, x1, x2, x3);
+    const by = Math.min(y0, y1, y2, y3);
+    const bw = Math.max(x0, x1, x2, x3) - bx;
+    const bh = Math.max(y0, y1, y2, y3) - by;
+    if (bw < 0.5 || bw > 32 || bh < 2 || bh > 32) return;
+
+    for (const tb of textBoxes) {
+      if (bx < tb.x + tb.w + 2 && bx + bw > tb.x - 2 && by < tb.y + tb.h + 2 && by + bh > tb.y - 2) {
+        return;
+      }
+    }
+    glyphSubpaths += 1;
+    if (curveCount > 0) curvedGlyphSubpaths += 1;
+  };
+
+  for (let i = 0; i < fnArray.length; i += 1) {
+    const fn = fnArray[i];
+    if (fn === ops.save) {
+      stack.push([...ctm]);
+    } else if (fn === ops.restore) {
+      const prev = stack.pop();
+      if (prev !== undefined) ctm = prev;
+    } else if (fn === ops.transform) {
+      const args = argsArray[i];
+      if (Array.isArray(args) && args.length >= 6 && args.every((n) => typeof n === 'number')) {
+        ctm = mulMatrix(ctm, args);
+      }
+    } else if (fn === ops.constructPath) {
+      const args = argsArray[i];
+      if (!Array.isArray(args) || args.length < 2) continue;
+      const paintOp = args[0];
+      if (typeof paintOp !== 'number' || !fillOps.has(paintOp)) continue;
+      const rawData = args[1];
+      const maybeBuf = Array.isArray(rawData) ? rawData[0] : rawData;
+      if (!isNumericBufferLike(maybeBuf) || maybeBuf.length === 0) continue;
+
+      const m = mulMatrix(viewportTransform, ctm);
+      let minX = Number.POSITIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      let lineCount = 0;
+      let curveCount = 0;
+
+      const addPt = (px: number, py: number): void => {
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      };
+
+      // pdf.js DrawOPS: 0=moveTo(2), 1=lineTo(2), 2=curveTo(6), 3=quadraticCurveTo(4), 4=closePath(0)
+      let j = 0;
+      while (j < maybeBuf.length) {
+        const cmd = maybeBuf[j];
+        j += 1;
+        if (cmd === 0) {
+          finishSubpath(minX, minY, maxX, maxY, lineCount, curveCount, m);
+          minX = Number.POSITIVE_INFINITY;
+          minY = Number.POSITIVE_INFINITY;
+          maxX = Number.NEGATIVE_INFINITY;
+          maxY = Number.NEGATIVE_INFINITY;
+          lineCount = 0;
+          curveCount = 0;
+          if (j + 1 >= maybeBuf.length) break;
+          addPt(maybeBuf[j] ?? 0, maybeBuf[j + 1] ?? 0);
+          j += 2;
+        } else if (cmd === 1) {
+          if (j + 1 >= maybeBuf.length) break;
+          lineCount += 1;
+          addPt(maybeBuf[j] ?? 0, maybeBuf[j + 1] ?? 0);
+          j += 2;
+        } else if (cmd === 2) {
+          if (j + 5 >= maybeBuf.length) break;
+          curveCount += 1;
+          addPt(maybeBuf[j] ?? 0, maybeBuf[j + 1] ?? 0);
+          addPt(maybeBuf[j + 2] ?? 0, maybeBuf[j + 3] ?? 0);
+          addPt(maybeBuf[j + 4] ?? 0, maybeBuf[j + 5] ?? 0);
+          j += 6;
+        } else if (cmd === 3) {
+          if (j + 3 >= maybeBuf.length) break;
+          curveCount += 1;
+          addPt(maybeBuf[j] ?? 0, maybeBuf[j + 1] ?? 0);
+          addPt(maybeBuf[j + 2] ?? 0, maybeBuf[j + 3] ?? 0);
+          j += 4;
+        } else if (cmd === 4) {
+          // closePath consumes 0 coordinates
+        } else {
+          break;
+        }
+      }
+      finishSubpath(minX, minY, maxX, maxY, lineCount, curveCount, m);
+    }
+  }
+
+  const hasVectorOutlinedText =
+    (glyphSubpaths >= VECTOR_GLYPH_MIN_SUBPATHS_WITH_CURVES &&
+      curvedGlyphSubpaths >= VECTOR_GLYPH_MIN_CURVED_SUBPATHS) ||
+    glyphSubpaths >= VECTOR_GLYPH_MIN_POLYGONAL_SUBPATHS;
+
+  return { glyphSubpaths, curvedGlyphSubpaths, hasVectorOutlinedText };
 }

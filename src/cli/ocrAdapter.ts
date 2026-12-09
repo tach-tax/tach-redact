@@ -7,6 +7,7 @@ import { gunzipSync } from 'node:zlib';
 import TesseractCore from 'tesseract.js-core/tesseract-core-simd-lstm.js';
 import {
   EXPECTED_ENG_TRAINEDDATA_SHA256,
+  mergeSparseOcrWords,
   parseTesseractTsvWords,
   scoreOcrWords,
   type TesseractCoreInstance,
@@ -134,9 +135,13 @@ export class NodeTesseractOcrAdapter implements OcrAdapter {
     mod: TesseractCoreInstance,
     api: InstanceType<TesseractCoreInstance['TessBaseAPI']>,
     pngBytes: Uint8Array,
+    psm = 3,
   ): OcrWordBox[] {
     mod.FS.writeFile('/input', pngBytes);
     try {
+      if (typeof api.SetPageSegMode === 'function') {
+        api.SetPageSegMode(psm);
+      }
       const setRc = api.SetImageFile();
       if (typeof setRc === 'number' && setRc !== 0) {
         throw new Error(`Tesseract SetImageFile failed with status code ${setRc}.`);
@@ -157,18 +162,20 @@ export class NodeTesseractOcrAdapter implements OcrAdapter {
     imageHeight: number,
   ): Promise<OcrRecognitionResult> {
     const { mod, api } = await this.ensureInitialized();
-    const words0 = this.recognizePngSync(mod, api, imageBytes);
+    const words0 = this.recognizePngSync(mod, api, imageBytes, 3);
     let best = scoreOcrWords(words0, 0, imageWidth, imageHeight);
+    let bestBytes: Uint8Array = imageBytes;
 
     const looksUpright = best.keywordHits >= 2 && best.goodWordCount >= 10 && best.meanConfidence >= 62;
     if (!looksUpright) {
       const candidateAngles: readonly RotationDegrees[] = [180, 90, 270];
       for (const angle of candidateAngles) {
         const rotated = await rotatePngClockwise(imageBytes, angle);
-        const rotWords = this.recognizePngSync(mod, api, rotated.bytes);
+        const rotWords = this.recognizePngSync(mod, api, rotated.bytes, 3);
         const attempt = scoreOcrWords(rotWords, angle, rotated.width, rotated.height);
         if (attempt.score > best.score) {
           best = attempt;
+          bestBytes = rotated.bytes;
         }
         if (best.keywordHits >= 4 && best.goodWordCount >= 15 && best.meanConfidence >= 65) {
           break;
@@ -176,8 +183,14 @@ export class NodeTesseractOcrAdapter implements OcrAdapter {
       }
     }
 
+    let finalWords = best.words;
+    if (typeof api.SetPageSegMode === 'function') {
+      const sparseWords = this.recognizePngSync(mod, api, bestBytes, 11);
+      finalWords = mergeSparseOcrWords(best.words, sparseWords);
+    }
+
     return {
-      words: best.words,
+      words: finalWords,
       rotationDeg: best.rotationDeg,
       uprightWidth: best.uprightWidth,
       uprightHeight: best.uprightHeight,

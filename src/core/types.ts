@@ -92,6 +92,7 @@ export interface PageData {
   readonly hasRasterImages?: boolean;
   readonly rasterImageCoverage?: number;
   readonly hasOpaqueAnnotations?: boolean;
+  readonly hasVectorOutlinedText?: boolean;
   /** Single full-page unrotated raster image with zero text/opaque annotations (shared OCR + Burn choice). */
   readonly useNativeRaster?: boolean;
 }

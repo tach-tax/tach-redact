@@ -243,12 +243,46 @@ function detectPhraseProtectedSpans(
   }
 }
 
+const BOX12_HINT_RE = /^(?:12[a-d]|code|codes)$/i;
+
+function hasNearbyBox12Hint(
+  tok: PageToken,
+  prevTok: PageToken | undefined,
+  lineTokens: readonly PageToken[],
+): boolean {
+  // Never treat a street directional (e.g. "S" in "1234 S MAPLE ST") as a W-2 Box 12 code.
+  if (prevTok !== undefined && /^\d{1,6}$/.test(prevTok.str.trim()) && /^[NSEW]$/i.test(tok.str.trim())) {
+    return false;
+  }
+  for (let i = 0; i < lineTokens.length; i += 1) {
+    const other = lineTokens[i];
+    if (other === undefined || other.tokenIndex === tok.tokenIndex) continue;
+    const cleanOther = stripEdgePunctuation(other.str);
+    const isDirectHint = BOX12_HINT_RE.test(cleanOther);
+    const nextOther = lineTokens[i + 1];
+    const isBox12Pair =
+      /^box$/i.test(cleanOther) &&
+      nextOther !== undefined &&
+      /^12[a-d]?$/i.test(stripEdgePunctuation(nextOther.str));
+    if (!isDirectHint && !isBox12Pair) continue;
+    const horizDist =
+      other.x + other.w <= tok.x
+        ? tok.x - (other.x + other.w)
+        : tok.x + tok.w <= other.x
+          ? other.x - (tok.x + tok.w)
+          : 0;
+    if (horizDist <= 110) return true;
+  }
+  return false;
+}
+
 function classifySingleTokenProtection(
   tok: PageToken,
   prevTok: PageToken | undefined,
   nextTok: PageToken | undefined,
   lineLower: string,
   isTabularLine: boolean,
+  lineTokens: readonly PageToken[],
 ): ProtectedKind | null {
   const raw = tok.str;
   const clean = stripEdgePunctuation(raw);
@@ -275,7 +309,7 @@ function classifySingleTokenProtection(
     return 'CUSIP';
   }
   if (W2_BOX14_CODES.has(upper)) return 'W2_CODE';
-  if (W2_BOX12_CODES.has(upper) && (lineLower.includes('12a') || lineLower.includes('12b') || lineLower.includes('12c') || lineLower.includes('12d') || lineLower.includes('box 12') || lineLower.includes('code'))) {
+  if (W2_BOX12_CODES.has(upper) && hasNearbyBox12Hint(tok, prevTok, lineTokens)) {
     return 'W2_CODE';
   }
   if (FORM_8949_CODES.has(upper) && (lineLower.includes('8949') || lineLower.includes('wash') || lineLower.includes('code') || isTabularLine)) {
@@ -320,7 +354,7 @@ export function detectProtectedSpans(page: PageData): ProtectedSpan[] {
       if (tok === undefined) continue;
       const prevTok = i > 0 ? line.tokens[i - 1] : undefined;
       const nextTok = i + 1 < line.tokens.length ? line.tokens[i + 1] : undefined;
-      const kind = classifySingleTokenProtection(tok, prevTok, nextTok, lineLower, isTabular);
+      const kind = classifySingleTokenProtection(tok, prevTok, nextTok, lineLower, isTabular, line.tokens);
       if (kind !== null) {
         addProtectedSpan(spans, page.pageIndex, kind, [tok], tok.str);
       }

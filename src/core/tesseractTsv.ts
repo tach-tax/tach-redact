@@ -92,6 +92,44 @@ export function scoreOcrWords(
   return { words, rotationDeg, uprightWidth, uprightHeight, score, goodWordCount, keywordHits, meanConfidence };
 }
 
+function ocrBoxIntersects(a: OcrWordBox, b: OcrWordBox, pad: number): boolean {
+  return a.x0 < b.x1 + pad && a.x1 + pad > b.x0 && a.y0 < b.y1 + pad && a.y1 + pad > b.y0;
+}
+
+/**
+ * Merges a supplemental PSM 11 (sparse text) OCR pass into a primary PSM 3 (auto layout) pass:
+ *  - Preserves high-confidence primary words (dense tables, decimal dollar figures)
+ *  - Replaces low-confidence merged cell blobs (or tiny punctuation speckles) when PSM 11
+ *    produces a substantially higher-confidence word in the same region
+ *  - Appends reliable PSM 11 words that do not overlap any kept primary word
+ */
+export function mergeSparseOcrWords(
+  primaryWords: readonly OcrWordBox[],
+  sparseWords: readonly OcrWordBox[],
+): OcrWordBox[] {
+  const keptPrimary = primaryWords.filter((p) => {
+    const isPunctSpeckle = /^[^A-Za-z0-9$]+$/.test(p.text);
+    if (isPunctSpeckle && p.confidence < 80) {
+      const replacedByAlpha = sparseWords.some(
+        (s) => s.confidence >= 65 && /[A-Za-z0-9]/.test(s.text) && ocrBoxIntersects(p, s, 4),
+      );
+      if (replacedByAlpha) return false;
+    }
+    if (p.confidence >= 55) return true;
+    const replacedByBetter = sparseWords.some(
+      (s) => s.confidence > p.confidence + 15 && ocrBoxIntersects(p, s, 4),
+    );
+    return !replacedByBetter;
+  });
+
+  const addedSparse = sparseWords.filter((s) => {
+    if (s.confidence < 55) return false;
+    return !keptPrimary.some((p) => ocrBoxIntersects(p, s, 2));
+  });
+
+  return [...keptPrimary, ...addedSparse];
+}
+
 export interface TesseractCoreInstance {
   readonly FS: {
     writeFile(path: string, data: Uint8Array): void;
@@ -99,6 +137,7 @@ export interface TesseractCoreInstance {
   };
   readonly TessBaseAPI: new () => {
     Init(datapath: string, lang: string, oem: number): number;
+    SetPageSegMode?(psm: number): void;
     SetImageFile(): number | undefined;
     GetTSVText(pageNumber: number): string;
     End(): void;

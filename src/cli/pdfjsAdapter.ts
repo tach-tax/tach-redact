@@ -1,4 +1,8 @@
-import { computeRasterImageCoverage, extractAnnotationItems } from '../core/annotations.ts';
+import {
+  computeRasterImageCoverage,
+  computeVectorOutlinedGlyphStats,
+  extractAnnotationItems,
+} from '../core/annotations.ts';
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { splitRawTextItemsToWordTokens, type RawTextItem } from '../core/geometry.ts';
@@ -203,6 +207,13 @@ export class NodePdfJsAdapter implements PdfExtractorAdapter {
         );
 
         const tokens = splitRawTextItemsToWordTokens(rawItems, pageNum - 1);
+        const vectorInfo = computeVectorOutlinedGlyphStats(
+          opList.fnArray,
+          opList.argsArray,
+          pdfjs.OPS,
+          viewport.transform,
+          tokens,
+        );
         pages.push({
           pageIndex: pageNum - 1,
           width: viewport.width,
@@ -214,7 +225,13 @@ export class NodePdfJsAdapter implements PdfExtractorAdapter {
           hasRasterImages: rasterInfo.hasRasterImages,
           rasterImageCoverage: rasterInfo.coverage,
           hasOpaqueAnnotations: annotExtracted.hasOpaqueAnnotations,
-          useNativeRaster: tokens.length === 0 && !annotExtracted.hasOpaqueAnnotations && page.rotate === 0 && rasterInfo.isSingleFullPageImage,
+          hasVectorOutlinedText: vectorInfo.hasVectorOutlinedText,
+          useNativeRaster:
+            tokens.length === 0 &&
+            !annotExtracted.hasOpaqueAnnotations &&
+            !vectorInfo.hasVectorOutlinedText &&
+            page.rotate === 0 &&
+            rasterInfo.isSingleFullPageImage,
         });
       }
 

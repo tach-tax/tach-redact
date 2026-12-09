@@ -7,7 +7,7 @@ const INVALID_EIN_PREFIXES = new Set<string>([
 ]);
 
 const SSN_RE = /\b(\d{3})([-.\s])(\d{2})\2(\d{4})\b/g;
-const MASKED_SSN_RE = /(?<![A-Za-z0-9*•])(?:(?:XXX|xxx|\*{3}|•{3}|x{3})[-.\s](?:XX|xx|\*{2}|•{2}|x{2})[-.\s]\d{4}|(?:\*{5}|•{5}|XXXXX|xxxxx)\d{4})\b/g;
+const MASKED_SSN_RE = /(?<![A-Za-z0-9*•])(?:(?:XXX|xxx|\*{3}|•{3}|x{3})[-.–—\s](?:XX|xx|\*{2}|•{2}|x{2})[-.–—\s]\d{4}|(?:\*{5}|•{5}|XXXXX|xxxxx)\d{4})\b/g;
 /** OCR-tolerant anchored SSN/TIN matcher (handles extra-digit OCR slips like "SSN: 000-004-1004"). */
 const OCR_ANCHORED_SSN_RE = /\b(?:ssn|tin|social\s+security(?:\s+number)?)\s*[:#-]?\s*(\d{2,4}[-.\s]\d{2,3}[-.\s]\d{3,5}|\d{9})\b/gi;
 const EIN_RE = /\b(\d{2})-(\d{7})\b/g;
