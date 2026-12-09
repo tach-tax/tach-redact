@@ -338,54 +338,95 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     page.drawText('SEATTLE, WA 98101', { x: 40, y: 602, size: 10, font });
     page.drawText('Box 1 Wages: $115,000.00', { x: 300, y: 684, size: 10, font });
 
-    // 1. Text drawn underneath a solid opaque black vector rectangle (user's manual "black box")
+    // 1. Overhanging solid black drawRectangle
     page.drawText('SECRET_UNDER_RECT', { x: 40, y: 420, size: 10, font, color: rgb(0, 0, 0) });
     page.drawRectangle({ x: 32, y: 412, width: 170, height: 22, color: rgb(0, 0, 0) });
 
-    // 2. Text drawn underneath a solid black Square annotation (/IC [0 0 0], /C [0 0 0])
-    page.drawText('SECRET_UNDER_SQUARE', { x: 40, y: 360, size: 10, font, color: rgb(0, 0, 0) });
-    const sqDict = doc.context.obj({
-      Type: PDFName.of('Annot'),
-      Subtype: PDFName.of('Square'),
-      Rect: PDFArray.withContext(doc.context),
-      C: PDFArray.withContext(doc.context),
-      IC: PDFArray.withContext(doc.context),
-    });
-    const sqRect = sqDict.get(PDFName.of('Rect')) as PDFArray;
-    sqRect.push(PDFNumber.of(32));
-    sqRect.push(PDFNumber.of(352));
-    sqRect.push(PDFNumber.of(202));
-    sqRect.push(PDFNumber.of(374));
-    const sqC = sqDict.get(PDFName.of('C')) as PDFArray;
-    sqC.push(PDFNumber.of(0));
-    sqC.push(PDFNumber.of(0));
-    sqC.push(PDFNumber.of(0));
-    const sqIc = sqDict.get(PDFName.of('IC')) as PDFArray;
-    sqIc.push(PDFNumber.of(0));
-    sqIc.push(PDFNumber.of(0));
-    sqIc.push(PDFNumber.of(0));
-    page.node.set(PDFName.of('Annots'), doc.context.obj([doc.context.register(sqDict)]));
+    // 2. Tight baseline-to-cap-height black drawRectangle (R-2b exact repro!)
+    page.drawText('HIDDENWAGES', { x: 260, y: 420, size: 10, font, color: rgb(0, 0, 0) });
+    page.drawRectangle({ x: 256, y: 419, width: 110, height: 9, color: rgb(0, 0, 0) });
 
-    // 3. Visible reverse-video white text on a dark header bar (MUST SURVIVE!)
+    // 3. Tight 1pt-margin black drawRectangle
+    page.drawText('TIGHT_1PT_RECT', { x: 400, y: 420, size: 10, font, color: rgb(0, 0, 0) });
+    page.drawRectangle({ x: 398, y: 418, width: 110, height: 11, color: rgb(0, 0, 0) });
+
+    const makeBlackSquareAnnot = (x1: number, y1: number, x2: number, y2: number) => {
+      const sqDict = doc.context.obj({
+        Type: PDFName.of('Annot'),
+        Subtype: PDFName.of('Square'),
+        Rect: PDFArray.withContext(doc.context),
+        C: PDFArray.withContext(doc.context),
+        IC: PDFArray.withContext(doc.context),
+      });
+      const r = sqDict.get(PDFName.of('Rect')) as PDFArray;
+      r.push(PDFNumber.of(x1));
+      r.push(PDFNumber.of(y1));
+      r.push(PDFNumber.of(x2));
+      r.push(PDFNumber.of(y2));
+      const c = sqDict.get(PDFName.of('C')) as PDFArray;
+      c.push(PDFNumber.of(0));
+      c.push(PDFNumber.of(0));
+      c.push(PDFNumber.of(0));
+      const ic = sqDict.get(PDFName.of('IC')) as PDFArray;
+      ic.push(PDFNumber.of(0));
+      ic.push(PDFNumber.of(0));
+      ic.push(PDFNumber.of(0));
+      return doc.context.register(sqDict);
+    };
+
+    // 4. Overhanging, exact baseline-to-cap-height, and 1pt-margin black Square annotations
+    page.drawText('SECRET_UNDER_SQUARE', { x: 40, y: 360, size: 10, font, color: rgb(0, 0, 0) });
+    page.drawText('TIGHT_CAP_SQUARE', { x: 240, y: 360, size: 10, font, color: rgb(0, 0, 0) });
+    page.drawText('TIGHT_1PT_SQUARE', { x: 420, y: 360, size: 10, font, color: rgb(0, 0, 0) });
+    page.node.set(
+      PDFName.of('Annots'),
+      doc.context.obj([
+        makeBlackSquareAnnot(32, 352, 202, 374),
+        makeBlackSquareAnnot(236, 359, 370, 368),
+        makeBlackSquareAnnot(418, 358, 550, 369),
+      ]),
+    );
+
+    // 5. Visible reverse-video white text on a dark header bar (MUST SURVIVE!)
     page.drawRectangle({ x: 32, y: 292, width: 220, height: 22, color: rgb(0.08, 0.1, 0.14) });
     page.drawText('VISIBLE_REVERSE_BANNER', { x: 40, y: 300, size: 10, font, color: rgb(1, 1, 1) });
 
-    // 4. Visible dark text on a light-grey shaded cell (MUST SURVIVE!)
+    // 6. Visible dark text on a light-grey shaded cell (MUST SURVIVE!)
     page.drawRectangle({ x: 32, y: 242, width: 220, height: 22, color: rgb(0.86, 0.86, 0.86) });
     page.drawText('VISIBLE_SHADED_CELL', { x: 40, y: 250, size: 10, font, color: rgb(0, 0, 0) });
+
+    // 7. Visible underscore-only token on white paper (MUST SURVIVE!)
+    page.drawText('___', { x: 300, y: 250, size: 10, font, color: rgb(0, 0, 0) });
 
     const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-    expect(res.redactedText).not.toContain('SECRET_UNDER_RECT');
-    expect(res.redactedText).not.toContain('SECRET_UNDER_SQUARE');
+    for (const secret of [
+      'SECRET_UNDER_RECT',
+      'HIDDENWAGES',
+      'TIGHT_1PT_RECT',
+      'SECRET_UNDER_SQUARE',
+      'TIGHT_CAP_SQUARE',
+      'TIGHT_1PT_SQUARE',
+    ]) {
+      expect(res.redactedText, `${secret} leaked in redactedText`).not.toContain(secret);
+    }
     const outText = await extractText(res.pdfBytes);
-    expect(outText).not.toContain('SECRET_UNDER_RECT');
-    expect(outText).not.toContain('SECRET_UNDER_SQUARE');
+    for (const secret of [
+      'SECRET_UNDER_RECT',
+      'HIDDENWAGES',
+      'TIGHT_1PT_RECT',
+      'SECRET_UNDER_SQUARE',
+      'TIGHT_CAP_SQUARE',
+      'TIGHT_1PT_SQUARE',
+    ]) {
+      expect(outText, `${secret} leaked in output text layer`).not.toContain(secret);
+    }
     expect(outText).toContain('VISIBLE_REVERSE_BANNER');
     expect(outText).toContain('VISIBLE_SHADED_CELL');
+    expect(outText).toContain('___');
     expect(outText).toContain('$115,000.00');
   });
 

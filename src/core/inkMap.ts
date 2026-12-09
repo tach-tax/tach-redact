@@ -131,37 +131,32 @@ export function hasVisibleGlyphInk(
   const ratio = count / totalPx;
   if (ratio < minInkRatio) return false;
 
-  // R-2 / P1-2: Local luma-contrast gate. Text hidden underneath a solid opaque dark rectangle,
-  // Square annotation, or uniform shaded cover has >= 90% mask coverage and near-zero luma spread
-  // (p98 - p2 < 40). Reverse-video white text on dark bars and dark text on shaded cells retain high spread.
-  if (luma !== undefined && ratio >= 0.9) {
-    const hist = new Int32Array(256);
+  // R-2 / R-2b / P1-2: Per-row local luma-contrast uniformity gate.
+  // Any opaque cover (tight baseline-to-cap-height or overhanging drawRectangle / Square annotation)
+  // produces uniform horizontal rows across the token box (low row-internal luma spread), even when
+  // 1-4 rows of the ascent/descent token box remain white paper above or below a tight cover.
+  // Real visible glyphs (including reverse-video white-on-dark and dark-on-shaded text) cross both
+  // stroke and background pixels horizontally, producing high luma spread (>= 40) on most glyph rows.
+  if (luma !== undefined && ratio >= 0.5) {
     const lumaData = luma.data;
     const lumaW = luma.width;
+    const rx0 = rw >= 6 ? x0 + 1 : x0;
+    const rx1 = rw >= 6 ? x1 - 1 : x1;
+    let mixedRows = 0;
     for (let y = y0; y < y1; y += 1) {
       const row = y * lumaW;
-      for (let x = x0; x < x1; x += 1) {
-        hist[lumaData[row + x] ?? 255] = (hist[lumaData[row + x] ?? 255] ?? 0) + 1;
+      let rowMin = 255;
+      let rowMax = 0;
+      for (let x = rx0; x < rx1; x += 1) {
+        const v = lumaData[row + x] ?? 255;
+        if (v < rowMin) rowMin = v;
+        if (v > rowMax) rowMax = v;
+      }
+      if (rowMax - rowMin >= 40) {
+        mixedRows += 1;
       }
     }
-    const lowTarget = Math.max(1, Math.floor(totalPx * 0.02));
-    const highTarget = Math.max(1, Math.ceil(totalPx * 0.98));
-    let acc = 0;
-    let pLow = 0;
-    let pHigh = 255;
-    let foundLow = false;
-    for (let v = 0; v < 256; v += 1) {
-      acc += hist[v] ?? 0;
-      if (!foundLow && acc >= lowTarget) {
-        pLow = v;
-        foundLow = true;
-      }
-      if (acc >= highTarget) {
-        pHigh = v;
-        break;
-      }
-    }
-    if (pHigh - pLow < 40) {
+    if (mixedRows / rh < 0.15) {
       return false;
     }
   }

@@ -451,6 +451,8 @@ describe('R-3 & Exit Criteria #1/#7: Real Headless-Chromium Browser Worker Parit
     hp.drawText('Box 1 Wages: $120,000.00', { x: 300, y: 684, size: 10, font: hf });
     hp.drawText('SECRET_UNDER_RECT', { x: 40, y: 420, size: 10, font: hf, color: rgb(0, 0, 0) });
     hp.drawRectangle({ x: 32, y: 412, width: 170, height: 22, color: rgb(0, 0, 0) });
+    hp.drawText('HIDDENWAGES', { x: 260, y: 420, size: 10, font: hf, color: rgb(0, 0, 0) });
+    hp.drawRectangle({ x: 256, y: 419, width: 110, height: 9, color: rgb(0, 0, 0) });
 
     const cases: readonly { readonly name: string; readonly bytes: Uint8Array; readonly boxTolPt: number }[] = [
       { name: 'digital_w2', bytes: await createSyntheticW2Pdf(), boxTolPt: 1.5 },
@@ -491,6 +493,7 @@ describe('R-3 & Exit Criteria #1/#7: Real Headless-Chromium Browser Worker Parit
 
       if (tc.name === 'p05_and_hidden_cover') {
         expect(browserRes.redactedText).not.toContain('SECRET_UNDER_RECT');
+        expect(browserRes.redactedText).not.toContain('HIDDENWAGES');
         expect(browserRes.redactedText).not.toContain('GRANT');
         expect(browserRes.redactedText).not.toContain('2024 S MAPLE ST');
         expect(browserRes.redactedText).toContain('$120,000.00');
