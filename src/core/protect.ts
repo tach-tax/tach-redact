@@ -3,9 +3,10 @@ import {
   GOV_AND_TAX_AGENCY_PHRASES,
   SAFE_SINGLE_TOKEN_FINANCIAL_BRANDS,
   hasLegalEntitySuffix,
+  isAmbiguousBrandPhrase,
 } from './financialBrands.ts';
 import { bboxFromToken, bboxIntersects, bboxUnion, detectTabularLineIndices, groupTokensIntoLines } from './geometry.ts';
-import type { BBox, PageData, PageToken, ProtectedKind, ProtectedSpan, RedactionSpan } from './types.ts';
+import type { PageData, PageToken, ProtectedKind, ProtectedSpan, ProtectionTier, RedactionSpan } from './types.ts';
 
 const US_STATE_CODES = new Set<string>([
   'AL', 'AK', 'AZ', 'AR', 'CA', 'CO', 'CT', 'DE', 'FL', 'GA',
@@ -35,11 +36,6 @@ const COUNTRY_NAMES = new Set<string>([
   'bermuda', 'luxembourg', 'new zealand',
 ]);
 
-/**
- * Normalizes phrases for financial-brand matching:
- *  - NFKD-folds diacritics ("Lazard Frères" -> "lazard freres")
- *  - Preserves apostrophes ("Sandler O'Neill"), dots, "&", "*", "+", "/", "-"
- */
 export function normalizePhrase(s: string): string {
   return s
     .normalize('NFKD')
@@ -103,11 +99,13 @@ const W2_BOX12_CODES = new Set<string>([
   'V', 'W', 'Y', 'Z', 'AA', 'BB', 'DD', 'EE', 'FF', 'GG', 'HH', 'II',
 ]);
 
-const W2_BOX14_CODES = new Set<string>([
+const W2_BOX14_UNAMBIGUOUS_CODES = new Set<string>([
   'RSU', 'ESPP', 'ISO', 'NSO', 'CASDI', 'CA-SDI', 'VPDI', 'NYPFL', 'PFL', 'FLI', 'SDI', 'SUI',
-  '401K', '401(K)', 'HSA', 'FSA', 'ROTH', 'GTL', 'LTD', 'STD', 'SUI/SDI', 'CA-VPDI', 'NY-PFL',
+  '401K', '401(K)', 'HSA', 'FSA', 'GTL', 'LTD', 'STD', 'SUI/SDI', 'CA-VPDI', 'NY-PFL',
   'NY-SDI', 'NJ-SDI', 'NJ-FLI', 'WA-PFML', 'MA-PFML', 'OR-STT',
 ]);
+
+const W2_BOX14_CONTEXTUAL_CODES = new Set<string>(['ROTH']);
 
 const FORM_8949_CODES = new Set<string>([
   'B', 'T', 'O', 'W', 'Q', 'N', 'C', 'D', 'E', 'H', 'L', 'M', 'X', 'Y', 'Z', 'S',
@@ -127,10 +125,16 @@ const PERCENT_RE = /^[-+]?\d+(?:\.\d+)?%$/;
 const DATE_NUMERIC_RE = /^(?:0?[1-9]|1[0-2])[/-](?:0?[1-9]|[12]\d|3[01])[/-](?:\d{2}|\d{4})$|^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
 const TAX_YEAR_RE = /^(?:199\d|20[0-3]\d)$/;
 const IRS_FORM_RE = /^(?:W-?2[CG]?|W-?4|W-?9|1099-[A-Z]{1,4}|1098(?:-[A-Z])?|1040(?:-[A-Z]+)?|1042-S|8949|8938|8889|8606|8995|8960|5498(?:-SA)?|3921|3922|K-1|1065|1120-?S|1041|540|IT-201|IL-1040)$/i;
+const NUMERIC_IRS_FORM_RE = /^(?:1040|1098|8949|8938|8889|8606|8995|8960|5498|3921|3922|1065|1120|1041|540)$/;
 const ISIN_RE = /^[A-Z]{2}[A-Z0-9]{9}\d$/;
 const CUSIP_SHAPE_RE = /^(?=.*\d)[0-9A-Z]{8}[0-9]$/;
 const BOX_LABEL_RE = /^(?:Box|Line|Part|Form|Schedule|Copy)$/i;
 const BARE_ZIP_RE = /^\d{5}(?:-\d{4})?$/;
+const STREET_SUFFIX_WORD_RE =
+  /^(?:st|street|streets|ave|avenue|avenues|rd|road|roads|blvd|boulevard|dr|drive|drives|ln|lane|lanes|way|ways|ct|court|courts|pl|place|places|plz|plaza|cir|circle|circles|pkwy|parkway|ter|terrace|trl|trail|trails|hwy|highway|broadway|turnpike|pike|sq|square|squares|loop|aly|alley|pass|row|run|xing|crossing|prairie|rapid|rapids|branch|ranch|valley|valleys|summit|ridge|ridges|bridge|bridges|fort|forge|forges|forest|island|islands|mission|cliff|cliffs|inlet|glen|glens|brook|brooks|creek|creeks|meadow|meadows|heights|hill|hills|park|parks|point|points|spring|springs|station|view|views|village|vista|walk|well|wells|woods|estate|estates|field|fields|flat|flats|garden|gardens|grove|groves|harbor|haven|hollow|junction|knoll|knolls|lake|lakes|landing|lodge|manor|mill|mills|mount|orchard|oval|overpass|path|pine|pines|plain|plains|port|rest|river|shoal|shore|shores|skyway|spur|stream|trace|track|tunnel|union|viaduct)$/i;
+const STREET_DIRECTIONAL_RE = /^(?:N|S|E|W|NE|NW|SE|SW)$/i;
+const STREET_ORDINAL_RE = /^\d{1,3}(?:st|nd|rd|th)$/i;
+const PO_OR_UNIT_PREFIX_RE = /^(?:box|apt\.?|apartment|unit|ste\.?|suite|fl\.?|floor|bldg\.?|building|rm\.?|room|lot|#)$/i;
 
 /** Standard Mod-10 CUSIP check-digit verifier (ANSI X9.6). */
 export function isValidCusip(raw: string): boolean {
@@ -176,6 +180,32 @@ export function isFinancialInstitutionText(text: string): boolean {
   return false;
 }
 
+/**
+ * Returns the matched normalized financial-institution phrase (if any) so callers can check
+ * `isAmbiguousBrandPhrase(phrase)` and require corroboration for person/street-shaped brands (P0-5).
+ */
+export function findMatchedFinancialBrandPhrase(text: string): string | null {
+  const norm = normalizePhrase(text);
+  if (norm.length < 3) return null;
+  const nodot = stripTrailingDotsForMatch(norm);
+  if (NORMALIZED_BRAND_SET.has(norm)) return norm;
+  if (NORMALIZED_BRAND_SET.has(nodot)) return nodot;
+
+  const padded = ` ${norm} `;
+  const paddedNoDot = ` ${nodot} `;
+  for (const phrase of NORMALIZED_BRAND_PHRASES) {
+    if (padded.includes(` ${phrase} `) || paddedNoDot.includes(` ${phrase} `)) {
+      return phrase;
+    }
+  }
+  return null;
+}
+
+/**
+ * P0-5: Require strictly MORE than half the words (`> 0.5`) to be boilerplate so 2-word
+ * taxpayer names containing one boilerplate word (`GRANT HILL`, `LARRY PAGE`, `BILL GROSS`,
+ * `JOHNNY CASH`) are never suppressed.
+ */
 export function isTaxFormBoilerplate(text: string): boolean {
   const words = text
     .toLowerCase()
@@ -187,7 +217,7 @@ export function isTaxFormBoilerplate(text: string): boolean {
   for (const w of words) {
     if (TAX_BOILERPLATE_WORDS.has(w)) hits += 1;
   }
-  return hits / words.length >= 0.5;
+  return hits / words.length > 0.5;
 }
 
 function stripEdgePunctuation(s: string): string {
@@ -198,6 +228,7 @@ function addProtectedSpan(
   out: ProtectedSpan[],
   page: number,
   kind: ProtectedKind,
+  tier: ProtectionTier,
   tokens: readonly PageToken[],
   label: string,
 ): void {
@@ -205,39 +236,154 @@ function addProtectedSpan(
   out.push({
     page,
     kind,
+    tier,
     bbox: bboxUnion(tokens.map(bboxFromToken)),
     tokenIndices: tokens.map((t) => t.tokenIndex),
     label,
   });
 }
 
+function getLocalSegmentAround(lineTokens: readonly PageToken[], idx: number): {
+  readonly segTokens: readonly PageToken[];
+  readonly localIdx: number;
+} {
+  let start = idx;
+  while (start > 0) {
+    const cur = lineTokens[start]!;
+    const prev = lineTokens[start - 1]!;
+    if (cur.x - (prev.x + prev.w) > Math.max(prev.fontSize * 1.8, 16)) break;
+    start -= 1;
+  }
+  let end = idx + 1;
+  while (end < lineTokens.length) {
+    const prev = lineTokens[end - 1]!;
+    const next = lineTokens[end]!;
+    if (next.x - (prev.x + prev.w) > Math.max(prev.fontSize * 1.8, 16)) break;
+    end += 1;
+  }
+  return { segTokens: lineTokens.slice(start, end), localIdx: idx - start };
+}
+
+function isHouseNumberInStreetSegment(segTokens: readonly PageToken[], localIdx: number): boolean {
+  const prevTok = localIdx > 0 ? segTokens[localIdx - 1] : undefined;
+  const prevClean = prevTok !== undefined ? stripEdgePunctuation(prevTok.str) : '';
+  // e.g. "PO BOX 2019", "APT 2024", "UNIT 1040", "# 2020"
+  if (PO_OR_UNIT_PREFIX_RE.test(prevClean)) return true;
+
+  // Must be at start of street segment (not after "Form", "Tax", "Year", "W-2", etc.)
+  if (localIdx > 0 && /^(?:form|tax|year|schedule|box|line|w-?2|1099|copy|for|in|as|of)$/i.test(prevClean)) {
+    return false;
+  }
+
+  const after = segTokens.slice(localIdx + 1).map((t) => stripEdgePunctuation(t.str));
+  if (after.length === 0) return false;
+  const first = after[0] ?? '';
+  const second = after[1] ?? '';
+
+  // Direct street suffix or Broadway ("2020 BROADWAY", "1040 OAK ST", "2024 S MAPLE ST", "2015 5TH AVE")
+  const hasSuffix = after.some((w) => STREET_SUFFIX_WORD_RE.test(w));
+  if (hasSuffix) {
+    if (
+      STREET_DIRECTIONAL_RE.test(first) ||
+      STREET_ORDINAL_RE.test(first) ||
+      /^[A-Za-z][A-Za-z.'-]{1,20}$/.test(first)
+    ) {
+      return true;
+    }
+  }
+  // Ordinal + street word or directional + capitalized street word
+  if (STREET_DIRECTIONAL_RE.test(first) && /^[A-Za-z][A-Za-z.'-]{1,20}$/.test(second) && !TAX_BOILERPLATE_WORDS.has(second.toLowerCase())) {
+    return true;
+  }
+  return false;
+}
+
+function isStreetDirectionalContext(segTokens: readonly PageToken[], localIdx: number): boolean {
+  const tok = segTokens[localIdx];
+  if (tok === undefined || !STREET_DIRECTIONAL_RE.test(stripEdgePunctuation(tok.str))) return false;
+  const prevTok = localIdx > 0 ? segTokens[localIdx - 1] : undefined;
+  const nextTok = localIdx + 1 < segTokens.length ? segTokens[localIdx + 1] : undefined;
+  if (prevTok !== undefined && /^\d{1,6}$/.test(stripEdgePunctuation(prevTok.str))) return true;
+  if (nextTok !== undefined && segTokens.slice(localIdx + 1).some((t) => STREET_SUFFIX_WORD_RE.test(stripEdgePunctuation(t.str)))) {
+    return true;
+  }
+  return false;
+}
+
+function hasIssuerCorroboration(
+  segText: string,
+  lineLower: string,
+  prevLineLower: string,
+): boolean {
+  if (hasLegalEntitySuffix(segText, false)) return true;
+  if (/\b(?:payer|employer|filer|lender|broker|custodian|institution|issuer|form\s+(?:1099|1098|w-?2|5498|1040)|consolidated|statement)\b/i.test(lineLower)) {
+    return true;
+  }
+  if (/\b(?:payer'?s?\s+name|employer'?s?\s+name|filer'?s?\s+name|lender'?s?\s+name|issuer'?s?\s+name|broker)\b/i.test(prevLineLower)) {
+    return true;
+  }
+  if (/\b\d{2}-\d{7}\b/.test(lineLower)) return true;
+  return false;
+}
+
 function detectPhraseProtectedSpans(
   pageIndex: number,
   lineTokens: readonly PageToken[],
+  lineLower: string,
+  prevLineLower: string,
   out: ProtectedSpan[],
 ): void {
   const normed = lineTokens.map((t) => normalizePhrase(stripEdgePunctuation(t.str)));
   const normedNoDot = normed.map((s) => stripTrailingDotsForMatch(s));
 
   for (let start = 0; start < lineTokens.length; start += 1) {
-    // Window up to 6 tokens (covers "merrill lynch pierce fenner & smith").
     for (let len = Math.min(6, lineTokens.length - start); len >= 1; len -= 1) {
       const slice = normed.slice(start, start + len).join(' ');
       const sliceNoDot = normedNoDot.slice(start, start + len).join(' ');
-      if (NORMALIZED_BRAND_SET.has(slice) || NORMALIZED_BRAND_SET.has(sliceNoDot)) {
+      const matchedBrand = NORMALIZED_BRAND_SET.has(slice)
+        ? slice
+        : NORMALIZED_BRAND_SET.has(sliceNoDot)
+          ? sliceNoDot
+          : null;
+
+      if (matchedBrand !== null) {
         const toks = lineTokens.slice(start, start + len);
-        addProtectedSpan(out, pageIndex, 'FINANCIAL_INSTITUTION', toks, toks.map((t) => t.str).join(' '));
+        const { segTokens } = getLocalSegmentAround(lineTokens, start);
+        const segText = segTokens.map((t) => t.str).join(' ');
+        // P0-5: Person-shaped and street-shaped brands require corroboration before being protected.
+        if (isAmbiguousBrandPhrase(matchedBrand) && !hasIssuerCorroboration(segText, lineLower, prevLineLower)) {
+          continue;
+        }
+        addProtectedSpan(out, pageIndex, 'FINANCIAL_INSTITUTION', 'CONTEXTUAL', toks, toks.map((t) => t.str).join(' '));
         break;
       }
+
       if (len >= 2 && US_STATE_NAMES.has(slice)) {
-        const toks = lineTokens.slice(start, start + len);
-        addProtectedSpan(out, pageIndex, 'US_STATE', toks, toks.map((t) => t.str).join(' '));
-        break;
+        const { segTokens, localIdx } = getLocalSegmentAround(lineTokens, start);
+        const prevInSeg = localIdx > 0 ? stripEdgePunctuation(segTokens[localIdx - 1]!.str) : '';
+        const nextAfterPhrase = segTokens[localIdx + len] !== undefined ? stripEdgePunctuation(segTokens[localIdx + len]!.str) : '';
+        const isStreet = /^\d{1,6}$/.test(prevInSeg) || STREET_DIRECTIONAL_RE.test(prevInSeg) || STREET_SUFFIX_WORD_RE.test(nextAfterPhrase);
+        const hasStateHint =
+          /\b(?:state|jurisdiction|resident|withhold|box\s*15)\b/i.test(lineLower) ||
+          /^\d{5}(?:-\d{4})?$/.test(nextAfterPhrase) ||
+          (localIdx === 0 && segTokens.length === len);
+        if (!isStreet && hasStateHint) {
+          const toks = lineTokens.slice(start, start + len);
+          addProtectedSpan(out, pageIndex, 'US_STATE', 'CONTEXTUAL', toks, toks.map((t) => t.str).join(' '));
+          break;
+        }
       }
+
       if (len >= 2 && COUNTRY_NAMES.has(slice)) {
-        const toks = lineTokens.slice(start, start + len);
-        addProtectedSpan(out, pageIndex, 'COUNTRY', toks, toks.map((t) => t.str).join(' '));
-        break;
+        const { segTokens, localIdx } = getLocalSegmentAround(lineTokens, start);
+        const hasCountryHint =
+          /\b(?:country|foreign|possession|treaty|territory|citizenship|resident)\b/i.test(lineLower) ||
+          (localIdx === 0 && segTokens.length === len);
+        if (hasCountryHint) {
+          const toks = lineTokens.slice(start, start + len);
+          addProtectedSpan(out, pageIndex, 'COUNTRY', 'CONTEXTUAL', toks, toks.map((t) => t.str).join(' '));
+          break;
+        }
       }
     }
   }
@@ -247,13 +393,11 @@ const BOX12_HINT_RE = /^(?:12[a-d]|code|codes)$/i;
 
 function hasNearbyBox12Hint(
   tok: PageToken,
-  prevTok: PageToken | undefined,
+  segTokens: readonly PageToken[],
+  localIdx: number,
   lineTokens: readonly PageToken[],
 ): boolean {
-  // Never treat a street directional (e.g. "S" in "1234 S MAPLE ST") as a W-2 Box 12 code.
-  if (prevTok !== undefined && /^\d{1,6}$/.test(prevTok.str.trim()) && /^[NSEW]$/i.test(tok.str.trim())) {
-    return false;
-  }
+  if (isStreetDirectionalContext(segTokens, localIdx)) return false;
   for (let i = 0; i < lineTokens.length; i += 1) {
     const other = lineTokens[i];
     if (other === undefined || other.tokenIndex === tok.tokenIndex) continue;
@@ -278,60 +422,165 @@ function hasNearbyBox12Hint(
 
 function classifySingleTokenProtection(
   tok: PageToken,
-  prevTok: PageToken | undefined,
-  nextTok: PageToken | undefined,
+  tokIdxInLine: number,
   lineLower: string,
   isTabularLine: boolean,
   lineTokens: readonly PageToken[],
-): ProtectedKind | null {
+): { readonly kind: ProtectedKind; readonly tier: ProtectionTier } | null {
   const raw = tok.str;
   const clean = stripEdgePunctuation(raw);
   const upper = clean.toUpperCase();
   const lower = clean.toLowerCase();
 
-  if (DOLLAR_RE.test(raw)) return 'DOLLAR';
-  if (PERCENT_RE.test(raw)) return 'PERCENTAGE';
-  if (DATE_NUMERIC_RE.test(clean) || upper === 'VARIOUS') return 'TRADE_DATE';
+  const { segTokens, localIdx } = getLocalSegmentAround(lineTokens, tokIdxInLine);
+  const prevSegTok = localIdx > 0 ? segTokens[localIdx - 1] : undefined;
+  const nextSegTok = localIdx + 1 < segTokens.length ? segTokens[localIdx + 1] : undefined;
+  const prevLineTok = tokIdxInLine > 0 ? lineTokens[tokIdxInLine - 1] : undefined;
+  const nextLineTok = tokIdxInLine + 1 < lineTokens.length ? lineTokens[tokIdxInLine + 1] : undefined;
+
+  // --- HARD protection tier ---
+  if (DOLLAR_RE.test(raw)) return { kind: 'DOLLAR', tier: 'HARD' };
+  if (PERCENT_RE.test(raw)) return { kind: 'PERCENTAGE', tier: 'HARD' };
+  if (DATE_NUMERIC_RE.test(clean) || upper === 'VARIOUS') return { kind: 'TRADE_DATE', tier: 'HARD' };
+  if (DECIMAL_QTY_RE.test(clean)) return { kind: 'SHARE_COUNT', tier: 'HARD' };
+  if (ISIN_RE.test(upper)) return { kind: 'ISIN', tier: 'HARD' };
+  if (tok.widgetCategory !== 'SSN' && tok.widgetCategory !== 'COMB9' && CUSIP_SHAPE_RE.test(upper)) {
+    if (isValidCusip(upper)) return { kind: 'CUSIP', tier: 'HARD' };
+    if (lineLower.includes('cusip') || isTabularLine) return { kind: 'CUSIP', tier: 'CONTEXTUAL' };
+  }
+
+  // --- CONTEXTUAL protection tier ---
   if (TAX_YEAR_RE.test(clean)) {
-    const looksLikeStreetNum =
-      nextTok !== undefined &&
-      /^[A-Za-z][A-Za-z.'-]{1,20}$/.test(stripEdgePunctuation(nextTok.str)) &&
-      /\b(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|way|ct|court|pl|place|cir|circle|pkwy|parkway|ter|terrace|trl|trail|hwy|highway|apt|suite|ste|unit)\b/i.test(lineLower);
-    if (!looksLikeStreetNum) return 'TAX_YEAR';
-  }
-  if (DECIMAL_QTY_RE.test(clean)) return 'SHARE_COUNT';
-  if (IRS_FORM_RE.test(clean)) return 'IRS_FORM_LABEL';
-  if (BOX_LABEL_RE.test(clean) && nextTok !== undefined && /^[0-9A-Za-z]{1,4}[a-z]?$/.test(stripEdgePunctuation(nextTok.str))) {
-    return 'IRS_FORM_LABEL';
-  }
-  if (ISIN_RE.test(upper)) return 'ISIN';
-  if (tok.widgetCategory !== 'SSN' && tok.widgetCategory !== 'COMB9' && CUSIP_SHAPE_RE.test(upper) && (isValidCusip(upper) || lineLower.includes('cusip') || isTabularLine)) {
-    return 'CUSIP';
-  }
-  if (W2_BOX14_CODES.has(upper)) return 'W2_CODE';
-  if (W2_BOX12_CODES.has(upper) && hasNearbyBox12Hint(tok, prevTok, lineTokens)) {
-    return 'W2_CODE';
-  }
-  if (FORM_8949_CODES.has(upper) && (lineLower.includes('8949') || lineLower.includes('wash') || lineLower.includes('code') || isTabularLine)) {
-    return 'FORM_8949_CODE';
-  }
-  if (KNOWN_TICKERS.has(upper)) return 'TICKER';
-  if (US_STATE_CODES.has(clean)) {
-    const nextClean = nextTok !== undefined ? stripEdgePunctuation(nextTok.str) : '';
-    const nextIsZip = /^\d{5}(?:-\d{4})?$/.test(nextClean);
-    const prevEndsComma = prevTok !== undefined && prevTok.str.trim().endsWith(',');
-    const lineHasStateHint =
-      /\b(?:state|box\s*1[567]|box\s*1[123]|st\s*:|jurisdiction|withhold|employer|payer|resident|residency|nonresident|part[- ]year|mover|moved|wages|tax|income|id\s*:)\b/i.test(lineLower);
-    const isStandaloneCell = prevTok === undefined && nextTok === undefined;
-    if (nextIsZip || prevEndsComma || lineHasStateHint || isTabularLine || isStandaloneCell) {
-      return 'US_STATE';
+    if (!isHouseNumberInStreetSegment(segTokens, localIdx)) {
+      return { kind: 'TAX_YEAR', tier: 'CONTEXTUAL' };
     }
   }
-  if (US_STATE_NAMES.has(lower)) return 'US_STATE';
-  if (COUNTRY_NAMES.has(lower)) return 'COUNTRY';
-  if (isTabularLine && /^\d{1,6}$/.test(clean) && prevTok !== undefined && !/^(?:apt|unit|ste|suite|box|#)$/i.test(prevTok.str)) {
-    return 'SHARE_COUNT';
+
+  if (IRS_FORM_RE.test(clean)) {
+    // Numeric-only IRS form numbers (1040, 540, 1065, 8949...) are never protected when leading a street address!
+    if (!NUMERIC_IRS_FORM_RE.test(clean) || !isHouseNumberInStreetSegment(segTokens, localIdx)) {
+      return { kind: 'IRS_FORM_LABEL', tier: 'CONTEXTUAL' };
+    }
   }
+
+  if (BOX_LABEL_RE.test(clean) && nextSegTok !== undefined && /^[0-9A-Za-z]{1,4}[a-z]?$/.test(stripEdgePunctuation(nextSegTok.str))) {
+    // Do not protect "BOX 2019" in "PO BOX 2019"
+    const prevClean = prevSegTok !== undefined ? stripEdgePunctuation(prevSegTok.str) : '';
+    if (!/^(?:p\.?o\.?|po)$/i.test(prevClean)) {
+      return { kind: 'IRS_FORM_LABEL', tier: 'CONTEXTUAL' };
+    }
+  }
+
+  // Box 14 codes: exact uppercase required; surname-colliding ROTH needs Box 14/dollar/IRA context
+  if (clean === upper && W2_BOX14_UNAMBIGUOUS_CODES.has(upper)) {
+    return { kind: 'W2_CODE', tier: 'CONTEXTUAL' };
+  }
+  if (clean === upper && W2_BOX14_CONTEXTUAL_CODES.has(upper)) {
+    const hasBox14Context =
+      isTabularLine ||
+      segTokens.some((t) => DOLLAR_RE.test(t.str) || /^(?:14|box|ira|401k|401\(k\)|other)$/i.test(stripEdgePunctuation(t.str))) ||
+      /\b(?:box\s*14|401\(?k\)?|contrib|deferral)\b/i.test(lineLower);
+    const looksLikeSurname =
+      prevSegTok !== undefined &&
+      /^[A-Za-z]{2,}$/.test(stripEdgePunctuation(prevSegTok.str)) &&
+      !segTokens.some((t) => DOLLAR_RE.test(t.str) || /^(?:ira|401k|401\(k\))$/i.test(stripEdgePunctuation(t.str)));
+    if (hasBox14Context && !looksLikeSurname) {
+      return { kind: 'W2_CODE', tier: 'CONTEXTUAL' };
+    }
+  }
+
+  if (clean === upper && W2_BOX12_CODES.has(upper) && hasNearbyBox12Hint(tok, segTokens, localIdx, lineTokens)) {
+    return { kind: 'W2_CODE', tier: 'CONTEXTUAL' };
+  }
+
+  if (
+    clean === upper &&
+    FORM_8949_CODES.has(upper) &&
+    !isStreetDirectionalContext(segTokens, localIdx) &&
+    (lineLower.includes('8949') || lineLower.includes('wash') || lineLower.includes('code') || isTabularLine)
+  ) {
+    return { kind: 'FORM_8949_CODE', tier: 'CONTEXTUAL' };
+  }
+
+  // P0-5: Tickers require exact uppercase AND tabular or brokerage/security context (never "JON SNOW").
+  if (clean === upper && KNOWN_TICKERS.has(upper)) {
+    const hasTickerContext =
+      isTabularLine ||
+      /\b(?:cusip|symbol|ticker|shares|qty|proceeds|basis|acquired|sold|1099-?b|wash|dividend|stock|etf|fund)\b/i.test(lineLower) ||
+      lineTokens.some((t) => DOLLAR_RE.test(t.str) || DECIMAL_QTY_RE.test(stripEdgePunctuation(t.str)) || isValidCusip(stripEdgePunctuation(t.str)));
+    if (hasTickerContext) {
+      return { kind: 'TICKER', tier: 'CONTEXTUAL' };
+    }
+  }
+
+  // P0-5: 2-letter US state codes require city-state-ZIP, standalone cell, or state hint without surname shape.
+  if (US_STATE_CODES.has(clean)) {
+    const nextClean = nextSegTok !== undefined ? stripEdgePunctuation(nextSegTok.str) : '';
+    const nextIsZip = /^\d{5}(?:-\d{4})?$/.test(nextClean);
+    const prevEndsComma = prevSegTok !== undefined && prevSegTok.str.trim().endsWith(',');
+    const prevIsPlainAlphaName =
+      prevSegTok !== undefined &&
+      /^[A-Za-z]{2,}$/.test(prevSegTok.str.trim()) &&
+      !prevEndsComma &&
+      !/^(?:state|st|box|15|16|17|code)$/i.test(prevSegTok.str.trim());
+    const lineHasStateHint =
+      /\b(?:state|box\s*1[567]|box\s*1[123]|st\s*:|jurisdiction|withhold|employer|payer|resident|residency|nonresident|part[- ]year|mover|moved|wages|tax|income|id\s*:)\b/i.test(lineLower);
+    const isStandaloneCell = prevSegTok === undefined && nextSegTok === undefined;
+    const isStandaloneInLine = prevLineTok === undefined && nextLineTok === undefined;
+
+    if (nextIsZip || prevEndsComma || isStandaloneCell || isStandaloneInLine) {
+      return { kind: 'US_STATE', tier: 'CONTEXTUAL' };
+    }
+    if ((lineHasStateHint || isTabularLine) && !prevIsPlainAlphaName) {
+      return { kind: 'US_STATE', tier: 'CONTEXTUAL' };
+    }
+  }
+
+  // P0-5: Full US state and country names need context; never protected inside person names or street names!
+  if (US_STATE_NAMES.has(lower)) {
+    const prevClean = prevSegTok !== undefined ? stripEdgePunctuation(prevSegTok.str) : '';
+    const nextClean = nextSegTok !== undefined ? stripEdgePunctuation(nextSegTok.str) : '';
+    const inStreet =
+      /^\d{1,6}$/.test(prevClean) ||
+      STREET_DIRECTIONAL_RE.test(prevClean) ||
+      STREET_SUFFIX_WORD_RE.test(nextClean);
+    const nextIsZip = /^\d{5}(?:-\d{4})?$/.test(nextClean);
+    const prevEndsComma = prevSegTok !== undefined && prevSegTok.str.trim().endsWith(',');
+    const isStandaloneCell = prevSegTok === undefined && nextSegTok === undefined;
+    const hasStateHint = /\b(?:state|jurisdiction|resident|withhold|box\s*15)\b/i.test(lineLower);
+    const adjacentPlainWord =
+      (prevSegTok !== undefined && /^[A-Za-z]{2,}$/.test(prevSegTok.str.trim()) && !prevEndsComma && !/^(?:state|of)$/i.test(prevClean)) ||
+      (nextSegTok !== undefined && /^[A-Za-z]{2,}$/.test(nextClean) && !nextIsZip);
+    if (!inStreet && (nextIsZip || prevEndsComma || isStandaloneCell || (hasStateHint && !adjacentPlainWord))) {
+      return { kind: 'US_STATE', tier: 'CONTEXTUAL' };
+    }
+  }
+
+  if (COUNTRY_NAMES.has(lower)) {
+    const prevClean = prevSegTok !== undefined ? stripEdgePunctuation(prevSegTok.str) : '';
+    const nextClean = nextSegTok !== undefined ? stripEdgePunctuation(nextSegTok.str) : '';
+    const inStreet = /^\d{1,6}$/.test(prevClean) || STREET_SUFFIX_WORD_RE.test(nextClean);
+    const isStandaloneCell = prevSegTok === undefined && nextSegTok === undefined;
+    const hasCountryHint = /\b(?:country|foreign|possession|treaty|territory|citizenship)\b/i.test(lineLower);
+    const adjacentPlainWord =
+      (prevSegTok !== undefined && /^[A-Za-z]{2,}$/.test(prevSegTok.str.trim()) && !prevSegTok.str.trim().endsWith(',') && !/^(?:country|foreign|of)$/i.test(prevClean)) ||
+      (nextSegTok !== undefined && /^[A-Za-z]{2,}$/.test(nextClean));
+    if (!inStreet && (isStandaloneCell || (hasCountryHint && !adjacentPlainWord))) {
+      return { kind: 'COUNTRY', tier: 'CONTEXTUAL' };
+    }
+  }
+
+  // Bare-integer SHARE_COUNT (CONTEXTUAL): never protect house numbers leading a street segment!
+  if (
+    isTabularLine &&
+    /^\d{1,6}$/.test(clean) &&
+    prevSegTok !== undefined &&
+    !PO_OR_UNIT_PREFIX_RE.test(stripEdgePunctuation(prevSegTok.str)) &&
+    !isHouseNumberInStreetSegment(segTokens, localIdx)
+  ) {
+    return { kind: 'SHARE_COUNT', tier: 'CONTEXTUAL' };
+  }
+
   return null;
 }
 
@@ -346,56 +595,70 @@ export function detectProtectedSpans(page: PageData): ProtectedSpan[] {
     if (line === undefined) continue;
     const isTabular = tabularLines.has(lineIdx);
     const lineLower = line.text.toLowerCase();
+    const prevLineLower = lineIdx > 0 ? (lines[lineIdx - 1]?.text.toLowerCase() ?? '') : '';
 
-    detectPhraseProtectedSpans(page.pageIndex, line.tokens, spans);
+    detectPhraseProtectedSpans(page.pageIndex, line.tokens, lineLower, prevLineLower, spans);
 
     for (let i = 0; i < line.tokens.length; i += 1) {
       const tok = line.tokens[i];
       if (tok === undefined) continue;
-      const prevTok = i > 0 ? line.tokens[i - 1] : undefined;
-      const nextTok = i + 1 < line.tokens.length ? line.tokens[i + 1] : undefined;
-      const kind = classifySingleTokenProtection(tok, prevTok, nextTok, lineLower, isTabular, line.tokens);
-      if (kind !== null) {
-        addProtectedSpan(spans, page.pageIndex, kind, [tok], tok.str);
+      const classified = classifySingleTokenProtection(tok, i, lineLower, isTabular, line.tokens);
+      if (classified !== null) {
+        addProtectedSpan(spans, page.pageIndex, classified.kind, classified.tier, [tok], tok.str);
       }
     }
   }
   return spans;
 }
 
-const RECIPIENT_NAME_ANCHOR_LABELS = new Set<string>([
-  'recipient_name',
-  'inline_recipient',
-  'inline_employee',
-  'inline_taxpayer',
-  'inline_payee',
-  'inline_borrower',
-  'inline_student',
-  'inline_participant',
-  'inline_beneficiary',
-  'inline_holder',
-  'inline_owner',
-  'inline_partner',
-  'inline_shareholder',
-  'inline_account',
-]);
-
-function isAllowedProtectedOverride(candidate: RedactionSpan, prot: ProtectedSpan): boolean {
-  if (candidate.category === 'DOB' && (candidate.source === 'spatial' || candidate.anchorLabel !== undefined) && (prot.kind === 'TRADE_DATE' || prot.kind === 'TAX_YEAR')) {
-    return true;
-  }
-  if (candidate.category === 'ACCOUNT_NUMBER' && (candidate.source === 'spatial' || candidate.anchorLabel !== undefined) && (prot.kind === 'SHARE_COUNT' || prot.kind === 'CUSIP')) {
-    return true;
-  }
-  // Explicit recipient/employee name anchor takes precedence over FINANCIAL_INSTITUTION_PHRASES
-  // when a real taxpayer literally shares a brand name (e.g. RECIPIENT'S name: "William Blair").
+function getTier(prot: ProtectedSpan): ProtectionTier {
+  if (prot.tier !== undefined) return prot.tier;
   if (
-    candidate.category === 'NAME' &&
-    candidate.source === 'spatial' &&
-    candidate.anchorLabel !== undefined &&
-    RECIPIENT_NAME_ANCHOR_LABELS.has(candidate.anchorLabel) &&
-    prot.kind === 'FINANCIAL_INSTITUTION' &&
-    !hasLegalEntitySuffix(candidate.value ?? '', true)
+    prot.kind === 'DOLLAR' ||
+    prot.kind === 'PERCENTAGE' ||
+    prot.kind === 'ISIN' ||
+    prot.kind === 'TRADE_DATE' ||
+    (prot.kind === 'CUSIP' && isValidCusip(prot.label))
+  ) {
+    return 'HARD';
+  }
+  return 'CONTEXTUAL';
+}
+
+/**
+ * Single-owner override rule (P0-5):
+ *  - `CONTEXTUAL` never blocks a span whose source is `spatial`, `manual`, or `acroform`.
+ *  - `HARD` blocks only on token identity (never box-only overlap), with explicit overrides
+ *    for anchored DOB vs TRADE_DATE, anchored ACCOUNT_NUMBER vs SHARE_COUNT/CUSIP, and
+ *    anchored SSN/ITIN vs CUSIP.
+ */
+function isAllowedProtectedOverride(candidate: RedactionSpan, prot: ProtectedSpan): boolean {
+  if (candidate.source === 'manual') return true;
+
+  const tier = getTier(prot);
+  if (tier === 'CONTEXTUAL') {
+    if (candidate.source === 'spatial' || candidate.source === 'acroform' || candidate.source === 'output_closure') {
+      return true;
+    }
+    if (
+      (candidate.category === 'SSN' || candidate.category === 'ITIN') &&
+      candidate.source === 'pattern'
+    ) {
+      return true;
+    }
+  }
+
+  if (
+    candidate.category === 'DOB' &&
+    (candidate.source === 'spatial' || candidate.anchorLabel !== undefined) &&
+    (prot.kind === 'TRADE_DATE' || prot.kind === 'TAX_YEAR')
+  ) {
+    return true;
+  }
+  if (
+    candidate.category === 'ACCOUNT_NUMBER' &&
+    (candidate.source === 'spatial' || candidate.anchorLabel !== undefined) &&
+    (prot.kind === 'SHARE_COUNT' || prot.kind === 'CUSIP')
   ) {
     return true;
   }
@@ -403,12 +666,10 @@ function isAllowedProtectedOverride(candidate: RedactionSpan, prot: ProtectedSpa
     (candidate.category === 'SSN' || candidate.category === 'ITIN') &&
     prot.kind === 'CUSIP' &&
     (candidate.source === 'spatial' ||
+      candidate.source === 'acroform' ||
       candidate.anchorLabel === 'acroform_ssn_widget' ||
       candidate.anchorLabel === 'anchored_ssn')
   ) {
-    return true;
-  }
-  if (candidate.source === 'manual') {
     return true;
   }
   return false;
@@ -420,10 +681,13 @@ function isProtectedFromCandidate(candidate: RedactionSpan, prot: ProtectedSpan)
 }
 
 /**
- * Hard Zero-Corruption Filter:
- *  - Rejects or trims any candidate redaction span that overlaps a protected bounding box.
- *  - When splitting a STREET_ADDRESS around a protected US state code, skips trailing standalone ZIP codes
- *    so shared employer/employee city ZIPs are never over-redacted or falsely audited.
+ * Two-tier Zero-Corruption Filter (P0-5):
+ *  - `CONTEXTUAL` protections never veto `spatial`, `manual`, or `acroform` spans.
+ *  - `HARD` protections veto ONLY on token identity, NEVER on box-only overlap (adjacent boxes
+ *    are accepted so `safePaddedBar` clamps padding; hard base-box overlaps increment `rejectedCount`
+ *    so `computeAssurance` records `IDENTIFIER_REJECTED_BY_PROTECTION` -> `review`).
+ *  - Bare-ZIP drop after trimming applies ONLY when the bare-ZIP run immediately followed a
+ *    protected `US_STATE` token (never dropping 5-digit house numbers like `12345 S MAPLE ST`).
  */
 export function enforceZeroCorruption(
   candidates: readonly RedactionSpan[],
@@ -444,14 +708,26 @@ export function enforceZeroCorruption(
     const pageProt = protectedByPage.get(cand.page) ?? [];
     const activeProt = pageProt.filter((p) => isProtectedFromCandidate(cand, p));
     const blockedTokenSet = new Set<number>();
+    const protectedStateTokenSet = new Set<number>();
+    const hardActiveProt: ProtectedSpan[] = [];
+
     for (const p of activeProt) {
-      for (const idx of p.tokenIndices) blockedTokenSet.add(idx);
+      for (const idx of p.tokenIndices) {
+        blockedTokenSet.add(idx);
+        if (p.kind === 'US_STATE') protectedStateTokenSet.add(idx);
+      }
+      if (getTier(p) === 'HARD') hardActiveProt.push(p);
     }
 
     const overlapsProtectedToken = cand.tokenIndices.some((idx) => blockedTokenSet.has(idx));
-    const overlapsProtectedBox = activeProt.some((p) => bboxIntersects(cand.bbox, p.bbox, 0));
 
-    if (!overlapsProtectedToken && !overlapsProtectedBox) {
+    if (!overlapsProtectedToken) {
+      // P0-5 #3: Box-only overlap NEVER rejects an identifier; accept it (bar padding clamps in burn.ts).
+      // Record review flag only if the candidate's own base box physically overlaps a HARD protected box.
+      const baseOverlapsHard = hardActiveProt.some((p) => bboxIntersects(cand.bbox, p.bbox, 0));
+      if (baseOverlapsHard) {
+        rejectedCount += 1;
+      }
       accepted.push(cand);
       continue;
     }
@@ -461,67 +737,48 @@ export function enforceZeroCorruption(
       const tokenByIdx = new Map<number, PageToken>();
       for (const t of pageTokens) tokenByIdx.set(t.tokenIndex, t);
 
-      const keptTokens: PageToken[] = [];
-      for (const idx of cand.tokenIndices) {
-        if (blockedTokenSet.has(idx)) continue;
-        const tok = tokenByIdx.get(idx);
-        if (tok === undefined) continue;
-        const tokBox = bboxFromToken(tok);
-        if (activeProt.some((p) => bboxIntersects(tokBox, p.bbox, 0))) continue;
-        keptTokens.push(tok);
-      }
+      // Partition cand.tokenIndices into contiguous runs around blocked tokens, tracking whether
+      // each run immediately followed a protected US_STATE token.
+      const runs: { readonly tokens: PageToken[]; readonly precededByState: boolean }[] = [];
+      let curRun: PageToken[] = [];
+      let precededByState = false;
 
-      if (keptTokens.length > 0) {
-        const trimmedBBox: BBox = bboxUnion(keptTokens.map(bboxFromToken));
-        const trimmedValue = keptTokens.map((t) => t.str).join(' ');
-        if (!activeProt.some((p) => bboxIntersects(trimmedBBox, p.bbox, 0))) {
-          if (cand.category === 'STREET_ADDRESS' && BARE_ZIP_RE.test(trimmedValue.trim())) {
-            rejectedCount += 1;
-            continue;
+      for (const idx of cand.tokenIndices) {
+        if (blockedTokenSet.has(idx)) {
+          if (curRun.length > 0) {
+            runs.push({ tokens: curRun, precededByState });
+            curRun = [];
           }
-          accepted.push({
-            ...cand,
-            bbox: trimmedBBox,
-            tokenIndices: keptTokens.map((t) => t.tokenIndex),
-            value: trimmedValue,
-          });
+          precededByState = protectedStateTokenSet.has(idx);
           continue;
         }
-        let run: PageToken[] = [];
-        let subIdx = 0;
-        const flushRun = (): void => {
-          if (run.length === 0) return;
-          const runVal = run.map((t) => t.str).join(' ').trim();
-          if (cand.category === 'STREET_ADDRESS' && BARE_ZIP_RE.test(runVal)) {
-            run = [];
-            return;
-          }
-          const runBox = bboxUnion(run.map(bboxFromToken));
-          if (!activeProt.some((p) => bboxIntersects(runBox, p.bbox, 0))) {
-            accepted.push({
-              ...cand,
-              id: `${cand.id}_s${subIdx}`,
-              bbox: runBox,
-              tokenIndices: run.map((t) => t.tokenIndex),
-              value: runVal,
-            });
-            subIdx += 1;
-          }
-          run = [];
-        };
-        for (const tok of keptTokens) {
-          const tentative = [...run, tok];
-          const box = bboxUnion(tentative.map(bboxFromToken));
-          if (activeProt.some((p) => bboxIntersects(box, p.bbox, 0))) {
-            flushRun();
-            run = [tok];
-          } else {
-            run = tentative;
-          }
+        const tok = tokenByIdx.get(idx);
+        if (tok !== undefined) {
+          curRun.push(tok);
         }
-        flushRun();
-        if (subIdx > 0) continue;
       }
+      if (curRun.length > 0) {
+        runs.push({ tokens: curRun, precededByState });
+      }
+
+      let emitted = 0;
+      for (const r of runs) {
+        const runVal = r.tokens.map((t) => t.str).join(' ').trim();
+        // P0-5 #6: Only drop a trailing bare 5-digit ZIP when it immediately follows a protected US_STATE token!
+        if (cand.category === 'STREET_ADDRESS' && r.precededByState && BARE_ZIP_RE.test(runVal)) {
+          continue;
+        }
+        const runBox = bboxUnion(r.tokens.map(bboxFromToken));
+        accepted.push({
+          ...cand,
+          id: runs.length === 1 ? cand.id : `${cand.id}_s${emitted}`,
+          bbox: runBox,
+          tokenIndices: r.tokens.map((t) => t.tokenIndex),
+          value: runVal,
+        });
+        emitted += 1;
+      }
+      if (emitted > 0) continue;
     }
 
     rejectedCount += 1;
@@ -530,4 +787,4 @@ export function enforceZeroCorruption(
   return { accepted, rejectedCount };
 }
 
-export { hasLegalEntitySuffix };
+export { hasLegalEntitySuffix, isAmbiguousBrandPhrase };

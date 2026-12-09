@@ -5,11 +5,10 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import TesseractCore from 'tesseract.js-core/tesseract-core-simd-lstm.js';
+import { orchestratePageOcr } from '../core/ocrOrchestrate.ts';
 import {
   EXPECTED_ENG_TRAINEDDATA_SHA256,
-  mergeSparseOcrWords,
   parseTesseractTsvWords,
-  scoreOcrWords,
   type TesseractCoreInstance,
 } from '../core/tesseractTsv.ts';
 import type { OcrAdapter, OcrRecognitionResult, OcrWordBox, RotationDegrees } from '../core/types.ts';
@@ -56,36 +55,9 @@ function loadVerifiedTraineddata(filePath: string): Uint8Array {
   return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
-async function rotatePngClockwise(
-  imageBytes: Uint8Array,
-  angleDeg: RotationDegrees,
-): Promise<{ readonly bytes: Uint8Array; readonly width: number; readonly height: number }> {
-  const canvasMod = await loadNodeCanvasModule();
-  const img = await canvasMod.loadImage(Buffer.from(imageBytes.buffer, imageBytes.byteOffset, imageBytes.byteLength));
-  const srcW = img.width;
-  const srcH = img.height;
-  const dstW = angleDeg === 90 || angleDeg === 270 ? srcH : srcW;
-  const dstH = angleDeg === 90 || angleDeg === 270 ? srcW : srcH;
-
-  const canvas = canvasMod.createCanvas(dstW, dstH);
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, dstW, dstH);
-  ctx.translate(dstW / 2, dstH / 2);
-  ctx.rotate((angleDeg * Math.PI) / 180);
-  ctx.drawImage(img, -srcW / 2, -srcH / 2);
-
-  const buf = canvas.toBuffer('image/png');
-  return {
-    bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
-    width: dstW,
-    height: dstH,
-  };
-}
-
 /**
  * 100% offline Node Tesseract LSTM OCR adapter using tesseract.js-core WASM directly.
- * Zero CDN fetches and zero shared /tmp caches: requires a local SHA-256-verified eng.traineddata file.
+ * Delegates rotation + sparse-pass orchestration to shared `core/ocrOrchestrate.ts` (P1-9).
  */
 export class NodeTesseractOcrAdapter implements OcrAdapter {
   private readonly explicitOcrDataPath: string | undefined;
@@ -131,14 +103,17 @@ export class NodeTesseractOcrAdapter implements OcrAdapter {
     return { mod: rawMod, api };
   }
 
-  private recognizePngSync(
-    mod: TesseractCoreInstance,
-    api: InstanceType<TesseractCoreInstance['TessBaseAPI']>,
+  public async recognizePng(
     pngBytes: Uint8Array,
     psm = 3,
-  ): OcrWordBox[] {
+    dpi = 300,
+  ): Promise<readonly OcrWordBox[]> {
+    const { mod, api } = await this.ensureInitialized();
     mod.FS.writeFile('/input', pngBytes);
     try {
+      if (typeof api.SetVariable === 'function') {
+        api.SetVariable('user_defined_dpi', String(Math.round(dpi)));
+      }
       if (typeof api.SetPageSegMode === 'function') {
         api.SetPageSegMode(psm);
       }
@@ -156,45 +131,39 @@ export class NodeTesseractOcrAdapter implements OcrAdapter {
     }
   }
 
+  public async rotatePng(
+    imageBytes: Uint8Array,
+    angleDeg: RotationDegrees,
+  ): Promise<{ readonly bytes: Uint8Array; readonly width: number; readonly height: number }> {
+    const canvasMod = await loadNodeCanvasModule();
+    const img = await canvasMod.loadImage(Buffer.from(imageBytes.buffer, imageBytes.byteOffset, imageBytes.byteLength));
+    const srcW = img.width;
+    const srcH = img.height;
+    const dstW = angleDeg === 90 || angleDeg === 270 ? srcH : srcW;
+    const dstH = angleDeg === 90 || angleDeg === 270 ? srcW : srcH;
+
+    const canvas = canvasMod.createCanvas(dstW, dstH);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, dstW, dstH);
+    ctx.translate(dstW / 2, dstH / 2);
+    ctx.rotate((angleDeg * Math.PI) / 180);
+    ctx.drawImage(img, -srcW / 2, -srcH / 2);
+
+    const buf = canvas.toBuffer('image/png');
+    return {
+      bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+      width: dstW,
+      height: dstH,
+    };
+  }
+
   public async recognizePage(
     imageBytes: Uint8Array,
     imageWidth: number,
     imageHeight: number,
   ): Promise<OcrRecognitionResult> {
-    const { mod, api } = await this.ensureInitialized();
-    const words0 = this.recognizePngSync(mod, api, imageBytes, 3);
-    let best = scoreOcrWords(words0, 0, imageWidth, imageHeight);
-    let bestBytes: Uint8Array = imageBytes;
-
-    const looksUpright = best.keywordHits >= 2 && best.goodWordCount >= 10 && best.meanConfidence >= 62;
-    if (!looksUpright) {
-      const candidateAngles: readonly RotationDegrees[] = [180, 90, 270];
-      for (const angle of candidateAngles) {
-        const rotated = await rotatePngClockwise(imageBytes, angle);
-        const rotWords = this.recognizePngSync(mod, api, rotated.bytes, 3);
-        const attempt = scoreOcrWords(rotWords, angle, rotated.width, rotated.height);
-        if (attempt.score > best.score) {
-          best = attempt;
-          bestBytes = rotated.bytes;
-        }
-        if (best.keywordHits >= 4 && best.goodWordCount >= 15 && best.meanConfidence >= 65) {
-          break;
-        }
-      }
-    }
-
-    let finalWords = best.words;
-    if (typeof api.SetPageSegMode === 'function') {
-      const sparseWords = this.recognizePngSync(mod, api, bestBytes, 11);
-      finalWords = mergeSparseOcrWords(best.words, sparseWords);
-    }
-
-    return {
-      words: finalWords,
-      rotationDeg: best.rotationDeg,
-      uprightWidth: best.uprightWidth,
-      uprightHeight: best.uprightHeight,
-    };
+    return orchestratePageOcr(this, imageBytes, imageWidth, imageHeight, 300);
   }
 
   public async dispose(): Promise<void> {

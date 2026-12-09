@@ -366,6 +366,82 @@ export async function createSyntheticVectorOutlinedW2Pdf(): Promise<Uint8Array> 
 }
 
 /**
+ * Generates a partial vector-outlined W-2 PDF (P0-1 / Exit Criterion #8):
+ * >1,000 chars of digital text labels, wages, state, and boilerplate, with ONLY the employee
+ * SSN/name/street block (~40 glyphs, well below legacy op-list thresholds) drawn as vector paths
+ * using either filled (`fill`) or stroked (`stroke`) operators.
+ */
+export async function createPartialOutlinedW2Pdf(mode: 'fill' | 'stroke' = 'fill'): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([612, 792]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+
+  page.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 745, size: 12, font, color: rgb(0, 0, 0) });
+  page.drawText("a Employee's social security number", { x: 40, y: 710, size: 9, font, color: rgb(0, 0, 0) });
+  page.drawText('1 Wages, tips, other compensation: $94,200.00', { x: 300, y: 710, size: 10, font, color: rgb(0, 0, 0) });
+  page.drawText("e Employee's name and address", { x: 40, y: 650, size: 9, font, color: rgb(0, 0, 0) });
+  page.drawText('15 State: CA', { x: 300, y: 650, size: 10, font, color: rgb(0, 0, 0) });
+  page.drawText('ANYWHERE, CA 94105', { x: 40, y: 560, size: 11, font, color: rgb(0, 0, 0) });
+
+  for (let i = 0; i < 12; i += 1) {
+    page.drawText(
+      `Notice ${i + 1}: Attach Copy B to your federal return. Keep Copy C for your records and refer to Form 1040 instructions.`,
+      { x: 36, y: 460 - i * 14, size: 8, font, color: rgb(0, 0, 0) },
+    );
+  }
+
+  const drawOutlined = (text: string, x: number, yFromTop: number, fontSize: number): void => {
+    const scale = fontSize / 14;
+    let cx = x;
+    for (const ch of text.toUpperCase()) {
+      const strokes = OUTLINE_STROKES[ch];
+      if (strokes !== undefined) {
+        if (mode === 'fill') {
+          const parts: string[] = [];
+          for (const poly of strokes) {
+            for (let i = 0; i < poly.length - 1; i += 1) {
+              const p0 = poly[i];
+              const p1 = poly[i + 1];
+              if (p0 !== undefined && p1 !== undefined) {
+                parts.push(capsuleSvgPath(p0[0], p0[1], p1[0], p1[1], 0.85));
+              }
+            }
+          }
+          page.drawSvgPath(parts.join(' '), { x: cx, y: 792 - yFromTop, scale, color: rgb(0, 0, 0) });
+        } else {
+          // Stroked hairline outlines (mode === 'stroke', zero fill ops!)
+          const parts: string[] = [];
+          for (const poly of strokes) {
+            if (poly.length < 2) continue;
+            const first = poly[0]!;
+            let d = `M ${first[0].toFixed(2)} ${first[1].toFixed(2)}`;
+            for (let i = 1; i < poly.length; i += 1) {
+              const p = poly[i]!;
+              d += ` L ${p[0].toFixed(2)} ${p[1].toFixed(2)}`;
+            }
+            parts.push(d);
+          }
+          page.drawSvgPath(parts.join(' '), {
+            x: cx,
+            y: 792 - yFromTop,
+            scale,
+            borderColor: rgb(0, 0, 0),
+            borderWidth: 1.7,
+          });
+        }
+      }
+      cx += (ch === ' ' ? 7 : 11.5) * scale;
+    }
+  };
+
+  drawOutlined('XXX-XX-1234', 40, 102, 13);
+  drawOutlined('JORDAN SMITH', 40, 166, 13);
+  drawOutlined('1234 S MAPLE ST', 40, 194, 13);
+
+  return doc.save();
+}
+
+/**
  * Generates a normal digital W-2 PDF with heavy stroked table grid lines and shaded rectangles
  * (~140 vector grid lines/boxes, zero outlined glyphs) to verify OCR does NOT spuriously trigger.
  */

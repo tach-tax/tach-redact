@@ -118,7 +118,7 @@ async function handleInit(req: InitWorkerRequest): Promise<void> {
 
 async function handleRedact(req: RedactPdfRequest): Promise<void> {
   const { jobId } = req;
-  postProgress(jobId, 'extract', 'Reading PDF structure locally...');
+  postProgress(jobId, 'extract', 'Reading PDF structure and checking page ink locally...');
 
   let sourceBytes: Uint8Array;
   if (req.useSyntheticSample) {
@@ -144,10 +144,13 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
     {
       redactEin: req.redactEin,
       enableNer: req.enableNer,
-      ocrMode: 'auto',
+      ocrMode: req.ocrMode ?? 'auto',
+      verifyOutputPixels: req.verifyOutputPixels ?? true,
       checkInk: true,
     },
   );
+  postProgress(jobId, 'burn', 'Burned redacted pages cleanly...');
+  postProgress(jobId, 'audit', `Completed self-audit (${result.report.assurance.level}).`);
 
   // Store source & result buffers in worker memory so any page (1..N) can be rendered lazily on demand.
   storedJobs.set(jobId, {
@@ -212,6 +215,13 @@ function isWorkerRequest(value: unknown): value is WorkerRequest {
   const t = Reflect.get(value, 'type');
   return t === 'init' || t === 'redact' || t === 'render_page' || t === 'dispose_job';
 }
+
+globalThis.addEventListener('messageerror', () => {
+  postWorkerMessage({
+    type: 'error',
+    message: 'Worker message deserialization failed.',
+  });
+});
 
 globalThis.addEventListener('message', (event: Event) => {
   const data: unknown = Reflect.get(event, 'data');

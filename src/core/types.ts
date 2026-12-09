@@ -16,7 +16,8 @@ export type RedactionCategory =
   | 'ACCOUNT_NUMBER'
   | 'EIN'
   | 'EMAIL'
-  | 'PHONE';
+  | 'PHONE'
+  | 'BARCODE';
 
 export const REDACTION_CATEGORIES: readonly RedactionCategory[] = [
   'SSN',
@@ -28,6 +29,7 @@ export const REDACTION_CATEGORIES: readonly RedactionCategory[] = [
   'EIN',
   'EMAIL',
   'PHONE',
+  'BARCODE',
 ] as const;
 
 export type RedactionSource =
@@ -36,11 +38,18 @@ export type RedactionSource =
   | 'ner'
   | 'propagation'
   | 'header_repeat'
-  | 'manual';
+  | 'manual'
+  | 'acroform'
+  | 'barcode'
+  | 'output_closure';
 
 export type OcrMode = 'auto' | 'always' | 'never';
 
 export type RotationDegrees = 0 | 90 | 180 | 270;
+
+export type TokenProvenance = 'text' | 'annot' | 'ocr';
+
+export type ProtectionTier = 'HARD' | 'CONTEXTUAL';
 
 export type ProtectedKind =
   | 'DOLLAR'
@@ -65,6 +74,12 @@ export interface BBox {
   readonly h: number;
 }
 
+export interface LumaImage {
+  readonly data: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface PageToken {
   readonly str: string;
   readonly x: number;
@@ -74,9 +89,23 @@ export interface PageToken {
   readonly fontSize: number;
   readonly page: number;
   readonly tokenIndex: number;
+  readonly provenance?: TokenProvenance;
+  readonly untrusted?: boolean;
+  readonly angleDeg?: number;
   readonly widgetRect?: BBox;
   readonly widgetCategory?: 'SSN' | 'COMB9';
   readonly isSubSpanSplit?: boolean;
+}
+
+export interface PageCoverage {
+  readonly pageIndex: number;
+  readonly basis: 'text' | 'ocr' | 'text+ocr';
+  readonly glyphClusters: number;
+  readonly explainedByText: number;
+  readonly explainedByOcr: number;
+  readonly unexplained: number;
+  readonly ocrMeanConf: number | null;
+  readonly unreadHandwritingRegions?: number;
 }
 
 export interface PageData {
@@ -93,13 +122,21 @@ export interface PageData {
   readonly rasterImageCoverage?: number;
   readonly hasOpaqueAnnotations?: boolean;
   readonly hasVectorOutlinedText?: boolean;
-  /** Single full-page unrotated raster image with zero text/opaque annotations (shared OCR + Burn choice). */
-  readonly useNativeRaster?: boolean;
+  readonly hasUnparseableOps?: boolean;
+  readonly hasXfa?: boolean;
+  readonly appearanceRects?: readonly BBox[];
+  readonly emptyAppearanceRects?: readonly BBox[];
+  readonly textWidgetRects?: readonly BBox[];
+  readonly ocrRegions?: readonly BBox[];
+  readonly barcodeBoxes?: readonly BBox[];
+  readonly ocrMeanConfidence?: number;
+  readonly coverage?: PageCoverage;
 }
 
 export interface ProtectedSpan {
   readonly page: number;
   readonly kind: ProtectedKind;
+  readonly tier?: ProtectionTier;
   readonly bbox: BBox;
   readonly tokenIndices: readonly number[];
   readonly label: string;
@@ -129,11 +166,45 @@ export interface PublicRedactionBox {
   readonly source: RedactionSource;
 }
 
+export type AssuranceLevel = 'verified' | 'review' | 'blocked';
+
+export type AssuranceReasonCode =
+  | 'AUDIT_LEAK_OR_RESIDUAL'
+  | 'RESIDUAL_PIXEL_FINDING'
+  | 'UNSCANNED_PAGE'
+  | 'VISUAL_BAR_FAILED'
+  | 'ZERO_REDACTIONS'
+  | 'EXPECTED_IDENTIFIER_MISSING'
+  | 'NER_UNAVAILABLE'
+  | 'NER_DISABLED'
+  | 'UNREAD_REGIONS'
+  | 'LOW_OCR_CONFIDENCE'
+  | 'PIXEL_VERIFY_SKIPPED'
+  | 'OUTPUT_PIXEL_REBURN'
+  | 'IDENTIFIER_REJECTED_BY_PROTECTION'
+  | 'XFA_UNSUPPORTED';
+
+export interface AssuranceReason {
+  readonly code: AssuranceReasonCode;
+  readonly severity: 'blocked' | 'review';
+  readonly message: string;
+  readonly pages?: readonly number[];
+}
+
+export interface AssuranceVerdict {
+  readonly level: AssuranceLevel;
+  readonly reasons: readonly AssuranceReason[];
+}
+
 export interface SelfAuditResult {
   readonly passed: boolean;
   readonly leakedValueCount: number;
   readonly leakedBytesCount: number;
   readonly residualPatternCount: number;
+  readonly residualPixelFindings?: number;
+  readonly pixelVerificationRun?: boolean;
+  readonly pixelReburnCount?: number;
+  readonly barStraddleClean?: boolean;
   readonly metadataClean: boolean;
   readonly structuralClean: boolean;
   readonly protectedTokensInput: number;
@@ -156,7 +227,9 @@ export interface RedactionReport {
   readonly protectedTokenCount: number;
   readonly rejectedProtectedCount?: number;
   readonly droppedHiddenTokenCount: number;
+  readonly coverage: readonly PageCoverage[];
   readonly selfAudit: SelfAuditResult;
+  readonly assurance: AssuranceVerdict;
   readonly warnings: readonly string[];
 }
 
@@ -165,6 +238,7 @@ export interface RedactOptions {
   readonly ocrMode?: OcrMode;
   readonly enableNer?: boolean;
   readonly checkInk?: boolean;
+  readonly verifyOutputPixels?: boolean;
   readonly manualBoxes?: readonly RedactionSpan[];
 }
 
@@ -186,6 +260,9 @@ export interface RenderedPageImage {
 export interface CanvasSurface {
   readonly width: number;
   readonly height: number;
+  readLuma?(): LumaImage;
+  cropRegion?(px: number, py: number, pw: number, ph: number): CanvasSurface;
+  resizeTo?(targetWidth: number, targetHeight: number): CanvasSurface;
   sampleInkRatio(px: number, py: number, pw: number, ph: number): number;
   drawRedactionBar(px: number, py: number, pw: number, ph: number, label: string): void;
   rotateInPlace?(angleDeg: number): void;
@@ -231,6 +308,15 @@ export interface OcrAdapter {
     imageWidth: number,
     imageHeight: number,
   ): Promise<readonly OcrWordBox[] | OcrRecognitionResult>;
+  recognizePng?(
+    pngBytes: Uint8Array,
+    psm: number,
+    dpi?: number,
+  ): Promise<readonly OcrWordBox[]>;
+  rotatePng?(
+    pngBytes: Uint8Array,
+    angleDeg: RotationDegrees,
+  ): Promise<{ readonly bytes: Uint8Array; readonly width: number; readonly height: number }>;
 }
 
 export interface OnnxNerInput {

@@ -1,5 +1,27 @@
-export { runSelfAudit } from './audit.ts';
-export { burnAndRebuildPdf, selectAdaptiveDpi, toWinAnsiSafe, type BurnOutput } from './burn.ts';
+export {
+  FORM_FLOORS,
+  LOW_OCR_CONFIDENCE_THRESHOLD,
+  buildSafeOutputFilename,
+  computeAssurance,
+  type AssuranceInput,
+  type FormIdentifierFloor,
+} from './assurance.ts';
+export {
+  boundedLevenshtein,
+  fuzzyMatchesRedactedValue,
+  runSelfAudit,
+  verifyOutputPixels,
+  type OutputPixelVerificationResult,
+  type SelfAuditOptions,
+} from './audit.ts';
+export {
+  burnAndRebuildPdf,
+  safePaddedBar,
+  selectAdaptiveDpi,
+  toWinAnsiSafe,
+  type BurnOutput,
+  type BurnedPageSurface,
+} from './burn.ts';
 export {
   bboxExpand,
   bboxFromToken,
@@ -14,17 +36,69 @@ export {
   normalizeBBox,
   splitRawTextItemsToWordTokens,
   unrotateBBoxFromUpright,
+  type OrientedRunBasis,
   type RawTextItem,
   type TextLine,
 } from './geometry.ts';
+export {
+  BAR_FILL_COLOR,
+  BAR_LABEL_COLOR,
+  INK_LUMA_THRESHOLD,
+  INK_SCAN_DPI,
+  INK_SCAN_MAX_DIM_PX,
+  VISIBLE_TOKEN_LUMA_THRESHOLD,
+  buildInkMask,
+  componentsStraddling,
+  detectBarcodeRegions,
+  findConnectedComponents,
+  findUnexplainedGlyphClusters,
+  hashLumaRegion,
+  mergeOcrRegions,
+  removeGridRules,
+  rgbaToLuma,
+  sampleInkRatioFromLuma,
+  snapBarToInkGaps,
+  type InkAnalysisResult,
+  type InkComponent,
+} from './inkMap.ts';
 export { detectNerSpans, titleCaseAllCapsLinePreserveLength } from './ner.ts';
 export { enrichPagesWithOcr, shouldRunOcrOnPage } from './ocr.ts';
-export { detectPatternSpans, isPlausibleAccountValue, isValidAbaRouting, type PatternOptions } from './patterns.ts';
+export {
+  orchestratePageOcr,
+  orchestrateRegionOcr,
+  type LowLevelOcrRunner,
+  type RegionOcrResult,
+} from './ocrOrchestrate.ts';
+export {
+  compactDigitRuns,
+  confusableDigitView,
+  isIdentifierShapedOcrWord,
+  mergeOcrPasses,
+  sanitizeOcrWords,
+  type CompactDigitRun,
+} from './ocrText.ts';
+export {
+  detectPatternSpans,
+  isPlausibleAccountValue,
+  isValidAbaRouting,
+  isValidIban,
+  normalizeForPatternDetection,
+  type PatternOptions,
+} from './patterns.ts';
+export {
+  computeTextRunGeometry,
+  extractPagesWithPdfjs,
+  hasUntrustedChars,
+  type PdfJsDocumentLike,
+  type PdfJsLoadingTaskLike,
+  type PdfJsModuleLike,
+  type PdfJsPageLike,
+} from './pdfjsExtract.ts';
 export { redactPdf } from './pipeline.ts';
 export {
   detectRepeatedHeaderFooterSpans,
-  propagateDocumentWide,
   expandTiltedOcrNames,
+  propagateDocumentWide,
   recoverNamesAboveStreetAddresses,
   recoverStreetAddressesBelowNames,
 } from './propagate.ts';
@@ -32,6 +106,7 @@ export {
   FINANCIAL_INSTITUTION_PHRASES,
   detectProtectedSpans,
   enforceZeroCorruption,
+  findMatchedFinancialBrandPhrase,
   isFinancialInstitutionText,
   isTaxFormBoilerplate,
   isValidCusip,
@@ -51,9 +126,14 @@ export {
 export { UnigramTokenizer, type TokenOffset, type TokenWindow } from './tokenizer.ts';
 export {
   REDACTION_CATEGORIES,
+  type AssuranceLevel,
+  type AssuranceReason,
+  type AssuranceReasonCode,
+  type AssuranceVerdict,
   type BBox,
   type CanvasAdapter,
   type CanvasSurface,
+  type LumaImage,
   type OcrAdapter,
   type OcrMode,
   type OcrRecognitionResult,
@@ -61,12 +141,14 @@ export {
   type OnnxNerAdapter,
   type OnnxNerInput,
   type OnnxNerOutput,
+  type PageCoverage,
   type PageData,
   type PageToken,
   type PdfExtractorAdapter,
   type PipelineAdapters,
   type ProtectedKind,
   type ProtectedSpan,
+  type ProtectionTier,
   type PublicRedactionBox,
   type RedactOptions,
   type RedactResult,
@@ -77,6 +159,14 @@ export {
   type RenderedPageImage,
   type RotationDegrees,
   type SelfAuditResult,
+  type TokenProvenance,
 } from './types.ts';
 export * from './workerProtocol.ts';
-export { CONFIRMED_NER_FINANCIAL_INSTITUTION_PHRASES, SAFE_SINGLE_TOKEN_FINANCIAL_BRANDS, hasLegalEntitySuffix } from './financialBrands.ts';
+export {
+  CONFIRMED_NER_FINANCIAL_INSTITUTION_PHRASES,
+  PERSON_SHAPED_BRANDS,
+  SAFE_SINGLE_TOKEN_FINANCIAL_BRANDS,
+  STREET_SHAPED_BRANDS,
+  hasLegalEntitySuffix,
+  isAmbiguousBrandPhrase,
+} from './financialBrands.ts';

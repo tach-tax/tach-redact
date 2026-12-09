@@ -1,4 +1,4 @@
-import type { BBox, PageToken, RotationDegrees } from './types.ts';
+import type { BBox, PageToken, RotationDegrees, TokenProvenance } from './types.ts';
 
 export interface TextLine {
   readonly page: number;
@@ -19,14 +19,14 @@ export function bboxIntersects(a: BBox, b: BBox, margin = 0): boolean {
   return (
     a.x - margin < b.x + b.w &&
     a.x + a.w + margin > b.x &&
-    a.y - margin < b.y + b.h * 0.5 &&
+    a.y - margin < b.y + b.h &&
     a.y + a.h + margin > b.y
   );
 }
 
 export function bboxOverlapArea(a: BBox, b: BBox): number {
   const xOverlap = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
-  const yOverlap = Math.max(0, Math.min(a.y + a.h, b.y + b.h * 0.5) - Math.max(a.y, b.y));
+  const yOverlap = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
   return xOverlap * yOverlap;
 }
 
@@ -116,6 +116,19 @@ export function unrotateBBoxFromUpright(
   };
 }
 
+/** Oriented text-run basis in top-left viewport coordinates for exact 4-corner rotated word boxes (P1-1). */
+export interface OrientedRunBasis {
+  readonly originX: number;
+  readonly originY: number;
+  readonly ux: number;
+  readonly uy: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly advance: number;
+  readonly ascent: number;
+  readonly descent: number;
+}
+
 export interface RawTextItem {
   readonly str: string;
   readonly x: number;
@@ -123,12 +136,61 @@ export interface RawTextItem {
   readonly w: number;
   readonly h: number;
   readonly fontSize: number;
+  readonly provenance?: TokenProvenance;
+  readonly untrusted?: boolean;
+  readonly angleDeg?: number;
+  readonly runBasis?: OrientedRunBasis;
   readonly widgetRect?: BBox;
   readonly widgetCategory?: 'SSN' | 'COMB9';
 }
 
+function charWeight(ch: string): number {
+  if (/[0-9]/.test(ch)) return 0.72;
+  if (ch === '-' || ch === '\u2013' || ch === '\u2011' || ch === '\u2014' || ch === '\u2212') return 0.42;
+  if (ch === ' ') return 0.38;
+  if (/[ilI.,|!':;()[\]\\/]/.test(ch)) return 0.36;
+  if (/[fjrt]/.test(ch)) return 0.45;
+  if (/[mw]/.test(ch)) return 1.05;
+  if (/[MW@#%&]/.test(ch)) return 1.22;
+  if (/[a-z]/.test(ch)) return 0.68;
+  if (/[JLTFEPSZ]/.test(ch)) return 0.8;
+  if (/[A-Z]/.test(ch)) return 0.95;
+  return 0.78;
+}
+
+function computeOrientedSubBox(
+  basis: OrientedRunBasis,
+  fracStart: number,
+  fracEnd: number,
+): BBox {
+  const s0 = basis.advance * fracStart;
+  const s1 = basis.advance * fracEnd;
+  const x0 = basis.originX + s0 * basis.ux - basis.descent * basis.vx;
+  const y0 = basis.originY + s0 * basis.uy - basis.descent * basis.vy;
+  const x1 = basis.originX + s1 * basis.ux - basis.descent * basis.vx;
+  const y1 = basis.originY + s1 * basis.uy - basis.descent * basis.vy;
+  const x2 = basis.originX + s1 * basis.ux + basis.ascent * basis.vx;
+  const y2 = basis.originY + s1 * basis.uy + basis.ascent * basis.vy;
+  const x3 = basis.originX + s0 * basis.ux + basis.ascent * basis.vx;
+  const y3 = basis.originY + s0 * basis.uy + basis.ascent * basis.vy;
+
+  const minX = Math.max(0, Math.min(x0, x1, x2, x3));
+  const minY = Math.max(0, Math.min(y0, y1, y2, y3));
+  const maxX = Math.max(x0, x1, x2, x3);
+  const maxY = Math.max(y0, y1, y2, y3);
+  return {
+    x: minX,
+    y: minY,
+    w: Math.max(2, maxX - minX),
+    h: Math.max(2, maxY - minY),
+  };
+}
+
+const ZIP_PLUS4_WORD_RE = /^(\d{5})([-\u2010-\u2014\u2212]\d{4})([,;.]?)$/;
+
 /**
- * Splits a multi-word pdfjs text item into per-word PageTokens with proportional x/w bboxes.
+ * Splits a multi-word pdfjs text item into per-word PageTokens with realistic proportional
+ * upper/lowercase x/w bboxes, exact 4-corner rotated run boxes (P1-1), and ZIP+4 suffix splitting (P1-5).
  */
 export function splitRawTextItemsToWordTokens(
   items: readonly RawTextItem[],
@@ -136,42 +198,72 @@ export function splitRawTextItemsToWordTokens(
 ): PageToken[] {
   const tokens: PageToken[] = [];
   let tokenIndex = 0;
+
   for (const item of items) {
     const raw = item.str;
     if (raw.trim().length === 0) continue;
-    // Tabular digits 0-9 (including '1') have uniform width ~1.0; hyphens are narrow (~0.55).
-    const charWeight = (ch: string): number => {
-      if (/[0-9]/.test(ch)) return 1.0;
-      if (ch === '-' || ch === '\u2013' || ch === '\u2011') return 0.55;
-      if (/[iIl.,|!':;()\[\]\\\/]/.test(ch)) return 0.45;
-      if (/[mwMW@#%&]/.test(ch)) return 1.38;
-      if (ch === ' ') return 0.52;
-      return 1.0;
-    };
+
     const cumW: number[] = [0];
     for (let ci = 0; ci < raw.length; ci += 1) {
       cumW.push((cumW[ci] ?? 0) + charWeight(raw[ci] ?? 'a'));
     }
     const totalWeight = Math.max(cumW[raw.length] ?? 1, 1);
-    const matches = [...raw.matchAll(/\S+/g)];
-    const isSubSpanSplit = matches.length > 1;
-    for (const m of matches) {
+    const rawMatches = [...raw.matchAll(/\S+/g)];
+    const pieces: { readonly word: string; readonly offset: number; readonly endOffset: number }[] = [];
+
+    for (const m of rawMatches) {
       const word = m[0];
       const offset = m.index ?? 0;
       const endOffset = Math.min(raw.length, offset + word.length);
-      const fracStart = (cumW[offset] ?? 0) / totalWeight;
-      const fracWidth = Math.max(0.04, ((cumW[endOffset] ?? totalWeight) - (cumW[offset] ?? 0)) / totalWeight);
-      const wordX = item.x + item.w * fracStart;
-      const wordW = Math.max(item.w * fracWidth, Math.min(item.fontSize * 0.45 * word.length, Math.max(item.w, 4)));
+      const zip4 = ZIP_PLUS4_WORD_RE.exec(word);
+      if (zip4 !== null && zip4[1] !== undefined && zip4[2] !== undefined) {
+        const zip5 = zip4[1];
+        const plus4 = `${zip4[2]}${zip4[3] ?? ''}`;
+        pieces.push({ word: zip5, offset, endOffset: offset + zip5.length });
+        pieces.push({ word: plus4, offset: offset + zip5.length, endOffset });
+      } else {
+        pieces.push({ word, offset, endOffset });
+      }
+    }
+
+    const isSubSpanSplit = pieces.length > 1;
+    const isRotated = item.angleDeg !== undefined && Math.abs(item.angleDeg % 360) > 5 && Math.abs((item.angleDeg % 360) - 360) > 5;
+
+    for (const piece of pieces) {
+      const fracStart = (cumW[piece.offset] ?? 0) / totalWeight;
+      const fracEnd = (cumW[piece.endOffset] ?? totalWeight) / totalWeight;
+      const fracWidth = Math.max(0.04, fracEnd - fracStart);
+
+      let wordX: number;
+      let wordY: number;
+      let wordW: number;
+      let wordH: number;
+
+      if (isRotated && item.runBasis !== undefined) {
+        const box = computeOrientedSubBox(item.runBasis, fracStart, Math.min(1, fracStart + fracWidth));
+        wordX = box.x;
+        wordY = box.y;
+        wordW = box.w;
+        wordH = box.h;
+      } else {
+        wordX = item.x + item.w * fracStart;
+        wordY = item.y;
+        wordW = Math.max(item.w * fracWidth, Math.min(item.fontSize * 0.42 * piece.word.length, Math.max(item.w, 4)));
+        wordH = Math.max(item.h, item.fontSize, 6);
+      }
+
       tokens.push({
-        str: word,
+        str: piece.word,
         x: wordX,
-        y: item.y,
+        y: wordY,
         w: wordW,
-        h: Math.max(item.h, item.fontSize, 6),
+        h: wordH,
         fontSize: Math.max(item.fontSize, 6),
         page: pageIndex,
         tokenIndex,
+        ...(item.provenance !== undefined ? { provenance: item.provenance } : {}),
+        ...(item.untrusted === true ? { untrusted: true } : {}),
+        ...(item.angleDeg !== undefined && item.angleDeg !== 0 ? { angleDeg: item.angleDeg } : {}),
         ...(item.widgetRect !== undefined ? { widgetRect: item.widgetRect } : {}),
         ...(item.widgetCategory !== undefined ? { widgetCategory: item.widgetCategory } : {}),
         ...(isSubSpanSplit ? { isSubSpanSplit: true } : {}),
@@ -184,58 +276,26 @@ export function splitRawTextItemsToWordTokens(
 
 /**
  * Groups page tokens into visual lines ordered top-to-bottom, left-to-right.
- * Compares against the horizontally nearest token in each candidate line so 2-5 degree
- * tilted phone scans keep adjacent tokens ("Account:" + "PE-8008-RSU") on the same line.
+ *  - Horizontal tokens compare against the horizontally nearest token so 2-5 degree
+ *    tilted phone scans keep adjacent tokens ("Account:" + "PE-8008-RSU") on the same line.
+ *  - Vertical rotated tokens (90/270 deg) are grouped along their X column band and ordered
+ *    along their reading direction (bottom-to-top for ~270 deg, top-to-bottom for ~90 deg)
+ *    so rotated labels & values like `Employee: REBECCA TURNER` stay intact as one line (P1-1).
  */
 export function groupTokensIntoLines(tokens: readonly PageToken[]): TextLine[] {
   if (tokens.length === 0) return [];
-  const sorted = [...tokens].sort((a, b) => {
-    const yDiff = a.y - b.y;
-    if (Math.abs(yDiff) > Math.max(a.h, b.h) * 0.55) return yDiff;
-    return a.x - b.x;
-  });
 
-  const groups: PageToken[][] = [];
-  for (const tok of sorted) {
-    const midY = tok.y + tok.h * 0.5;
-    let bestGroupIdx = -1;
-    let bestDy = Infinity;
-
-    for (let i = groups.length - 1; i >= 0 && i >= groups.length - 12; i -= 1) {
-      const g = groups[i];
-      if (g === undefined || g.length === 0) continue;
-      // Pick the horizontally nearest token in g to handle tilted baselines cleanly.
-      let nearest = g[0]!;
-      let minDx = Math.abs(tok.x - nearest.x);
-      for (let k = 1; k < g.length; k += 1) {
-        const cand = g[k]!;
-        const dx = Math.abs(tok.x - cand.x);
-        if (dx < minDx) {
-          minDx = dx;
-          nearest = cand;
-        }
-      }
-      const repMid = nearest.y + nearest.h * 0.5;
-      const dy = Math.abs(midY - repMid);
-      const tol = Math.max(nearest.h, tok.h) * (minDx <= 110 ? 0.62 : 0.48);
-      if (dy <= tol && dy < bestDy) {
-        bestDy = dy;
-        bestGroupIdx = i;
-      }
-    }
-
-    if (bestGroupIdx >= 0) {
-      groups[bestGroupIdx]!.push(tok);
-    } else {
-      groups.push([tok]);
-    }
+  const horizTokens: PageToken[] = [];
+  const vertTokens: PageToken[] = [];
+  for (const tok of tokens) {
+    const deg = ((tok.angleDeg ?? 0) % 360 + 360) % 360;
+    const isVert = (deg > 45 && deg < 135) || (deg > 225 && deg < 315);
+    if (isVert) vertTokens.push(tok);
+    else horizTokens.push(tok);
   }
 
-  const lines: TextLine[] = [];
-  for (const g of groups) {
-    g.sort((a, b) => a.x - b.x);
-    const first = g[0];
-    if (first === undefined) continue;
+  const buildLineObj = (g: PageToken[]): TextLine => {
+    const first = g[0]!;
     const union = bboxUnion(g.map(bboxFromToken));
     let text = '';
     const ranges: { readonly tokenIndex: number; readonly start: number; readonly end: number }[] = [];
@@ -247,7 +307,7 @@ export function groupTokensIntoLines(tokens: readonly PageToken[]): TextLine[] {
       text += tok.str;
       ranges.push({ tokenIndex: tok.tokenIndex, start, end: text.length });
     }
-    lines.push({
+    return {
       page: first.page,
       y: union.y,
       h: union.h,
@@ -256,8 +316,159 @@ export function groupTokensIntoLines(tokens: readonly PageToken[]): TextLine[] {
       tokens: g,
       text,
       tokenCharRanges: ranges,
+    };
+  };
+
+  const lines: TextLine[] = [];
+
+  // 1. Horizontal lines
+  if (horizTokens.length > 0) {
+    const sorted = [...horizTokens].sort((a, b) => {
+      const yDiff = a.y - b.y;
+      if (Math.abs(yDiff) > Math.max(a.h, b.h) * 0.55) return yDiff;
+      return a.x - b.x;
     });
+
+    const groups: PageToken[][] = [];
+    for (const tok of sorted) {
+      const midY = tok.y + tok.h * 0.5;
+      let bestGroupIdx = -1;
+      let bestDy = Infinity;
+
+      for (let i = groups.length - 1; i >= 0 && i >= groups.length - 12; i -= 1) {
+        const g = groups[i];
+        if (g === undefined || g.length === 0) continue;
+        let nearest = g[0]!;
+        let minDx = Math.abs(tok.x - nearest.x);
+        for (let k = 1; k < g.length; k += 1) {
+          const cand = g[k]!;
+          const dx = Math.abs(tok.x - cand.x);
+          if (dx < minDx) {
+            minDx = dx;
+            nearest = cand;
+          }
+        }
+        const repMid = nearest.y + nearest.h * 0.5;
+        const dy = Math.abs(midY - repMid);
+        const tol = Math.max(nearest.h, tok.h) * (minDx <= 110 ? 0.62 : 0.48);
+        if (dy <= tol && dy < bestDy) {
+          bestDy = dy;
+          bestGroupIdx = i;
+        }
+      }
+
+      if (bestGroupIdx >= 0) {
+        groups[bestGroupIdx]!.push(tok);
+      } else {
+        groups.push([tok]);
+      }
+    }
+
+    for (const g of groups) {
+      g.sort((a, b) => a.x - b.x);
+    }
+
+    // Post-pass merge for upward-tilted scans (-1..6 deg) where right-hand words ("Suite 931", "381")
+    // have smaller y than the line's left-hand start ("006 Gray Forges", "102 Cindy Burg Apt.") and
+    // therefore opened an earlier group before left-side tokens arrived.
+    let mergedAny = true;
+    while (mergedAny) {
+      mergedAny = false;
+      for (let i = 0; i < groups.length; i += 1) {
+        const a = groups[i];
+        if (a === undefined || a.length === 0) continue;
+        const aLast = a[a.length - 1]!;
+        const aRight = aLast.x + aLast.w;
+        const aMidY = aLast.y + aLast.h * 0.5;
+        let bestJ = -1;
+        let bestGap = Infinity;
+        for (let j = 0; j < groups.length; j += 1) {
+          if (i === j) continue;
+          const b = groups[j];
+          if (b === undefined || b.length === 0) continue;
+          const bFirst = b[0]!;
+          const gap = bFirst.x - aRight;
+          const maxGap = Math.max(aLast.fontSize * 2.2, 20);
+          if (gap < -2 || gap > maxGap) continue;
+          const bMidY = bFirst.y + bFirst.h * 0.5;
+          const dy = Math.abs(bMidY - aMidY);
+          if (dy > Math.max(aLast.h, bFirst.h) * 0.65) continue;
+          if (gap < bestGap) {
+            bestGap = gap;
+            bestJ = j;
+          }
+        }
+        if (bestJ >= 0) {
+          const b = groups[bestJ]!;
+          a.push(...b);
+          a.sort((u, v) => u.x - v.x);
+          groups.splice(bestJ, 1);
+          mergedAny = true;
+          break;
+        }
+      }
+    }
+
+    for (const g of groups) {
+      lines.push(buildLineObj(g));
+    }
   }
+
+  // 2. Vertical rotated lines (90 deg top-to-bottom, 270 deg bottom-to-top)
+  if (vertTokens.length > 0) {
+    const sortedV = [...vertTokens].sort((a, b) => {
+      const xDiff = a.x - b.x;
+      if (Math.abs(xDiff) > Math.max(a.w, b.w) * 0.65) return xDiff;
+      return a.y - b.y;
+    });
+
+    const vGroups: PageToken[][] = [];
+    for (const tok of sortedV) {
+      const midX = tok.x + tok.w * 0.5;
+      const tokDeg = ((tok.angleDeg ?? 0) % 360 + 360) % 360;
+      const tokUp = tokDeg > 180; // ~270 deg reads bottom-to-top
+      let bestGroupIdx = -1;
+      let bestDx = Infinity;
+
+      for (let i = vGroups.length - 1; i >= 0 && i >= vGroups.length - 12; i -= 1) {
+        const g = vGroups[i];
+        if (g === undefined || g.length === 0) continue;
+        const firstDeg = ((g[0]!.angleDeg ?? 0) % 360 + 360) % 360;
+        if ((firstDeg > 180) !== tokUp) continue;
+        let nearest = g[0]!;
+        let minDy = Math.abs(tok.y - nearest.y);
+        for (let k = 1; k < g.length; k += 1) {
+          const cand = g[k]!;
+          const dy = Math.abs(tok.y - cand.y);
+          if (dy < minDy) {
+            minDy = dy;
+            nearest = cand;
+          }
+        }
+        const repMidX = nearest.x + nearest.w * 0.5;
+        const dx = Math.abs(midX - repMidX);
+        const tol = Math.max(nearest.w, tok.w) * 0.72;
+        if (dx <= tol && dx < bestDx) {
+          bestDx = dx;
+          bestGroupIdx = i;
+        }
+      }
+
+      if (bestGroupIdx >= 0) {
+        vGroups[bestGroupIdx]!.push(tok);
+      } else {
+        vGroups.push([tok]);
+      }
+    }
+
+    for (const g of vGroups) {
+      const firstDeg = ((g[0]!.angleDeg ?? 0) % 360 + 360) % 360;
+      const readsBottomToTop = firstDeg > 180;
+      g.sort((a, b) => (readsBottomToTop ? b.y - a.y : a.y - b.y));
+      lines.push(buildLineObj(g));
+    }
+  }
+
   lines.sort((a, b) => (Math.abs(a.y - b.y) > 2 ? a.y - b.y : a.x - b.x));
   return lines;
 }
@@ -321,8 +532,6 @@ export function buildLinePreservingText(
 
 /**
  * Two-pass RANSAC baseline skew estimator for scanned OCR pages (positive = clockwise droop left-to-right).
- * Pass 1 estimates coarse median slope from adjacent token pairs; Pass 2 refines over long-span
- * same-baseline token pairs (dx in [80, 320] pt) within +-1.5 deg of Pass 1 for sub-0.1 deg accuracy.
  */
 export function estimatePageSkewDegrees(tokens: readonly PageToken[]): number {
   if (tokens.length < 15) return 0;
@@ -368,7 +577,6 @@ export function estimatePageSkewDegrees(tokens: readonly PageToken[]): number {
   const mad = absDevs[Math.floor(absDevs.length / 2)] ?? 99;
   if (mad > 1.2) return 0;
 
-  // Pass 2: refine using long-span baseline pairs consistent with coarseMed.
   const refined: number[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const a = tokens[i];

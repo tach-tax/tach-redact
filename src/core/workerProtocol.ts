@@ -1,4 +1,4 @@
-import type { RedactionReport } from './types.ts';
+import type { OcrMode, RedactionReport } from './types.ts';
 
 export type WorkerStage = 'init' | 'extract' | 'detect' | 'burn' | 'audit' | 'preview';
 
@@ -18,6 +18,8 @@ export interface RedactPdfRequest {
   readonly useSyntheticSample?: boolean;
   readonly redactEin: boolean;
   readonly enableNer: boolean;
+  readonly ocrMode?: OcrMode;
+  readonly verifyOutputPixels?: boolean;
 }
 
 export interface RenderPageRequest {

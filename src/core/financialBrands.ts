@@ -453,9 +453,14 @@ export const GOV_AND_TAX_AGENCY_PHRASES: readonly string[] = [
 /**
  * Tier 1: Unambiguous legal-entity suffixes (never a human surname or personal living trust).
  * Safe to run at 2D line-segment level in protect.ts / ner.ts (NOT just on the stripped NER span!).
+ * P0-5: N.A., S.A., P.C., L.P. require dots (never bare "NA"/"SA" colliding with "KIM NA" / "ANA SA")
+ * or a preceding corporate noun, and never apply when recipient-anchored.
  */
 const TIER1_LEGAL_ENTITY_SUFFIX_RE =
-  /(?:^|[\s,])(?:l\.?\s*l\.?\s*c\.?|l\.?\s*l\.?\s*p\.?|p\.?\s*l\.?\s*l\.?\s*c\.?|l\.?\s*p\.?|inc\.?|incorporated|corp\.?|corporation|ltd\.?|limited|p\.?\s*l\.?\s*c\.?|n\.?\s*a\.?|f\.?\s*s\.?\s*b\.?|s\.?\s*s\.?\s*b\.?|p\.?\s*c\.?|s\.?\s*a\.?|gmbh|pty\.?\s+ltd\.?|pte\.?\s+ltd\.?|&\s*co\.?|&\s*company|&\s*cie\.?|&\s*sons?|credit\s+union|securities|advisors|advisers|financial|investments|partners|partnership|management|insurance|mortgage|clearing|brokerage|mutual|funds|bancorp|bancshares|holdings|servicing|lending|ventures|associates|cpas?|solutions|technologies|systems|company)\s*$/i;
+  /(?:^|[\s,])(?:l\.?\s*l\.?\s*c\.?|l\.?\s*l\.?\s*p\.?|p\.?\s*l\.?\s*l\.?\s*c\.?|inc\.?|incorporated|corp\.?|corporation|ltd\.?|limited|p\.?\s*l\.?\s*c\.?|f\.?\s*s\.?\s*b\.?|s\.?\s*s\.?\s*b\.?|gmbh|pty\.?\s+ltd\.?|pte\.?\s+ltd\.?|&\s*co\.?|&\s*company|&\s*cie\.?|&\s*sons?|credit\s+union|securities|advisors|advisers|financial|investments|partners|partnership|management|insurance|mortgage|clearing|brokerage|mutual|funds|bancorp|bancshares|holdings|servicing|lending|ventures|associates|cpas?|solutions|technologies|systems|company)\s*$/i;
+
+const DOTTED_OR_CORP_INITIALISM_SUFFIX_RE =
+  /(?:(?:^|[\s,])(?:n\.\s*a\.|s\.\s*a\.|p\.\s*c\.|l\.\s*p\.)|(?:bank|trust|national|federal|partners|capital|group|fund|holdings|advisors|advisers|management|securities|financial|co\.|company|&\s*co\.?)\s+(?:n\.?\s*a\.?|s\.?\s*a\.?|p\.?\s*c\.?|l\.?\s*p\.?))\s*$/i;
 
 /**
  * Tier 2: Entity suffixes with rare surname ("Sarah Bank", "David Co") or personal-trust collision risk.
@@ -477,5 +482,45 @@ export function hasLegalEntitySuffix(segmentText: string, isRecipientAnchored = 
   if (PERSONAL_CREDENTIAL_RE.test(trimmed)) return false;
   if (/(?:&|Partners|Bank|Group)\s+(?:[A-Za-z]+\s+)?AG$/.test(trimmed)) return true;
   if (TIER1_LEGAL_ENTITY_SUFFIX_RE.test(trimmed)) return true;
+  if (!isRecipientAnchored && DOTTED_OR_CORP_INITIALISM_SUFFIX_RE.test(trimmed)) return true;
   return !isRecipientAnchored && TIER2_PAYER_ENTITY_SUFFIX_RE.test(trimmed);
+}
+
+const CORPORATE_OR_INSTITUTION_NOUN_RE =
+  /\b(?:bank|bancorp|capital|advisors|advisers|management|securities|mortgage|financial|trust|fund|funds|group|partners|partnership|ventures|investments|investment|services|servicing|life|insurance|mutual|retirement|clearing|brokerage|holdings|solutions|tax|wealth|savings|lending|trading|research|network|engines|advisory|health|benefits|benefit|company|co|inc|llc|llp|lp|ltd|fsb|usa|global|us|private|national|investor|asset|strategic|bitcoin|loans|independent|specialty|one|edge|direct|credit|union)\b/i;
+
+const STREET_WORD_BRAND_RE = /\b(?:street|road|avenue|lane|drive|boulevard|court|way|place|third)\b/i;
+
+/**
+ * Generated at module load from CONFIRMED_NER_FINANCIAL_INSTITUTION_PHRASES (P0-5):
+ * Two- or three-token alphabetic brand phrases with no corporate/financial noun
+ * (e.g. "alex brown", "edward jones", "raymond james", "john hancock", "william blair")
+ * plus street-word brand phrases ("sixth street", "laurel road", "jane street", "fifth third").
+ * These require issuer corroboration (issuer anchor, legal suffix, EIN, or form header)
+ * before protecting or marking issuer-owned.
+ */
+export const PERSON_SHAPED_BRANDS: ReadonlySet<string> = new Set(
+  CONFIRMED_NER_FINANCIAL_INSTITUTION_PHRASES.map((p) => p.toLowerCase().trim()).filter((phrase) => {
+    if (phrase.includes('&') || phrase.includes('*') || phrase.includes("'")) return false;
+    if (CORPORATE_OR_INSTITUTION_NOUN_RE.test(phrase)) return false;
+    const toks = phrase.replace(/\./g, '').split(/\s+/).filter(Boolean);
+    if (toks.length < 2 || toks.length > 3) return false;
+    return toks.every((t) => /^[a-z]+$/.test(t));
+  }),
+);
+
+export const STREET_SHAPED_BRANDS: ReadonlySet<string> = new Set(
+  CONFIRMED_NER_FINANCIAL_INSTITUTION_PHRASES.map((p) => p.toLowerCase().trim()).filter(
+    (phrase) => !CORPORATE_OR_INSTITUTION_NOUN_RE.test(phrase) && STREET_WORD_BRAND_RE.test(phrase),
+  ),
+);
+
+export function isAmbiguousBrandPhrase(normalizedPhrase: string): boolean {
+  const nodot = normalizedPhrase.replace(/\.(?=\s|$)/g, '').replace(/\s+/g, ' ').trim();
+  return (
+    PERSON_SHAPED_BRANDS.has(normalizedPhrase) ||
+    PERSON_SHAPED_BRANDS.has(nodot) ||
+    STREET_SHAPED_BRANDS.has(normalizedPhrase) ||
+    STREET_SHAPED_BRANDS.has(nodot)
+  );
 }

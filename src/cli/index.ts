@@ -14,6 +14,7 @@ export interface NodeRedactOptions {
   readonly modelDir?: string;
   readonly ocrDataPath?: string;
   readonly checkInk?: boolean;
+  readonly verifyOutputPixels?: boolean;
   readonly allowUnverified?: boolean;
 }
 
@@ -90,6 +91,7 @@ export async function redactPdfBufferNode(
       ocrMode,
       enableNer,
       checkInk: options.checkInk ?? true,
+      verifyOutputPixels: options.verifyOutputPixels ?? true,
     });
   } finally {
     await managed.dispose();
@@ -116,13 +118,14 @@ export async function redactPdfFile(
       ocrMode: options.ocrMode ?? 'auto',
       enableNer: options.enableNer ?? true,
       checkInk: options.checkInk ?? true,
+      verifyOutputPixels: options.verifyOutputPixels ?? true,
     });
   } else {
     result = await redactPdfBufferNode(inputBytes, options);
   }
 
-  const verified = result.report.selfAudit.passed && result.report.imageOnlyUnscannedPages.length === 0;
-  if (!verified && options.allowUnverified !== true) {
+  const blocked = result.report.assurance.level === 'blocked';
+  if (blocked && options.allowUnverified !== true) {
     return { result, written: false };
   }
 

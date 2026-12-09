@@ -14,7 +14,8 @@ const LABEL_B_STREET_ADDRESS = 3;
 const LABEL_I_STREET_ADDRESS = 4;
 
 const MIN_NER_CONFIDENCE = 0.55;
-const NUMERIC_OR_DOLLAR_TOKEN_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$|^(?:\d{1,2}\/\d{1,2}\/\d{2,4}|\d{4}-\d{2}-\d{2})$/;
+const NUMERIC_OR_DOLLAR_TOKEN_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$/;
+const DATE_TOKEN_RE = /^(?:\d{1,2}\/\d{1,2}\/\d{2,4}|\d{4}-\d{2}-\d{2})$/;
 
 interface RawEntitySpan {
   readonly category: 'NAME' | 'STREET_ADDRESS';
@@ -30,44 +31,54 @@ interface NonTabularBlock {
 }
 
 /**
- * 1:1 character-preserving title-casing for ALL-CAPS lines (e.g. "ALEXANDER J VANCE" -> "Alexander J Vance").
- * Empirically boosts Mozilla/smart-pii-redactor-v1-onnx ALL-CAPS PERSON recall from 0.0 to 0.99 without shifting offsets.
+ * 1:1 character-preserving title-casing for ALL-CAPS lines (incl. Unicode like "JOSÉ GARCÍA" -> "José García").
+ * Empirically boosts Mozilla/smart-pii-redactor-v1-onnx ALL-CAPS PERSON recall without shifting offsets.
  */
 export function titleCaseAllCapsLinePreserveLength(line: string): string {
   let letters = 0;
   let upperLetters = 0;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line.charCodeAt(i);
-    if (ch >= 65 && ch <= 90) {
+  for (const ch of line) {
+    if (/\p{Lu}/u.test(ch)) {
       letters += 1;
       upperLetters += 1;
-    } else if (ch >= 97 && ch <= 122) {
+    } else if (/\p{Ll}/u.test(ch)) {
       letters += 1;
     }
   }
   if (letters < 4 || upperLetters / letters < 0.85) return line;
 
-  return line.replace(/[A-Za-z]+/g, (word) => {
-    if (word.length <= 2) return word;
-    return word[0]!.toUpperCase() + word.slice(1).toLowerCase();
+  return line.replace(/\p{L}+/gu, (word) => {
+    const chars = Array.from(word);
+    if (chars.length <= 2) return word;
+    const lowerRest = chars.slice(1).join('').toLowerCase();
+    const out = chars[0]!.toUpperCase() + lowerRest;
+    // Maintain strict 1:1 UTF-16 code unit length for offset preservation
+    return out.length === word.length ? out : word;
   });
 }
 
+/**
+ * P1-6: Do NOT skip 1095-A covered-individual or 1040 dependent rows just because they contain
+ * 2+ dates (e.g. DOB + coverage start/end dates). Only skip true numeric/financial transaction rows.
+ */
 function isPureTabularRow(seg: LineSegment): boolean {
-  let numOrDate = 0;
+  let numCount = 0;
+  let dollarCount = 0;
+  let dateCount = 0;
+  let alphaWordCount = 0;
   for (const tok of seg.tokens) {
-    if (NUMERIC_OR_DOLLAR_TOKEN_RE.test(tok.str)) numOrDate += 1;
+    if (/^\(?[-+]?\$/.test(tok.str)) dollarCount += 1;
+    if (NUMERIC_OR_DOLLAR_TOKEN_RE.test(tok.str)) numCount += 1;
+    else if (DATE_TOKEN_RE.test(tok.str)) dateCount += 1;
+    else if (/^[\p{L}]{2,}$/u.test(tok.str.replace(/^[,.:;]+|[,.:;]+$/g, ''))) alphaWordCount += 1;
   }
-  return numOrDate >= 2;
+  if (dollarCount >= 1 && numCount >= 2) return true;
+  if (numCount >= 2) return true;
+  // Pure date-only transaction rows (no leading person-name words) are still skipped
+  if (dateCount >= 2 && alphaWordCount < 2) return true;
+  return false;
 }
 
-/**
- * Builds non-tabular text blocks at 2D segment granularity:
- *  - Skips issuer/employer-owned segments (so employer names & addresses stay intact when !redactEin)
- *  - Skips pure multi-numeric tabular rows (1099-B transaction rows)
- *  - Splits noisy OCR segments around isolated "$0.00" / "|" noise so left-column taxpayer names
- *    ("Jordan Blake", "Morgan Ellis", "Riley Patel") still reach ONNX NER cleanly!
- */
 function buildNonTabularSegmentBlocks(
   segments: readonly LineSegment[],
   issuerTokenIndices?: ReadonlySet<number>,
@@ -92,11 +103,8 @@ function buildNonTabularSegmentBlocks(
       continue;
     }
     if (isPureTabularRow(seg)) continue;
-    // Two-tier 2D segment-level legal-entity suffix guard: protects boutique firms like 'Jonathan Miller LLC'
-    // even when model_q4.onnx emits a partial PERSON span ('Jonathan Miller') excluding the suffix!
     if (hasLegalEntitySuffix(seg.text, false)) continue;
 
-    // Split segment into sub-runs around dollar tokens ("$0.00") or pipe delimiters ("|").
     const subRuns: PageToken[][] = [];
     let cur: PageToken[] = [];
     for (const tok of seg.tokens) {
@@ -226,7 +234,7 @@ function isValidNerSpan(category: 'NAME' | 'STREET_ADDRESS', rawValue: string): 
   if (trimmed.length < 3) return false;
   if (isFinancialInstitutionText(trimmed)) return false;
 
-  const alphaCount = (trimmed.match(/[A-Za-z]/g) ?? []).length;
+  const alphaCount = (trimmed.match(/\p{L}/gu) ?? []).length;
   const digitCount = (trimmed.match(/\d/g) ?? []).length;
   if (alphaCount < 3 || digitCount > alphaCount * 1.5) return false;
 
@@ -234,7 +242,7 @@ function isValidNerSpan(category: 'NAME' | 'STREET_ADDRESS', rawValue: string): 
     if (digitCount > 0) return false;
     if (isCorporateEntityText(trimmed)) return false;
     if (isTaxFormBoilerplate(trimmed)) return false;
-    const words = trimmed.split(/\s+/).filter((w) => /[A-Za-z]/.test(w));
+    const words = trimmed.split(/\s+/).filter((w) => /\p{L}/u.test(w));
     if (words.length < 2) return false;
   }
 

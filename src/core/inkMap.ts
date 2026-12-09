@@ -1,0 +1,972 @@
+import type { BBox, LumaImage } from './types.ts';
+
+/** Unified bar colors and pixel ink thresholds shared by Node CLI and Browser Web Worker (P1-9). */
+export const BAR_FILL_COLOR = '#000000';
+export const BAR_LABEL_COLOR = '#FFFFFF';
+export const INK_LUMA_THRESHOLD = 200;
+export const VISIBLE_TOKEN_LUMA_THRESHOLD = 235;
+export const INK_SCAN_DPI = 144;
+export const INK_SCAN_MAX_DIM_PX = 2048;
+
+export interface InkComponent {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly width: number;
+  readonly height: number;
+  readonly area: number;
+  readonly fillRatio: number;
+}
+
+export interface InkAnalysisResult {
+  readonly glyphClusters: number;
+  readonly explainedByText: number;
+  readonly unexplainedClusters: readonly BBox[];
+  readonly ocrRegions: readonly BBox[];
+  readonly barcodeBoxes: readonly BBox[];
+  readonly handwritingRegions: readonly BBox[];
+}
+
+/**
+ * Converts RGBA ImageData bytes to 8-bit luma composited over white (0 = black, 255 = white).
+ * Single shared implementation for both NodeCanvasSurface and BrowserCanvasSurface (P1-9).
+ */
+export function rgbaToLuma(rgba: Uint8ClampedArray, width: number, height: number): Uint8Array {
+  const count = width * height;
+  const out = new Uint8Array(count);
+  for (let i = 0, p = 0; p < count; i += 4, p += 1) {
+    const a = rgba[i + 3] ?? 255;
+    if (a === 0) {
+      out[p] = 255;
+      continue;
+    }
+    const r = rgba[i] ?? 255;
+    const g = rgba[i + 1] ?? 255;
+    const b = rgba[i + 2] ?? 255;
+    const luma = (77 * r + 150 * g + 29 * b) >> 8;
+    out[p] = a === 255 ? luma : Math.round((luma * a + 255 * (255 - a)) / 255);
+  }
+  return out;
+}
+
+/** Unified ink ratio computation over a LumaImage rect (P1-9). */
+export function sampleInkRatioFromLuma(
+  luma: LumaImage,
+  px: number,
+  py: number,
+  pw: number,
+  ph: number,
+  threshold = VISIBLE_TOKEN_LUMA_THRESHOLD,
+): number {
+  const x0 = Math.max(0, Math.min(luma.width - 1, Math.floor(px)));
+  const y0 = Math.max(0, Math.min(luma.height - 1, Math.floor(py)));
+  const x1 = Math.max(x0 + 1, Math.min(luma.width, Math.ceil(px + pw)));
+  const y1 = Math.max(y0 + 1, Math.min(luma.height, Math.ceil(py + ph)));
+  const rw = x1 - x0;
+  const rh = y1 - y0;
+  if (rw <= 0 || rh <= 0) return 0;
+
+  let ink = 0;
+  const { data, width } = luma;
+  for (let y = y0; y < y1; y += 1) {
+    const row = y * width;
+    for (let x = x0; x < x1; x += 1) {
+      if ((data[row + x] ?? 255) <= threshold) ink += 1;
+    }
+  }
+  return ink / (rw * rh);
+}
+
+/**
+ * Checks whether a non-OCR token's bounding box contains genuine 2D visible glyph ink on the
+ * rule-free mask (not merely a 1-2 pt horizontal or vertical grid line with white text punching
+ * holes through it, P1-2).
+ */
+export function hasVisibleGlyphInk(
+  ruleFreeMask: Uint8Array,
+  width: number,
+  height: number,
+  px: number,
+  py: number,
+  pw: number,
+  ph: number,
+  tokenStr: string,
+  minInkRatio: number,
+): boolean {
+  const x0 = Math.max(0, Math.min(width - 1, Math.floor(px)));
+  const y0 = Math.max(0, Math.min(height - 1, Math.floor(py)));
+  const x1 = Math.max(x0 + 1, Math.min(width, Math.ceil(px + pw)));
+  const y1 = Math.max(y0 + 1, Math.min(height, Math.ceil(py + ph)));
+  const rw = x1 - x0;
+  const rh = y1 - y0;
+  if (rw <= 0 || rh <= 0) return false;
+
+  let count = 0;
+  let inkRows = 0;
+  let minInkRow = rh;
+  let maxInkRow = -1;
+  const colHasInk = new Uint8Array(rw);
+
+  for (let y = y0; y < y1; y += 1) {
+    const row = y * width;
+    let rowHit = false;
+    for (let x = x0; x < x1; x += 1) {
+      if (ruleFreeMask[row + x] === 1) {
+        count += 1;
+        rowHit = true;
+        colHasInk[x - x0] = 1;
+      }
+    }
+    if (rowHit) {
+      inkRows += 1;
+      const ly = y - y0;
+      if (ly < minInkRow) minInkRow = ly;
+      if (ly > maxInkRow) maxInkRow = ly;
+    }
+  }
+
+  const ratio = count / (rw * rh);
+  if (ratio < minInkRatio) return false;
+
+  // For alphanumeric tokens, reject thin 1D horizontal/vertical rule remnants (e.g. white text
+  // drawn directly across a black grid line so only 4-6 rows out of 39 have ink).
+  const alnumCount = (tokenStr.match(/[A-Za-z0-9]/g) ?? []).length;
+  if (alnumCount > 0) {
+    const rowSpan = maxInkRow >= minInkRow ? maxInkRow - minInkRow + 1 : 0;
+    if (rh >= 10 && (inkRows / rh < 0.25 || rowSpan / rh < 0.28)) {
+      return false;
+    }
+    if (alnumCount >= 3 && rw >= 16) {
+      let inkCols = 0;
+      let minInkCol = rw;
+      let maxInkCol = -1;
+      for (let lx = 0; lx < rw; lx += 1) {
+        if (colHasInk[lx] === 1) {
+          inkCols += 1;
+          if (lx < minInkCol) minInkCol = lx;
+          if (lx > maxInkCol) maxInkCol = lx;
+        }
+      }
+      const colSpan = maxInkCol >= minInkCol ? maxInkCol - minInkCol + 1 : 0;
+      if (inkCols / rw < 0.16 || colSpan / rw < 0.22) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+/** Builds a binary ink mask (1 = ink, 0 = background) from a LumaImage. */
+export function buildInkMask(luma: LumaImage, threshold = INK_LUMA_THRESHOLD): Uint8Array {
+  const len = luma.width * luma.height;
+  const mask = new Uint8Array(len);
+  const data = luma.data;
+  for (let i = 0; i < len; i += 1) {
+    if ((data[i] ?? 255) <= threshold) mask[i] = 1;
+  }
+  return mask;
+}
+
+/**
+ * Strips horizontal and vertical grid rules (>= 18 pt long and <= 2 pt thick) from a binary ink mask.
+ * Computes H and V rule pixels against the original mask before subtracting their union so grid
+ * intersections and table borders vanish cleanly without affecting text glyphs (P0-1, P1-2).
+ */
+export function removeGridRules(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  scaleX: number,
+  scaleY = scaleX,
+): Uint8Array {
+  const out = new Uint8Array(mask);
+  const minHorizLen = Math.max(8, Math.round(18 * scaleX));
+  const maxHorizThick = Math.max(2, Math.ceil(2.4 * scaleY));
+  const minVertLen = Math.max(8, Math.round(18 * scaleY));
+  const maxVertThick = Math.max(2, Math.ceil(2.4 * scaleX));
+  const isRule = new Uint8Array(width * height);
+
+  // Horizontal rules
+  for (let y = 0; y < height; y += 1) {
+    const row = y * width;
+    let x = 0;
+    while (x < width) {
+      if (mask[row + x] === 0) {
+        x += 1;
+        continue;
+      }
+      const startX = x;
+      while (x < width && mask[row + x] === 1) x += 1;
+      const runLen = x - startX;
+      if (runLen < minHorizLen) continue;
+
+      let thinPixels = 0;
+      const sampleStep = runLen > 64 ? 2 : 1;
+      let sampled = 0;
+      for (let rx = startX; rx < x; rx += sampleStep) {
+        sampled += 1;
+        let thick = 1;
+        for (let dy = 1; dy <= maxHorizThick + 1 && y - dy >= 0 && mask[(y - dy) * width + rx] === 1; dy += 1) {
+          thick += 1;
+        }
+        for (let dy = 1; dy <= maxHorizThick + 1 && y + dy < height && mask[(y + dy) * width + rx] === 1; dy += 1) {
+          thick += 1;
+        }
+        if (thick <= maxHorizThick) thinPixels += 1;
+      }
+      if (sampled > 0 && thinPixels / sampled >= 0.72) {
+        for (let rx = startX; rx < x; rx += 1) {
+          // Only strip columns that are locally thin (preserve glyphs touching a horizontal rule!)
+          let thick = 1;
+          for (let dy = 1; dy <= maxHorizThick + 1 && y - dy >= 0 && mask[(y - dy) * width + rx] === 1; dy += 1) {
+            thick += 1;
+          }
+          for (let dy = 1; dy <= maxHorizThick + 1 && y + dy < height && mask[(y + dy) * width + rx] === 1; dy += 1) {
+            thick += 1;
+          }
+          if (thick <= maxHorizThick) isRule[row + rx] = 1;
+        }
+      }
+    }
+  }
+
+  // Vertical rules
+  for (let x = 0; x < width; x += 1) {
+    let y = 0;
+    while (y < height) {
+      if (mask[y * width + x] === 0) {
+        y += 1;
+        continue;
+      }
+      const startY = y;
+      while (y < height && mask[y * width + x] === 1) y += 1;
+      const runLen = y - startY;
+      if (runLen < minVertLen) continue;
+
+      let thinPixels = 0;
+      const sampleStep = runLen > 64 ? 2 : 1;
+      let sampled = 0;
+      for (let ry = startY; ry < y; ry += sampleStep) {
+        sampled += 1;
+        const row = ry * width;
+        let thick = 1;
+        for (let dx = 1; dx <= maxVertThick + 1 && x - dx >= 0 && mask[row + x - dx] === 1; dx += 1) {
+          thick += 1;
+        }
+        for (let dx = 1; dx <= maxVertThick + 1 && x + dx < width && mask[row + x + dx] === 1; dx += 1) {
+          thick += 1;
+        }
+        if (thick <= maxVertThick) thinPixels += 1;
+      }
+      if (sampled > 0 && thinPixels / sampled >= 0.72) {
+        for (let ry = startY; ry < y; ry += 1) {
+          const row = ry * width;
+          let thick = 1;
+          for (let dx = 1; dx <= maxVertThick + 1 && x - dx >= 0 && mask[row + x - dx] === 1; dx += 1) {
+            thick += 1;
+          }
+          for (let dx = 1; dx <= maxVertThick + 1 && x + dx < width && mask[row + x + dx] === 1; dx += 1) {
+            thick += 1;
+          }
+          if (thick <= maxVertThick) isRule[row + x] = 1;
+        }
+      }
+    }
+  }
+
+  // Also strip isolated 2x2..4x4 corner junctions left where H and V rules crossed.
+  for (let i = 0; i < out.length; i += 1) {
+    if (isRule[i] === 1) out[i] = 0;
+  }
+  return out;
+}
+
+/** Fast 8-connected component labeling over a binary mask (iterative Int32Array queue). */
+export function findConnectedComponents(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  roiX0 = 0,
+  roiY0 = 0,
+  roiX1 = width,
+  roiY1 = height,
+): InkComponent[] {
+  const xStart = Math.max(0, roiX0);
+  const yStart = Math.max(0, roiY0);
+  const xEnd = Math.min(width, roiX1);
+  const yEnd = Math.min(height, roiY1);
+  const rw = xEnd - xStart;
+  const rh = yEnd - yStart;
+  if (rw <= 0 || rh <= 0) return [];
+
+  const visited = new Uint8Array(rw * rh);
+  const stack = new Int32Array(Math.min(rw * rh, 262_144));
+  const components: InkComponent[] = [];
+
+  for (let ly = 0; ly < rh; ly += 1) {
+    const gy = yStart + ly;
+    const gRow = gy * width;
+    const lRow = ly * rw;
+    for (let lx = 0; lx < rw; lx += 1) {
+      const lIdx = lRow + lx;
+      if (visited[lIdx] === 1 || mask[gRow + xStart + lx] === 0) continue;
+
+      let sp = 0;
+      stack[sp] = lIdx;
+      sp += 1;
+      visited[lIdx] = 1;
+
+      let minX = xStart + lx;
+      let maxX = minX;
+      let minY = gy;
+      let maxY = gy;
+      let area = 0;
+
+      while (sp > 0) {
+        sp -= 1;
+        const cur = stack[sp]!;
+        const cy = Math.floor(cur / rw);
+        const cx = cur - cy * rw;
+        const gxCur = xStart + cx;
+        const gyCur = yStart + cy;
+        area += 1;
+        if (gxCur < minX) minX = gxCur;
+        if (gxCur > maxX) maxX = gxCur;
+        if (gyCur < minY) minY = gyCur;
+        if (gyCur > maxY) maxY = gyCur;
+
+        for (let dy = -1; dy <= 1; dy += 1) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= rh) continue;
+          const nLocalRow = ny * rw;
+          const nGlobalRow = (yStart + ny) * width;
+          for (let dx = -1; dx <= 1; dx += 1) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx;
+            if (nx < 0 || nx >= rw) continue;
+            const nLocalIdx = nLocalRow + nx;
+            if (visited[nLocalIdx] === 1) continue;
+            if (mask[nGlobalRow + xStart + nx] === 0) continue;
+            visited[nLocalIdx] = 1;
+            if (sp < stack.length) {
+              stack[sp] = nLocalIdx;
+              sp += 1;
+            }
+          }
+        }
+      }
+
+      const cw = maxX - minX + 1;
+      const ch = maxY - minY + 1;
+      components.push({
+        minX,
+        minY,
+        maxX,
+        maxY,
+        width: cw,
+        height: ch,
+        area,
+        fillRatio: area / Math.max(1, cw * ch),
+      });
+    }
+  }
+  return components;
+}
+
+function isGlyphLikeComponent(c: InkComponent, scaleX: number, scaleY: number): boolean {
+  const wPt = c.width / scaleX;
+  const hPt = c.height / scaleY;
+  if (hPt < 2.5 || hPt > 40) return false;
+  if (wPt < 0.6 || wPt > 48) return false;
+  // Reject solid horizontal bars or shaded rects wider than 4x height.
+  if (wPt > 4 * hPt && c.fillRatio > 0.85) return false;
+  // Reject tiny 1-2px anti-aliasing speckles or grid-crossing nubs.
+  if (c.area < Math.max(3, Math.round(scaleX * scaleY * 1.2))) return false;
+  return true;
+}
+
+interface GlyphBoxPt {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly fillRatio: number;
+}
+
+function clusterGlyphBoxes(boxes: readonly GlyphBoxPt[]): BBox[] {
+  if (boxes.length < 3) return [];
+  const sorted = [...boxes].sort((a, b) => (Math.abs(a.y - b.y) > 4 ? a.y - b.y : a.x - b.x));
+  const visited = new Uint8Array(sorted.length);
+  const clusters: BBox[] = [];
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    if (visited[i] === 1) continue;
+    const queue: number[] = [i];
+    visited[i] = 1;
+    const members: GlyphBoxPt[] = [];
+
+    while (queue.length > 0) {
+      const idx = queue.pop()!;
+      const cur = sorted[idx]!;
+      members.push(cur);
+
+      for (let j = 0; j < sorted.length; j += 1) {
+        if (visited[j] === 1) continue;
+        const cand = sorted[j]!;
+        const vOverlap = Math.min(cur.y + cur.h, cand.y + cand.h) - Math.max(cur.y, cand.y);
+        const minH = Math.min(cur.h, cand.h);
+        if (minH <= 0 || vOverlap / minH < 0.45) continue;
+        const gap = Math.max(0, Math.max(cand.x - (cur.x + cur.w), cur.x - (cand.x + cand.w)));
+        const maxGap = Math.max(Math.max(cur.h, cand.h) * 1.65, 10);
+        if (gap <= maxGap) {
+          visited[j] = 1;
+          queue.push(j);
+        }
+      }
+    }
+
+    if (members.length < 3) continue;
+    // Require at least 2 real glyph-shaped members (>= 35% of cluster) so rows of solid checkboxes,
+    // dotted leaders, or segmented vertical/horizontal grid-line ticks never trigger false OCR.
+    let realGlyphMembers = 0;
+    for (const m of members) {
+      const isThinVertTick = m.w <= 2.2 && m.h / Math.max(0.5, m.w) >= 4;
+      const isThinHorizDash = m.h <= 2.2 && m.w / Math.max(0.5, m.h) >= 4;
+      const isSolidBlock = m.fillRatio >= 0.88;
+      if (!isThinVertTick && !isThinHorizDash && !isSolidBlock) {
+        realGlyphMembers += 1;
+      }
+    }
+    if (realGlyphMembers < 2 || realGlyphMembers / members.length < 0.35) continue;
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const m of members) {
+      if (m.x < minX) minX = m.x;
+      if (m.y < minY) minY = m.y;
+      if (m.x + m.w > maxX) maxX = m.x + m.w;
+      if (m.y + m.h > maxY) maxY = m.y + m.h;
+    }
+    clusters.push({ x: minX, y: minY, w: maxX - minX, h: maxY - minY });
+  }
+  return clusters;
+}
+
+/** Merges overlapping or closely adjacent BBoxes (padded by `padPt`) into clean OCR regions. */
+export function mergeOcrRegions(
+  boxes: readonly BBox[],
+  pageWidthPt: number,
+  pageHeightPt: number,
+  padPt = 6,
+  mergeGapPt = 10,
+): BBox[] {
+  if (boxes.length === 0) return [];
+  const padded: BBox[] = boxes.map((b) => {
+    const x = Math.max(0, b.x - padPt);
+    const y = Math.max(0, b.y - padPt);
+    const x2 = Math.min(pageWidthPt, b.x + b.w + padPt);
+    const y2 = Math.min(pageHeightPt, b.y + b.h + padPt);
+    return { x, y, w: Math.max(1, x2 - x), h: Math.max(1, y2 - y) };
+  });
+
+  const merged: BBox[] = [...padded];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < merged.length; i += 1) {
+      const a = merged[i];
+      if (a === undefined) continue;
+      for (let j = i + 1; j < merged.length; j += 1) {
+        const b = merged[j];
+        if (b === undefined) continue;
+        const intersects =
+          a.x - mergeGapPt <= b.x + b.w &&
+          a.x + a.w + mergeGapPt >= b.x &&
+          a.y - mergeGapPt <= b.y + b.h &&
+          a.y + a.h + mergeGapPt >= b.y;
+        if (intersects) {
+          const x = Math.min(a.x, b.x);
+          const y = Math.min(a.y, b.y);
+          const x2 = Math.max(a.x + a.w, b.x + b.w);
+          const y2 = Math.max(a.y + a.h, b.y + b.h);
+          merged[i] = { x, y, w: x2 - x, h: y2 - y };
+          merged.splice(j, 1);
+          changed = true;
+          break;
+        }
+      }
+      if (changed) break;
+    }
+  }
+  return merged;
+}
+
+/**
+ * Classifies unexplained residual regions with dense, two-directional module structure
+ * (>= 0.5 x 0.2 in) as 2D barcodes (QR / PDF417) while rejecting numeric tables and shaded boxes (P1-7).
+ */
+export function detectBarcodeRegions(
+  unexplainedMask: Uint8Array,
+  width: number,
+  height: number,
+  scaleX: number,
+  scaleY: number,
+): BBox[] {
+  // Downsample/dilate onto a coarse grid (cell size ~ 3pt) to group barcode modules into candidate blocks.
+  const cellPx = Math.max(3, Math.round(3 * Math.min(scaleX, scaleY)));
+  const gw = Math.ceil(width / cellPx);
+  const gh = Math.ceil(height / cellPx);
+  const grid = new Uint8Array(gw * gh);
+
+  for (let gy = 0; gy < gh; gy += 1) {
+    const py0 = gy * cellPx;
+    const py1 = Math.min(height, py0 + cellPx);
+    for (let gx = 0; gx < gw; gx += 1) {
+      const px0 = gx * cellPx;
+      const px1 = Math.min(width, px0 + cellPx);
+      let ink = 0;
+      for (let py = py0; py < py1; py += 1) {
+        const row = py * width;
+        for (let px = px0; px < px1; px += 1) {
+          if (unexplainedMask[row + px] === 1) {
+            ink += 1;
+            break;
+          }
+        }
+        if (ink > 0) break;
+      }
+      if (ink > 0) grid[gy * gw + gx] = 1;
+    }
+  }
+
+  const coarseComps = findConnectedComponents(grid, gw, gh);
+  const barcodes: BBox[] = [];
+
+  for (const c of coarseComps) {
+    const x0 = c.minX * cellPx;
+    const y0 = c.minY * cellPx;
+    const x1 = Math.min(width, (c.maxX + 1) * cellPx);
+    const y1 = Math.min(height, (c.maxY + 1) * cellPx);
+    const bw = x1 - x0;
+    const bh = y1 - y0;
+    const wPt = bw / scaleX;
+    const hPt = bh / scaleY;
+    // Minimum 2D barcode footprint: ~0.50 in x 0.25 in (36pt x 18pt)
+    if (wPt < 36 || hPt < 18) continue;
+    // Cap huge full-page scans from being misclassified as one giant barcode
+    if (wPt > 420 && hPt > 420) continue;
+
+    // Tighten to exact ink bounds inside candidate block
+    let tMinX = x1;
+    let tMinY = y1;
+    let tMaxX = x0;
+    let tMaxY = y0;
+    let inkTotal = 0;
+    for (let py = y0; py < y1; py += 1) {
+      const row = py * width;
+      for (let px = x0; px < x1; px += 1) {
+        if (unexplainedMask[row + px] === 1) {
+          inkTotal += 1;
+          if (px < tMinX) tMinX = px;
+          if (px > tMaxX) tMaxX = px;
+          if (py < tMinY) tMinY = py;
+          if (py > tMaxY) tMaxY = py;
+        }
+      }
+    }
+    const tw = tMaxX - tMinX + 1;
+    const th = tMaxY - tMinY + 1;
+    const twPt = tw / scaleX;
+    const thPt = th / scaleY;
+    if (twPt < 36 || thPt < 18) continue;
+
+    const fillRatio = inkTotal / Math.max(1, tw * th);
+    // 2D barcodes (QR / PDF417) have balanced dense black/white module density (0.30..0.72);
+    // normal text blocks, shaded boxes, and sparse numeric tables fall outside this envelope.
+    if (fillRatio < 0.30 || fillRatio > 0.72) continue;
+
+    let totalHTrans = 0;
+    let rowsWithHighHTrans = 0;
+    let emptyRows = 0;
+    for (let py = tMinY; py <= tMaxY; py += 1) {
+      const row = py * width;
+      let prev = unexplainedMask[row + tMinX] ?? 0;
+      let trans = 0;
+      let rowInk = prev;
+      for (let px = tMinX + 1; px <= tMaxX; px += 1) {
+        const v = unexplainedMask[row + px] ?? 0;
+        if (v !== prev) trans += 1;
+        rowInk += v;
+        prev = v;
+      }
+      if (rowInk === 0) emptyRows += 1;
+      totalHTrans += trans;
+      if (trans >= 8) rowsWithHighHTrans += 1;
+    }
+
+    let totalVTrans = 0;
+    let colsWithHighVTrans = 0;
+    let emptyCols = 0;
+    for (let px = tMinX; px <= tMaxX; px += 1) {
+      let prev = unexplainedMask[tMinY * width + px] ?? 0;
+      let trans = 0;
+      let colInk = prev;
+      for (let py = tMinY + 1; py <= tMaxY; py += 1) {
+        const v = unexplainedMask[py * width + px] ?? 0;
+        if (v !== prev) trans += 1;
+        colInk += v;
+        prev = v;
+      }
+      if (colInk === 0) emptyCols += 1;
+      totalVTrans += trans;
+      if (trans >= 5) colsWithHighVTrans += 1;
+    }
+
+    const emptyRowFrac = emptyRows / Math.max(1, th);
+    const emptyColFrac = emptyCols / Math.max(1, tw);
+    const meanHTransPerIn = (totalHTrans / Math.max(1, th)) / (twPt / 72);
+    const meanVTransPerIn = (totalVTrans / Math.max(1, tw)) / (thPt / 72);
+    const highHRowFrac = rowsWithHighHTrans / Math.max(1, th);
+    const highVColFrac = colsWithHighVTrans / Math.max(1, tw);
+
+    if (
+      emptyRowFrac <= 0.05 &&
+      emptyColFrac <= 0.05 &&
+      meanHTransPerIn >= 12 &&
+      meanVTransPerIn >= 10 &&
+      highHRowFrac >= 0.70 &&
+      highVColFrac >= 0.60
+    ) {
+      barcodes.push({
+        x: tMinX / scaleX,
+        y: tMinY / scaleY,
+        w: tw / scaleX,
+        h: th / scaleY,
+      });
+    }
+  }
+
+  return barcodes;
+}
+
+/**
+ * Pixel-first unexplained-ink detector (P0-1, P1-7):
+ *  1. Build ink mask (luma <= 200) and strip H/V grid rules (>= 18pt long, <= 2pt thick)
+ *  2. Subtract explained boxes (trusted text-layer tokens dilated by 2 pt)
+ *  3. Find glyph-like connected components & cluster by baseline (>= 3 glyphs, non-solid)
+ *  4. Repeat on inverted mask inside large dark solid components (reverse-video text)
+ *  5. Classify dense 2D module grids as barcodes and large cursive blobs as handwriting regions
+ */
+export function findUnexplainedGlyphClusters(
+  luma: LumaImage,
+  pageWidthPt: number,
+  pageHeightPt: number,
+  explainedBoxesPt: readonly BBox[],
+  scaleX: number,
+  scaleY = scaleX,
+): InkAnalysisResult {
+  const rawMask = buildInkMask(luma, INK_LUMA_THRESHOLD);
+  const ruleFreeMask = removeGridRules(rawMask, luma.width, luma.height, scaleX, scaleY);
+
+  // Subtract explained text boxes dilated by 2 pt.
+  const unexplainedMask = new Uint8Array(ruleFreeMask);
+  const dilateX = Math.max(2, Math.ceil(2 * scaleX));
+  const dilateY = Math.max(2, Math.ceil(2 * scaleY));
+  for (const box of explainedBoxesPt) {
+    const x0 = Math.max(0, Math.floor(box.x * scaleX) - dilateX);
+    const y0 = Math.max(0, Math.floor(box.y * scaleY) - dilateY);
+    const x1 = Math.min(luma.width, Math.ceil((box.x + box.w) * scaleX) + dilateX);
+    const y1 = Math.min(luma.height, Math.ceil((box.y + box.h) * scaleY) + dilateY);
+    for (let y = y0; y < y1; y += 1) {
+      const row = y * luma.width;
+      unexplainedMask.fill(0, row + x0, row + x1);
+    }
+  }
+
+  // Detect 2D barcodes on unexplained mask first, then exclude barcode pixels from glyph clustering.
+  const barcodeBoxes = detectBarcodeRegions(unexplainedMask, luma.width, luma.height, scaleX, scaleY);
+  const glyphSearchMask = new Uint8Array(unexplainedMask);
+  for (const bb of barcodeBoxes) {
+    const x0 = Math.max(0, Math.floor(bb.x * scaleX) - 1);
+    const y0 = Math.max(0, Math.floor(bb.y * scaleY) - 1);
+    const x1 = Math.min(luma.width, Math.ceil((bb.x + bb.w) * scaleX) + 1);
+    const y1 = Math.min(luma.height, Math.ceil((bb.y + bb.h) * scaleY) + 1);
+    for (let y = y0; y < y1; y += 1) {
+      glyphSearchMask.fill(0, y * luma.width + x0, y * luma.width + x1);
+    }
+  }
+
+  const comps = findConnectedComponents(glyphSearchMask, luma.width, luma.height);
+  const glyphBoxes: GlyphBoxPt[] = [];
+  const handwritingRegions: BBox[] = [];
+
+  for (const c of comps) {
+    const wPt = c.width / scaleX;
+    const hPt = c.height / scaleY;
+    if (isGlyphLikeComponent(c, scaleX, scaleY)) {
+      glyphBoxes.push({
+        x: c.minX / scaleX,
+        y: c.minY / scaleY,
+        w: wPt,
+        h: hPt,
+        fillRatio: c.fillRatio,
+      });
+    } else if (wPt >= 24 && hPt >= 8 && c.fillRatio >= 0.55) {
+      // Step 6: Check inverted mask inside large solid components for reverse-video white text.
+      const invW = c.width;
+      const invH = c.height;
+      const invMask = new Uint8Array(invW * invH);
+      for (let ly = 0; ly < invH; ly += 1) {
+        const gRow = (c.minY + ly) * luma.width;
+        const lRow = ly * invW;
+        for (let lx = 0; lx < invW; lx += 1) {
+          // Bright pixel inside dark solid component
+          if ((luma.data[gRow + c.minX + lx] ?? 0) > INK_LUMA_THRESHOLD) {
+            invMask[lRow + lx] = 1;
+          }
+        }
+      }
+      // Subtract explained text boxes from inverted mask too
+      for (const box of explainedBoxesPt) {
+        const bx0 = Math.max(0, Math.floor(box.x * scaleX) - dilateX - c.minX);
+        const by0 = Math.max(0, Math.floor(box.y * scaleY) - dilateY - c.minY);
+        const bx1 = Math.min(invW, Math.ceil((box.x + box.w) * scaleX) + dilateX - c.minX);
+        const by1 = Math.min(invH, Math.ceil((box.y + box.h) * scaleY) + dilateY - c.minY);
+        if (bx1 <= bx0 || by1 <= by0) continue;
+        for (let ly = by0; ly < by1; ly += 1) {
+          invMask.fill(0, ly * invW + bx0, ly * invW + bx1);
+        }
+      }
+      const invComps = findConnectedComponents(invMask, invW, invH);
+      for (const ic of invComps) {
+        // Ignore border background components touching outer edge of solid box
+        if (ic.minX === 0 || ic.minY === 0 || ic.maxX === invW - 1 || ic.maxY === invH - 1) continue;
+        if (isGlyphLikeComponent(ic, scaleX, scaleY)) {
+          glyphBoxes.push({
+            x: (c.minX + ic.minX) / scaleX,
+            y: (c.minY + ic.minY) / scaleY,
+            w: ic.width / scaleX,
+            h: ic.height / scaleY,
+            fillRatio: ic.fillRatio,
+          });
+        }
+      }
+    } else if (
+      wPt >= 48 &&
+      wPt <= 260 &&
+      hPt >= 12 &&
+      hPt <= 65 &&
+      wPt >= hPt * 1.6 &&
+      c.fillRatio >= 0.04 &&
+      c.fillRatio <= 0.28
+    ) {
+      // Wide horizontal cursive signature stroke blob
+      handwritingRegions.push({
+        x: c.minX / scaleX,
+        y: c.minY / scaleY,
+        w: wPt,
+        h: hPt,
+      });
+    }
+  }
+
+  const unexplainedClusters = clusterGlyphBoxes(glyphBoxes);
+  const ocrRegions = mergeOcrRegions(unexplainedClusters, pageWidthPt, pageHeightPt, 8, 12);
+
+  // Estimate explained text clusters (fast approximate count from explained boxes grouped by line)
+  const explainedByText = explainedBoxesPt.length > 0 ? Math.max(1, Math.ceil(explainedBoxesPt.length / 4)) : 0;
+  const glyphClusters = explainedByText + unexplainedClusters.length;
+
+  return {
+    glyphClusters,
+    explainedByText,
+    unexplainedClusters,
+    ocrRegions,
+    barcodeBoxes,
+    handwritingRegions,
+  };
+}
+
+/** Fast deterministic FNV-1a 64-bit (2x32) pixel hash for region OCR caching (P0-1). */
+export function hashLumaRegion(luma: LumaImage, px: number, py: number, pw: number, ph: number): string {
+  const x0 = Math.max(0, Math.min(luma.width - 1, Math.floor(px)));
+  const y0 = Math.max(0, Math.min(luma.height - 1, Math.floor(py)));
+  const x1 = Math.max(x0 + 1, Math.min(luma.width, Math.ceil(px + pw)));
+  const y1 = Math.max(y0 + 1, Math.min(luma.height, Math.ceil(py + ph)));
+  const rw = x1 - x0;
+  const rh = y1 - y0;
+
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const stepX = rw > 256 ? 2 : 1;
+  const stepY = rh > 256 ? 2 : 1;
+  const { data, width } = luma;
+
+  for (let y = y0; y < y1; y += stepY) {
+    const row = y * width;
+    for (let x = x0; x < x1; x += stepX) {
+      // Quantize to binary ink bucket so slight anti-alias jitter still hashes stably
+      const bit = (data[row + x] ?? 255) <= INK_LUMA_THRESHOLD ? 1 : 0;
+      h1 ^= bit;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= bit + ((x - x0) & 7);
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+  }
+  return `${rw}x${rh}:${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
+}
+
+/**
+ * Extends bar edges outward within the line band until reaching a blank column gap >= 0.25 em,
+ * bounded by neighbor tokens so sub-span proportional drift never clips a leading or trailing glyph (P1-1).
+ */
+export function snapBarToInkGaps(
+  ruleFreeMask: Uint8Array,
+  width: number,
+  height: number,
+  barPt: BBox,
+  fontSizePt: number,
+  scaleX: number,
+  scaleY: number,
+  boundsPt: { readonly minX: number; readonly maxX: number; readonly minY: number; readonly maxY: number },
+): BBox {
+  const gapMinPx = Math.max(2, Math.round(Math.max(fontSizePt, 6) * 0.25 * scaleX));
+  const maxExtendPx = Math.max(8, Math.round(Math.max(fontSizePt, 8) * 2.5 * scaleX));
+  const y0 = Math.max(0, Math.floor(barPt.y * scaleY));
+  const y1 = Math.min(height, Math.ceil((barPt.y + barPt.h) * scaleY));
+  if (y1 <= y0) return barPt;
+
+  const colHasInk = (cx: number): boolean => {
+    if (cx < 0 || cx >= width) return false;
+    for (let y = y0; y < y1; y += 1) {
+      if (ruleFreeMask[y * width + cx] === 1) return true;
+    }
+    return false;
+  };
+
+  let leftPx = Math.max(0, Math.floor(barPt.x * scaleX));
+  let rightPx = Math.min(width, Math.ceil((barPt.x + barPt.w) * scaleX));
+  const minLeftPx = Math.max(0, Math.ceil(boundsPt.minX * scaleX));
+  const maxRightPx = Math.min(width, Math.floor(boundsPt.maxX * scaleX));
+
+  // Scan left only if there is ink right at or just outside the left edge
+  if (leftPx > minLeftPx && (colHasInk(leftPx) || colHasInk(leftPx - 1))) {
+    let blankRun = 0;
+    let cur = leftPx - 1;
+    let furthestInk = leftPx;
+    const limit = Math.max(minLeftPx, leftPx - maxExtendPx);
+    while (cur >= limit) {
+      if (colHasInk(cur)) {
+        furthestInk = cur;
+        blankRun = 0;
+      } else {
+        blankRun += 1;
+        if (blankRun >= gapMinPx) break;
+      }
+      cur -= 1;
+    }
+    if (furthestInk < leftPx) {
+      leftPx = Math.max(minLeftPx, furthestInk - Math.max(1, Math.round(0.5 * scaleX)));
+    }
+  }
+
+  // Scan right only if there is ink right at or just outside the right edge
+  if (rightPx < maxRightPx && (colHasInk(rightPx - 1) || colHasInk(rightPx))) {
+    let blankRun = 0;
+    let cur = rightPx;
+    let furthestInk = rightPx - 1;
+    const limit = Math.min(maxRightPx, rightPx + maxExtendPx);
+    while (cur < limit) {
+      if (colHasInk(cur)) {
+        furthestInk = cur;
+        blankRun = 0;
+      } else {
+        blankRun += 1;
+        if (blankRun >= gapMinPx) break;
+      }
+      cur += 1;
+    }
+    if (furthestInk >= rightPx) {
+      rightPx = Math.min(maxRightPx, furthestInk + 1 + Math.max(1, Math.round(0.5 * scaleX)));
+    }
+  }
+
+  return {
+    x: leftPx / scaleX,
+    y: barPt.y,
+    w: Math.max(barPt.w, (rightPx - leftPx) / scaleX),
+    h: barPt.h,
+  };
+}
+
+/**
+ * Checks whether any non-rule ink component on the pre-burn rule-free mask straddles a redaction bar's edge
+ * (i.e. intersects the bar AND extends outside it by > 1 px) (P1-1).
+ * Returns the straddling component boxes in PDF points so burn can extend once and re-check.
+ */
+export function componentsStraddling(
+  preBurnRuleFreeMask: Uint8Array,
+  width: number,
+  height: number,
+  barPt: BBox,
+  scaleX: number,
+  scaleY: number,
+): BBox[] {
+  const bx0 = Math.max(0, Math.floor(barPt.x * scaleX));
+  const by0 = Math.max(0, Math.floor(barPt.y * scaleY));
+  const bx1 = Math.min(width, Math.ceil((barPt.x + barPt.w) * scaleX));
+  const by1 = Math.min(height, Math.ceil((barPt.y + barPt.h) * scaleY));
+  if (bx1 <= bx0 || by1 <= by0) return [];
+
+  const padX = Math.max(8, Math.round(16 * scaleX));
+  const padY = Math.max(6, Math.round(10 * scaleY));
+  const roiX0 = Math.max(0, bx0 - padX);
+  const roiY0 = Math.max(0, by0 - padY);
+  const roiX1 = Math.min(width, bx1 + padX);
+  const roiY1 = Math.min(height, by1 + padY);
+
+  const comps = findConnectedComponents(preBurnRuleFreeMask, width, height, roiX0, roiY0, roiX1, roiY1);
+  const straddling: BBox[] = [];
+  const edgeTol = Math.max(1, Math.round(0.5 * Math.min(scaleX, scaleY)));
+
+  for (const c of comps) {
+    // Ignore tiny speckles and large non-glyph border artifacts
+    if (c.area < 4) continue;
+    const wPt = c.width / scaleX;
+    const hPt = c.height / scaleY;
+    if (wPt > 45 || hPt > 45) continue;
+    if (wPt > 4 * hPt && c.fillRatio > 0.85) continue;
+    if (hPt > 4 * wPt && c.fillRatio > 0.85) continue;
+
+    // Must actually overlap the bar interior along the bar's reading axis (not a 1px vertical graze
+    // from an adjacent label line above or City/State/ZIP line below!)
+    const overlapX = Math.max(0, Math.min(c.maxX + 1, bx1) - Math.max(c.minX, bx0));
+    const overlapY = Math.max(0, Math.min(c.maxY + 1, by1) - Math.max(c.minY, by0));
+    if (overlapX <= 0 || overlapY <= 0) continue;
+
+    const isHorizontalBar = bx1 - bx0 >= by1 - by0;
+    const sameAxisOverlap = isHorizontalBar
+      ? overlapY / Math.max(1, c.height) >= 0.45
+      : overlapX / Math.max(1, c.width) >= 0.45;
+    if (!sameAxisOverlap) continue;
+
+    // Must extend beyond the bar's reading-axis edge by more than edgeTol
+    const extendsOutside = isHorizontalBar
+      ? c.minX < bx0 - edgeTol || c.maxX >= bx1 + edgeTol
+      : c.minY < by0 - edgeTol || c.maxY >= by1 + edgeTol;
+    if (!extendsOutside) continue;
+
+    straddling.push({
+      x: c.minX / scaleX,
+      y: c.minY / scaleY,
+      w: c.width / scaleX,
+      h: c.height / scaleY,
+    });
+  }
+
+  return straddling;
+}

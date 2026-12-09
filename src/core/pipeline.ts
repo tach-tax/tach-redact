@@ -1,4 +1,5 @@
-import { runSelfAudit } from './audit.ts';
+import { computeAssurance } from './assurance.ts';
+import { runSelfAudit, verifyOutputPixels } from './audit.ts';
 import { burnAndRebuildPdf } from './burn.ts';
 import { bboxIou, normalizeBBox } from './geometry.ts';
 import { detectNerSpans } from './ner.ts';
@@ -20,6 +21,7 @@ import {
 import { UnigramTokenizer } from './tokenizer.ts';
 import {
   REDACTION_CATEGORIES,
+  type PageCoverage,
   type PageData,
   type PageToken,
   type PipelineAdapters,
@@ -33,7 +35,10 @@ import {
 } from './types.ts';
 
 const SOURCE_PRIORITY: Readonly<Record<RedactionSpan['source'], number>> = {
-  manual: 6,
+  manual: 7,
+  output_closure: 6,
+  acroform: 6,
+  barcode: 5,
   spatial: 5,
   pattern: 4,
   propagation: 3,
@@ -94,6 +99,7 @@ function emptyCountsByCategory(): Record<RedactionCategory, number> {
     EIN: 0,
     EMAIL: 0,
     PHONE: 0,
+    BARCODE: 0,
   };
 }
 
@@ -119,9 +125,10 @@ function toPublicBoxes(spans: readonly RedactionSpan[], pages: readonly PageData
 
 /**
  * Full runtime-neutral redaction pipeline:
- *  extract -> OCR fallback -> protect -> Layer 1 patterns + Layer 2 spatial + Layer 3 optional ONNX NER
- *  -> street-anchored name recovery -> header/footer repeat + doc-wide propagation
- *  -> Zero-Corruption filter -> Hybrid Option A+ burn -> self-audit.
+ *  extract -> pixel-first inkMap + OCR -> protect -> Layer 1 patterns + Layer 2 spatial + Layer 3 optional ONNX NER
+ *  -> 2D barcode spans -> street-anchored name recovery -> header/footer repeat + doc-wide propagation
+ *  -> Two-tier Zero-Corruption filter -> Hybrid Option A+ burn (with ink-gap snap + straddle check)
+ *  -> Output-pixel OCR closure (with 1 automatic re-burn) -> self-audit -> single-owner assurance verdict.
  */
 export async function redactPdf(
   sourcePdfBytes: Uint8Array,
@@ -132,6 +139,7 @@ export async function redactPdf(
   const ocrMode = options.ocrMode ?? 'auto';
   const enableNer = options.enableNer ?? true;
   const checkInk = options.checkInk ?? true;
+  const shouldVerifyPixels = options.verifyOutputPixels ?? true;
 
   const rawPages = await adapters.pdf.extractPages(sourcePdfBytes);
   const ocrOutcome = await enrichPagesWithOcr(
@@ -145,6 +153,10 @@ export async function redactPdf(
   const pages = ocrOutcome.pages;
   const warnings = [...ocrOutcome.warnings];
   const formTypesDetected = detectFormTypes(pages);
+  const hasXfa = pages.some((p) => p.hasXfa === true);
+  if (hasXfa) {
+    warnings.push('PDF contains an XFA form layer; pdf.js renders an XFA placeholder. Verify output visually.');
+  }
 
   const allProtected: ProtectedSpan[] = [];
   const pageTokensByPage = new Map<number, readonly PageToken[]>();
@@ -156,9 +168,23 @@ export async function redactPdf(
   }
 
   const rawCandidates: RedactionSpan[] = [];
+  let barcodeCounter = 0;
   for (const page of pages) {
     for (const s of detectPatternSpans(page, { redactEin })) rawCandidates.push(s);
     for (const s of detectSpatialSpans(page, { redactEin })) rawCandidates.push(s);
+    // P1-7: Redact detected 2D barcodes (QR / PDF417) by default
+    for (const bb of page.barcodeBoxes ?? []) {
+      rawCandidates.push({
+        id: `bc_p${page.pageIndex}_${barcodeCounter}`,
+        page: page.pageIndex,
+        category: 'BARCODE',
+        bbox: bb,
+        confidence: 0.92,
+        source: 'barcode',
+        tokenIndices: [],
+      });
+      barcodeCounter += 1;
+    }
   }
 
   let nerUsed = false;
@@ -174,7 +200,6 @@ export async function redactPdf(
     warnings.push('ONNX NER model not configured; running deterministic + 2D spatial layers only.');
   }
 
-  // Recover tilted/noisy OCR names & street addresses symmetrically around confirmed anchors.
   for (const page of pages) {
     const issuerTokens = issuerTokensByPage.get(page.pageIndex) ?? new Set<number>();
     for (const s of expandTiltedOcrNames(page, rawCandidates, issuerTokens)) rawCandidates.push(s);
@@ -194,9 +219,9 @@ export async function redactPdf(
   ];
 
   const finalFiltered = enforceZeroCorruption(combined, allProtected, pageTokensByPage);
-  const finalSpans = deduplicateSpans(finalFiltered.accepted);
+  let finalSpans = deduplicateSpans(finalFiltered.accepted);
 
-  const burned = await burnAndRebuildPdf(
+  let burned = await burnAndRebuildPdf(
     sourcePdfBytes,
     pages,
     finalSpans,
@@ -206,14 +231,49 @@ export async function redactPdf(
     checkInk,
   );
 
+  // P0-3: Non-tautological output-pixel OCR closure with 1 automatic re-burn
+  let pixelVerificationRun = false;
+  let pixelReburnCount = 0;
+  let residualPixelFindings = 0;
+  let pixelIssues: readonly string[] = [];
+
+  if (shouldVerifyPixels && adapters.ocr !== undefined) {
+    pixelVerificationRun = true;
+    const firstClosure = await verifyOutputPixels(burned.burnedSurfaces, finalSpans, redactEin, adapters.ocr);
+    if (firstClosure.findings.length > 0) {
+      // Automatically re-burn ONCE with the newly caught output-pixel spans, then verify again.
+      pixelReburnCount = 1;
+      finalSpans = deduplicateSpans([...finalSpans, ...firstClosure.findings]);
+      burned = await burnAndRebuildPdf(
+        sourcePdfBytes,
+        pages,
+        finalSpans,
+        allProtected,
+        adapters.pdf,
+        adapters.canvas,
+        checkInk,
+      );
+      const secondClosure = await verifyOutputPixels(burned.burnedSurfaces, finalSpans, redactEin, adapters.ocr);
+      residualPixelFindings = secondClosure.findings.length;
+      pixelIssues = secondClosure.issues;
+    }
+  }
+
   const selfAudit = await runSelfAudit(
     burned.pdfBytes,
     finalSpans,
     burned.visibleInputProtectedTokens,
     redactEin,
     adapters.pdf,
-    burned.visualBarsVerified,
-    ocrOutcome.imageOnlyUnscannedPages.length,
+    {
+      visualBarsVerified: burned.visualBarsVerified,
+      barStraddleClean: burned.barStraddleClean,
+      unscannedPageCount: ocrOutcome.imageOnlyUnscannedPages.length,
+      residualPixelFindings,
+      pixelVerificationRun,
+      pixelReburnCount,
+      pixelIssues,
+    },
   );
 
   const counts = emptyCountsByCategory();
@@ -221,13 +281,39 @@ export async function redactPdf(
     counts[s.category] += 1;
   }
   const totalRedactions = REDACTION_CATEGORIES.reduce((acc, cat) => acc + counts[cat], 0);
+  const nerStatus: 'loaded' | 'disabled' | 'unavailable' = !enableNer ? 'disabled' : nerUsed ? 'loaded' : 'unavailable';
+
+  const coverage: PageCoverage[] = pages.map(
+    (p) =>
+      p.coverage ?? {
+        pageIndex: p.pageIndex,
+        basis: p.ocrUsed ? 'ocr' : 'text',
+        glyphClusters: 0,
+        explainedByText: 0,
+        explainedByOcr: 0,
+        unexplained: 0,
+        ocrMeanConf: p.ocrMeanConfidence ?? null,
+      },
+  );
+
+  const assurance = computeAssurance({
+    formTypesDetected,
+    countsByCategory: counts,
+    totalRedactions,
+    imageOnlyUnscannedPages: ocrOutcome.imageOnlyUnscannedPages,
+    nerStatus,
+    rejectedProtectedCount: finalFiltered.rejectedCount,
+    coverage,
+    selfAudit,
+    hasXfa,
+  });
 
   const report: RedactionReport = {
     pageCount: pages.length,
     ocrPages: ocrOutcome.ocrPages,
     imageOnlyUnscannedPages: ocrOutcome.imageOnlyUnscannedPages,
     nerUsed,
-    nerStatus: !enableNer ? 'disabled' : nerUsed ? 'loaded' : 'unavailable',
+    nerStatus,
     redactEin,
     formTypesDetected,
     countsByCategory: counts,
@@ -236,7 +322,9 @@ export async function redactPdf(
     protectedTokenCount: allProtected.length,
     rejectedProtectedCount: finalFiltered.rejectedCount,
     droppedHiddenTokenCount: burned.droppedHiddenTokenCount,
+    coverage,
     selfAudit,
+    assurance,
     warnings,
   };
 

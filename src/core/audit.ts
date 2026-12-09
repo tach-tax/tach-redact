@@ -1,7 +1,21 @@
-import { PDFArray, PDFDict, PDFDocument, PDFName } from 'pdf-lib';
-import { detectPatternSpans } from './patterns.ts';
+import {
+  PDFArray,
+  PDFDict,
+  PDFDocument,
+  PDFName,
+  PDFRawStream,
+  decodePDFRawStream,
+} from 'pdf-lib';
+import type { BurnedPageSurface } from './burn.ts';
+import { bboxFromToken } from './geometry.ts';
+import { sanitizeOcrWords } from './ocrText.ts';
+import { detectPatternSpans, normalizeForPatternDetection } from './patterns.ts';
+import { isTaxFormBoilerplate } from './protect.ts';
 import { detectSpatialSpans } from './spatial.ts';
 import type {
+  OcrAdapter,
+  OcrWordBox,
+  PageData,
   PageToken,
   PdfExtractorAdapter,
   RedactionSpan,
@@ -12,21 +26,9 @@ function digitsOnly(s: string): string {
   return s.replace(/\D/g, '');
 }
 
-function bytesToLatin1(bytes: Uint8Array): string {
-  const chunks: string[] = [];
-  const step = 32_768;
-  for (let i = 0; i < bytes.length; i += step) {
-    const slice = bytes.subarray(i, Math.min(bytes.length, i + step));
-    let part = '';
-    for (let j = 0; j < slice.length; j += 1) {
-      part += String.fromCharCode(slice[j] ?? 0);
-    }
-    chunks.push(part);
-  }
-  return chunks.join('');
-}
-
 const BARE_ZIP_OR_SHORT_NUM_RE = /^\d{4,5}(?:-\d{4})?$/;
+const CURRENCY_OR_NUMERIC_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$/;
+const BAR_PLACEHOLDER_RE = /^\[?(?:REDACTED:)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN|EMAIL|PHONE|BARCODE)\]?$/i;
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
@@ -40,9 +42,148 @@ function containsRedactedValue(haystackLower: string, rawLower: string): boolean
   return false;
 }
 
+/** Standard Levenshtein edit distance with early exit when > maxDist. */
+export function boundedLevenshtein(a: string, b: string, maxDist = 1): number {
+  if (a === b) return 0;
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > maxDist) return maxDist + 1;
+  if (la === 0) return lb;
+  if (lb === 0) return la;
+
+  let prev = new Int32Array(lb + 1);
+  let cur = new Int32Array(lb + 1);
+  for (let j = 0; j <= lb; j += 1) prev[j] = j;
+
+  for (let i = 1; i <= la; i += 1) {
+    cur[0] = i;
+    let rowMin = cur[0]!;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= lb; j += 1) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + cost);
+      cur[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev;
+    prev = cur;
+    cur = tmp;
+  }
+  return prev[lb]!;
+}
+
+/**
+ * Fuzzy matcher for output-pixel closure (P0-3):
+ * Flags OCR tokens of >= 5 chars within edit distance <= 1 of any already-redacted value
+ * (e.g. `000-00-1Z34` against `000-00-1234`), while never flagging currency figures like `$185,400.00`
+ * or redaction bar labels like `[SSN]` / `[NAME]`.
+ */
+export function fuzzyMatchesRedactedValue(
+  ocrToken: string,
+  redactedValues: readonly string[],
+): boolean {
+  const cleaned = normalizeForPatternDetection(ocrToken.trim()).replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
+  if (cleaned.length < 5) return false;
+  if (BAR_PLACEHOLDER_RE.test(cleaned)) return false;
+  if (CURRENCY_OR_NUMERIC_RE.test(cleaned)) return false;
+  if (BARE_ZIP_OR_SHORT_NUM_RE.test(cleaned)) return false;
+
+  const tokLower = cleaned.toLowerCase();
+  const tokDigits = digitsOnly(cleaned);
+
+  for (const raw of redactedValues) {
+    const normRaw = normalizeForPatternDetection(raw.trim());
+    if (normRaw.length < 5) continue;
+    const rawLower = normRaw.toLowerCase();
+
+    // Direct token-to-value fuzzy check
+    if (boundedLevenshtein(tokLower, rawLower, 1) <= 1) return true;
+
+    // 9-digit SSN/ITIN compact comparison (allows 1 OCR char slip like 000-00-1Z34 -> 8/9 matching chars)
+    if (tokDigits.length >= 7 && digitsOnly(normRaw).length === 9) {
+      const compactTok = tokLower.replace(/[-.\s]/g, '');
+      const compactRaw = rawLower.replace(/[-.\s]/g, '');
+      if (compactTok.length >= 8 && boundedLevenshtein(compactTok, compactRaw, 1) <= 1) {
+        return true;
+      }
+    }
+
+    // Per-word fuzzy check for multi-word redacted values (names/streets, words >= 5 chars).
+    // Never fuzzy-match standard tax-form label words (e.g. "Wages" vs a 5-letter surname "Gates").
+    if (isTaxFormBoilerplate(cleaned)) continue;
+    const words = rawLower.split(/\s+/).filter((w) => w.length >= 5 && !CURRENCY_OR_NUMERIC_RE.test(w));
+    for (const w of words) {
+      // Skip common street suffixes or short generic words
+      if (/^(?:street|avenue|boulevard|drive|terrace|court|place|circle|parkway|highway|suite|floor|north|south|east|west)$/.test(w)) {
+        continue;
+      }
+      if (boundedLevenshtein(tokLower, w, 1) <= 1) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Decodes Flate-compressed PDF content streams and extracts both literal `(...)` and hex `<...>`
+ * text operands so our stream-level leak check actually inspects the rebuilt PDF streams rather than
+ * vacuous compressed bytes (P0-3 #4).
+ */
+function extractDecodedPdfStreamText(doc: PDFDocument): string {
+  const parts: string[] = [];
+
+  const decodeStreamObj = (obj: unknown): void => {
+    if (!(obj instanceof PDFRawStream)) return;
+    // Skip embedded raster images (JPEG/PNG XObjects)
+    const subtype = obj.dict.get(PDFName.of('Subtype'));
+    if (subtype instanceof PDFName && subtype.asString() === '/Image') return;
+    try {
+      const bytes = decodePDFRawStream(obj).decode();
+      let str = '';
+      for (let i = 0; i < bytes.length; i += 1) {
+        str += String.fromCharCode(bytes[i] ?? 0);
+      }
+      // Decode PDF hex strings <48656c6c6f> used by pdf-lib Helvetica drawText()
+      for (const m of str.matchAll(/<([0-9A-Fa-f]{4,})>/g)) {
+        const hex = m[1] ?? '';
+        let decoded = '';
+        for (let k = 0; k + 1 < hex.length; k += 2) {
+          const code = Number.parseInt(hex.slice(k, k + 2), 16);
+          if (code >= 0x20 && code <= 0x7e) decoded += String.fromCharCode(code);
+        }
+        if (decoded.length > 0) parts.push(decoded);
+      }
+      // Also capture literal strings (...)
+      for (const m of str.matchAll(/\(([^()]{2,})\)/g)) {
+        if (m[1] !== undefined) parts.push(m[1]);
+      }
+    } catch {
+      // Non-Flate or unparseable stream ignored safely
+    }
+  };
+
+  for (let i = 0; i < doc.getPageCount(); i += 1) {
+    const page = doc.getPage(i);
+    const contents = page.node.Contents();
+    if (contents instanceof PDFRawStream) {
+      decodeStreamObj(contents);
+    } else if (contents instanceof PDFArray) {
+      for (let j = 0; j < contents.size(); j += 1) {
+        decodeStreamObj(doc.context.lookup(contents.get(j)));
+      }
+    }
+  }
+  return parts.join(' ');
+}
+
 async function inspectPdfStructure(
   outputPdfBytes: Uint8Array,
-): Promise<{ readonly structuralClean: boolean; readonly metadataClean: boolean; readonly issues: string[] }> {
+): Promise<{
+  readonly structuralClean: boolean;
+  readonly metadataClean: boolean;
+  readonly decodedStreamText: string;
+  readonly issues: string[];
+}> {
   const issues: string[] = [];
   let structuralClean = true;
   let metadataClean = true;
@@ -96,16 +237,178 @@ async function inspectPdfStructure(
     }
   }
 
-  return { structuralClean, metadataClean, issues };
+  const decodedStreamText = extractDecodedPdfStreamText(doc);
+  return { structuralClean, metadataClean, decodedStreamText, issues };
+}
+
+export interface OutputPixelVerificationResult {
+  readonly findings: readonly RedactionSpan[];
+  readonly issues: readonly string[];
 }
 
 /**
- * Post-burn self-audit:
+ * Non-tautological output-pixel OCR closure (P0-3):
+ * Runs ONE sparse OCR pass on every burned output page surface, normalizes OCR words,
+ * runs pattern & spatial identifier detectors, and runs fuzzy matching (edit distance <= 1)
+ * against every already-redacted value. Returns any surviving pixel spans so pipeline.ts
+ * can re-burn once and re-verify (failing closed if anything survives).
+ */
+export async function verifyOutputPixels(
+  burnedSurfaces: readonly BurnedPageSurface[],
+  approvedSpans: readonly RedactionSpan[],
+  redactEin: boolean,
+  ocrAdapter: OcrAdapter,
+): Promise<OutputPixelVerificationResult> {
+  const findings: RedactionSpan[] = [];
+  const issues: string[] = [];
+  let counter = 0;
+
+  const redactedValues: string[] = [];
+  for (const s of approvedSpans) {
+    const v = s.value?.trim();
+    if (v !== undefined && v.length >= 5) redactedValues.push(v);
+  }
+
+  const VERIFY_TARGET_DPI = 200;
+
+  for (const bp of burnedSurfaces) {
+    // Run post-burn output-pixel OCR at >= 200 DPI (downsampling 300 DPI digital surfaces to 200 DPI
+    // cuts WASM OCR time ~2.5x while preserving crisp glyph readability for P0-3 closure).
+    const shouldDownsample = bp.dpi > VERIFY_TARGET_DPI && bp.surface.resizeTo !== undefined;
+    const verifyDpi = shouldDownsample ? VERIFY_TARGET_DPI : bp.dpi;
+    const verifySurface = shouldDownsample
+      ? bp.surface.resizeTo!(
+          Math.max(1, Math.round((bp.surface.width * VERIFY_TARGET_DPI) / bp.dpi)),
+          Math.max(1, Math.round((bp.surface.height * VERIFY_TARGET_DPI) / bp.dpi)),
+        )
+      : bp.surface;
+
+    const pngBytes = await verifySurface.toPngBytes();
+    let rawWords: readonly OcrWordBox[];
+    if (ocrAdapter.recognizePng !== undefined) {
+      // Single sparse pass (PSM 11) on burned output surface
+      rawWords = await ocrAdapter.recognizePng(pngBytes, 11, verifyDpi);
+    } else {
+      const res = await ocrAdapter.recognizePage(pngBytes, verifySurface.width, verifySurface.height);
+      rawWords = 'words' in res ? res.words : res;
+    }
+
+    const words = sanitizeOcrWords(rawWords);
+    const scaleToPtX = bp.pageWidth / Math.max(1, verifySurface.width);
+    const scaleToPtY = bp.pageHeight / Math.max(1, verifySurface.height);
+
+    const tokens: PageToken[] = [];
+    for (const w of words) {
+      const trimmed = w.text.trim();
+      if (trimmed.length === 0 || BAR_PLACEHOLDER_RE.test(trimmed)) continue;
+      const x = Math.max(0, w.x0 * scaleToPtX);
+      const y = Math.max(0, w.y0 * scaleToPtY);
+      const width = Math.max(2, (w.x1 - w.x0) * scaleToPtX);
+      const height = Math.max(6, (w.y1 - w.y0) * scaleToPtY);
+      tokens.push({
+        str: trimmed,
+        x,
+        y,
+        w: width,
+        h: height,
+        fontSize: Math.max(6, height * 0.85),
+        page: bp.pageIndex,
+        tokenIndex: tokens.length,
+        provenance: 'ocr',
+      });
+    }
+
+    if (tokens.length === 0) continue;
+
+    const ocrPage: PageData = {
+      pageIndex: bp.pageIndex,
+      width: bp.pageWidth,
+      height: bp.pageHeight,
+      tokens,
+      rawCharCount: tokens.reduce((acc, t) => acc + t.str.length, 0),
+      isImageOnly: true,
+      ocrUsed: true,
+    };
+
+    const pageSeenBoxes: string[] = [];
+    const pushFinding = (span: RedactionSpan, reason: string): void => {
+      const key = `${Math.round(span.bbox.x / 4)}:${Math.round(span.bbox.y / 4)}:${span.category}`;
+      if (pageSeenBoxes.includes(key)) return;
+      pageSeenBoxes.push(key);
+      findings.push({
+        ...span,
+        id: `outpx_p${bp.pageIndex}_${counter}`,
+        source: 'output_closure',
+        tokenIndices: [],
+      });
+      counter += 1;
+      issues.push(reason);
+    };
+
+    // 1. Deterministic pattern check on burned output pixels (catches missed SSNs/ITINs/emails/DOBs/shifted fonts!)
+    const patSpans = detectPatternSpans(ocrPage, { redactEin });
+    for (const p of patSpans) {
+      if (
+        p.category === 'SSN' ||
+        p.category === 'ITIN' ||
+        p.category === 'EMAIL' ||
+        p.category === 'DOB' ||
+        (redactEin && p.category === 'EIN')
+      ) {
+        pushFinding(p, `Output pixel OCR detected surviving ${p.category} on page ${bp.pageIndex + 1}.`);
+      }
+    }
+
+    // 2. Spatial anchor check on burned output pixels (catches missed SSN/ITIN/recipient name/street!)
+    const spaSpans = detectSpatialSpans(ocrPage, { redactEin });
+    for (const s of spaSpans) {
+      if (s.category === 'SSN' || s.category === 'ITIN') {
+        pushFinding(s, `Output pixel OCR detected surviving spatial ${s.category} on page ${bp.pageIndex + 1}.`);
+      }
+    }
+
+    // 3. Fuzzy match (edit distance <= 1) against already-redacted values
+    if (redactedValues.length > 0) {
+      for (const tok of tokens) {
+        if (fuzzyMatchesRedactedValue(tok.str, redactedValues)) {
+          pushFinding(
+            {
+              id: `fuzzy_${counter}`,
+              page: bp.pageIndex,
+              category: 'SSN',
+              bbox: bboxFromToken(tok),
+              confidence: 0.9,
+              source: 'output_closure',
+              tokenIndices: [],
+              value: tok.str,
+            },
+            `Output pixel OCR detected fuzzy match to a redacted value on page ${bp.pageIndex + 1}.`,
+          );
+        }
+      }
+    }
+  }
+
+  return { findings, issues };
+}
+
+export interface SelfAuditOptions {
+  readonly visualBarsVerified?: boolean;
+  readonly barStraddleClean?: boolean;
+  readonly unscannedPageCount?: number;
+  readonly residualPixelFindings?: number;
+  readonly pixelVerificationRun?: boolean;
+  readonly pixelReburnCount?: number;
+  readonly pixelIssues?: readonly string[];
+}
+
+/**
+ * Post-burn self-audit (P0-3):
  *  - Re-extracts text from the rebuilt PDF via pdfjs
- *  - Verifies zero redacted values survive in the rebuilt text layer or raw PDF bytes
- *  - Re-runs deterministic patterns on the rebuilt text layer (fails closed on residual SSN/ITIN/etc.)
- *  - Inspects PDF catalog, page dictionaries, and /Info via pdf-lib (zero JPEG-stream regex false positives)
- *  - Includes visual bar pixel verification and unscanned-page fail-closed gating
+ *  - Verifies zero redacted values survive in the rebuilt text layer OR decompressed PDF content streams
+ *  - Re-runs deterministic patterns + spatial SSN checks on the rebuilt text layer
+ *  - Inspects PDF catalog, page dictionaries, and /Info via pdf-lib
+ *  - Incorporates non-tautological output-pixel OCR closure findings, bar opacity, and bar straddle results
  */
 export async function runSelfAudit(
   outputPdfBytes: Uint8Array,
@@ -113,16 +416,30 @@ export async function runSelfAudit(
   visibleInputProtectedTokens: readonly PageToken[],
   redactEin: boolean,
   pdfAdapter: PdfExtractorAdapter,
-  visualBarsVerified = true,
-  unscannedPageCount = 0,
+  visualBarsVerifiedOrOpts: boolean | SelfAuditOptions = true,
+  unscannedPageCountLegacy = 0,
 ): Promise<SelfAuditResult> {
+  const opts: SelfAuditOptions =
+    typeof visualBarsVerifiedOrOpts === 'boolean'
+      ? { visualBarsVerified: visualBarsVerifiedOrOpts, unscannedPageCount: unscannedPageCountLegacy }
+      : visualBarsVerifiedOrOpts;
+
+  const visualBarsVerified = opts.visualBarsVerified ?? true;
+  const barStraddleClean = opts.barStraddleClean ?? true;
+  const unscannedPageCount = opts.unscannedPageCount ?? 0;
+  const residualPixelFindings = opts.residualPixelFindings ?? 0;
+  const pixelVerificationRun = opts.pixelVerificationRun ?? false;
+  const pixelReburnCount = opts.pixelReburnCount ?? 0;
+
   const outPages = await pdfAdapter.extractPages(outputPdfBytes);
   const fullOutText = outPages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
   const fullOutLower = fullOutText.toLowerCase();
   const fullOutDigits = digitsOnly(fullOutText);
-  const rawPdfLower = bytesToLatin1(outputPdfBytes).toLowerCase();
 
-  const issues: string[] = [];
+  const struct = await inspectPdfStructure(outputPdfBytes);
+  const decodedStreamLower = struct.decodedStreamText.toLowerCase();
+
+  const issues: string[] = [...struct.issues, ...(opts.pixelIssues ?? [])];
   let leakedValueCount = 0;
   let leakedBytesCount = 0;
 
@@ -141,9 +458,9 @@ export async function runSelfAudit(
       leakedValueCount += 1;
       issues.push(`Redacted ${span.category} value still present in rebuilt text layer.`);
     }
-    if (rawLower.length >= 4 && rawPdfLower.includes(rawLower)) {
+    if (rawLower.length >= 4 && containsRedactedValue(decodedStreamLower, rawLower)) {
       leakedBytesCount += 1;
-      issues.push(`Redacted ${span.category} value still present in raw output PDF bytes.`);
+      issues.push(`Redacted ${span.category} value still present in decoded output PDF content streams.`);
     }
 
     if (span.category === 'SSN' || span.category === 'ITIN') {
@@ -173,14 +490,14 @@ export async function runSelfAudit(
     }
   }
 
-  const struct = await inspectPdfStructure(outputPdfBytes);
-  issues.push(...struct.issues);
-
   if (!visualBarsVerified) {
     issues.push('One or more burned redaction bars failed canvas pixel opacity verification.');
   }
+  if (!barStraddleClean) {
+    issues.push('One or more glyph ink components straddled the edge of a burned redaction bar.');
+  }
   if (unscannedPageCount > 0) {
-    issues.push(`${unscannedPageCount} image-only page(s) were not OCR-scanned; manual review required.`);
+    issues.push(`${unscannedPageCount} page(s) requiring OCR were not scanned; manual review required.`);
   }
 
   const outTokenCounts = new Map<string, number>();
@@ -204,9 +521,11 @@ export async function runSelfAudit(
     leakedValueCount === 0 &&
     leakedBytesCount === 0 &&
     residualPatternCount === 0 &&
+    residualPixelFindings === 0 &&
     struct.structuralClean &&
     struct.metadataClean &&
     visualBarsVerified &&
+    barStraddleClean &&
     unscannedPageCount === 0;
 
   return {
@@ -214,6 +533,10 @@ export async function runSelfAudit(
     leakedValueCount,
     leakedBytesCount,
     residualPatternCount,
+    residualPixelFindings,
+    pixelVerificationRun,
+    pixelReburnCount,
+    barStraddleClean,
     metadataClean: struct.metadataClean,
     structuralClean: struct.structuralClean,
     protectedTokensInput: visibleInputProtectedTokens.length,

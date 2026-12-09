@@ -1,7 +1,10 @@
-import type { CanvasAdapter, CanvasSurface } from '../core/types.ts';
-
-const BAR_FILL_COLOR = '#000000';
-const BAR_LABEL_COLOR = '#FFFFFF';
+import {
+  BAR_FILL_COLOR,
+  BAR_LABEL_COLOR,
+  rgbaToLuma,
+  sampleInkRatioFromLuma,
+} from '../core/inkMap.ts';
+import type { CanvasAdapter, CanvasSurface, LumaImage } from '../core/types.ts';
 
 interface NapiCanvasLike {
   readonly width: number;
@@ -23,7 +26,17 @@ interface NapiCtx2DLike {
   restore(): void;
   translate(x: number, y: number): void;
   rotate(angle: number): void;
-  drawImage(image: unknown, dx: number, dy: number, dw?: number, dh?: number): void;
+  drawImage(
+    image: unknown,
+    dx: number,
+    dy: number,
+    dw?: number,
+    dh?: number,
+    dx2?: number,
+    dy2?: number,
+    dw2?: number,
+    dh2?: number,
+  ): void;
 }
 
 interface NapiCanvasModule {
@@ -60,33 +73,53 @@ export class NodeCanvasSurface implements CanvasSurface {
 
   public constructor(mod: NapiCanvasModule, width: number, height: number) {
     this.mod = mod;
-    this.width = Math.max(1, Math.round(width));
-    this.height = Math.max(1, Math.round(height));
+    this.width = Math.max(1, Math.ceil(width));
+    this.height = Math.max(1, Math.ceil(height));
     this.canvas = mod.createCanvas(this.width, this.height);
     this.ctx = this.canvas.getContext('2d');
     this.ctx.fillStyle = '#FFFFFF';
     this.ctx.fillRect(0, 0, this.width, this.height);
   }
 
-  public sampleInkRatio(px: number, py: number, pw: number, ph: number): number {
-    const x = Math.max(0, Math.min(this.width - 1, Math.floor(px)));
-    const y = Math.max(0, Math.min(this.height - 1, Math.floor(py)));
-    const w = Math.max(1, Math.min(this.width - x, Math.ceil(pw)));
-    const h = Math.max(1, Math.min(this.height - y, Math.ceil(ph)));
+  public readLuma(): LumaImage {
+    const rgba = this.ctx.getImageData(0, 0, this.width, this.height).data;
+    return {
+      data: rgbaToLuma(rgba, this.width, this.height),
+      width: this.width,
+      height: this.height,
+    };
+  }
 
-    const data = this.ctx.getImageData(x, y, w, h).data;
-    const totalPixels = w * h;
-    let nonWhite = 0;
-    for (let i = 0; i < data.length; i += 4) {
-      const r = data[i] ?? 255;
-      const g = data[i + 1] ?? 255;
-      const b = data[i + 2] ?? 255;
-      const a = data[i + 3] ?? 255;
-      if (a > 16 && (r < 245 || g < 245 || b < 245)) {
-        nonWhite += 1;
-      }
-    }
-    return totalPixels > 0 ? nonWhite / totalPixels : 0;
+  public cropRegion(px: number, py: number, pw: number, ph: number): NodeCanvasSurface {
+    const x0 = Math.max(0, Math.min(this.width - 1, Math.floor(px)));
+    const y0 = Math.max(0, Math.min(this.height - 1, Math.floor(py)));
+    const w = Math.max(1, Math.min(this.width - x0, Math.ceil(pw)));
+    const h = Math.max(1, Math.min(this.height - y0, Math.ceil(ph)));
+    const dst = new NodeCanvasSurface(this.mod, w, h);
+    dst.ctx.drawImage(this.canvas, x0, y0, w, h, 0, 0, w, h);
+    return dst;
+  }
+
+  public resizeTo(targetWidth: number, targetHeight: number): NodeCanvasSurface {
+    const w = Math.max(1, Math.round(targetWidth));
+    const h = Math.max(1, Math.round(targetHeight));
+    const dst = new NodeCanvasSurface(this.mod, w, h);
+    dst.ctx.drawImage(this.canvas, 0, 0, this.width, this.height, 0, 0, w, h);
+    return dst;
+  }
+
+  public sampleInkRatio(px: number, py: number, pw: number, ph: number): number {
+    const x0 = Math.max(0, Math.min(this.width - 1, Math.floor(px)));
+    const y0 = Math.max(0, Math.min(this.height - 1, Math.floor(py)));
+    const x1 = Math.max(x0 + 1, Math.min(this.width, Math.ceil(px + pw)));
+    const y1 = Math.max(y0 + 1, Math.min(this.height, Math.ceil(py + ph)));
+    const rw = x1 - x0;
+    const rh = y1 - y0;
+    if (rw <= 0 || rh <= 0) return 0;
+
+    const rgba = this.ctx.getImageData(x0, y0, rw, rh).data;
+    const luma: LumaImage = { data: rgbaToLuma(rgba, rw, rh), width: rw, height: rh };
+    return sampleInkRatioFromLuma(luma, 0, 0, rw, rh);
   }
 
   public drawRedactionBar(px: number, py: number, pw: number, ph: number, label: string): void {

@@ -1,8 +1,7 @@
-#!/usr/bin/env node
-import { readdirSync, realpathSync, statSync } from 'node:fs';
-import { basename, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import type { OcrMode, RedactionReport } from '../core/types.ts';
+import { readdirSync, statSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { buildSafeOutputFilename } from '../core/assurance.ts';
+import type { AssuranceLevel, OcrMode, RedactionReport } from '../core/types.ts';
 import { createNodeAdapters, redactPdfFile } from './index.ts';
 
 export interface ParsedCliArgs {
@@ -15,7 +14,10 @@ export interface ParsedCliArgs {
   readonly modelDir?: string;
   readonly ocrDataPath?: string;
   readonly ocrMode: OcrMode;
+  readonly verifyOutputPixels: boolean;
+  readonly acceptReview: boolean;
   readonly allowUnverified: boolean;
+  readonly keepFilenames: boolean;
   readonly help: boolean;
 }
 
@@ -35,15 +37,24 @@ const HELP_TEXT = [
   '',
   'Options:',
   '  --out <path>              Output PDF file or directory (required; must differ from input)',
-  '  --report-json             Emit JSON redaction summary to stdout (counts, boxes, basenames only)',
+  '  --report-json             Emit JSON redaction summary to stdout (counts, boxes, assurance, basenames only)',
   '  --text-out <path>         Write clean redacted plain text file or directory',
   '  --redact-ein              Also redact employer/payer EINs (kept visible by default)',
-  '  --no-ner                  Disable local ONNX NER layer (run deterministic + 2D spatial only)',
+  '  --no-ner                  Disable local ONNX NER layer (assurance -> review: NER_DISABLED)',
   '  --model-dir <dir>         Directory containing Mozilla/smart-pii-redactor-v1-onnx assets',
   '  --ocr-data <path>         Path to local SHA-256-verified eng.traineddata (or .gz) for OCR',
   '  --ocr <auto|always|never> Local OCR fallback policy for scanned pages (default: auto)',
-  '  --allow-unverified        Write output even when self-audit or OCR verification fails',
+  '  --no-pixel-verify         Skip post-burn output pixel OCR verification (assurance -> review)',
+  '  --accept-review           Exit 0 (instead of 3) when assurance level is review',
+  '  --allow-unverified        Write output even when assurance level is blocked (still exits 1)',
+  '  --keep-filenames          Keep source filenames in directory mode instead of redacted-N.pdf',
   '  -h, --help                Show this help message',
+  '',
+  'Exit codes:',
+  '  0  verified (or review with --accept-review)',
+  '  1  blocked (audit leak, residual pixel finding, unscanned page, or visual bar failure)',
+  '  2  invalid arguments',
+  '  3  review required (zero redactions, missing expected identifier, NER off/unavailable, unread regions, etc.)',
 ].join('\n');
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -56,7 +67,10 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let modelDir: string | undefined;
   let ocrDataPath: string | undefined;
   let ocrMode: OcrMode = 'auto';
+  let verifyOutputPixels = true;
+  let acceptReview = false;
   let allowUnverified = false;
+  let keepFilenames = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -80,8 +94,14 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       redactEin = true;
     } else if (arg === '--no-ner') {
       enableNer = false;
+    } else if (arg === '--no-pixel-verify') {
+      verifyOutputPixels = false;
+    } else if (arg === '--accept-review') {
+      acceptReview = true;
     } else if (arg === '--allow-unverified') {
       allowUnverified = true;
+    } else if (arg === '--keep-filenames') {
+      keepFilenames = true;
     } else if (arg === '--model-dir') {
       const val = argv[i + 1];
       if (val === undefined) throw new Error('--model-dir requires a directory argument.');
@@ -118,7 +138,10 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     ...(modelDir !== undefined ? { modelDir } : {}),
     ...(ocrDataPath !== undefined ? { ocrDataPath } : {}),
     ocrMode,
+    verifyOutputPixels,
+    acceptReview,
     allowUnverified,
+    keepFilenames,
     help,
   };
 }
@@ -129,7 +152,12 @@ interface PdfJob {
   readonly textOutPath?: string;
 }
 
-function collectPdfJobs(inputPath: string, outPath: string, textOutPath?: string): PdfJob[] {
+function collectPdfJobs(
+  inputPath: string,
+  outPath: string,
+  textOutPath?: string,
+  keepFilenames = false,
+): PdfJob[] {
   const absIn = resolve(inputPath);
   const absOut = resolve(outPath);
   const absTextOut = textOutPath !== undefined ? resolve(textOutPath) : undefined;
@@ -146,7 +174,7 @@ function collectPdfJobs(inputPath: string, outPath: string, textOutPath?: string
     if (absIn === absOut) {
       throw new Error('Refusing to overwrite input directory: --out directory must differ from input directory.');
     }
-    const jobs: PdfJob[] = [];
+    const found: string[] = [];
     const walk = (dir: string): void => {
       const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
       for (const entry of entries) {
@@ -154,21 +182,25 @@ function collectPdfJobs(inputPath: string, outPath: string, textOutPath?: string
         if (entry.isDirectory()) {
           walk(full);
         } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.pdf')) {
-          const rel = relative(absIn, full);
-          const dstPdf = join(absOut, rel);
-          if (resolve(full) === resolve(dstPdf)) {
-            throw new Error(`Refusing to overwrite input PDF "${basename(full)}".`);
-          }
-          const dstTxt = absTextOut !== undefined ? join(absTextOut, rel.replace(/\.pdf$/i, '.txt')) : undefined;
-          jobs.push({ inputPath: full, outputPath: dstPdf, ...(dstTxt !== undefined ? { textOutPath: dstTxt } : {}) });
+          found.push(full);
         }
       }
     };
     walk(absIn);
-    if (jobs.length === 0) {
+    if (found.length === 0) {
       throw new Error('No .pdf files found in input directory.');
     }
-    return jobs;
+
+    return found.map((full, idx) => {
+      // P1-8: Default to privacy-safe neutral output filenames (`redacted-N.pdf`) in directory mode
+      const outName = keepFilenames ? basename(full) : buildSafeOutputFilename(idx);
+      const dstPdf = join(absOut, outName);
+      if (resolve(full) === resolve(dstPdf)) {
+        throw new Error(`Refusing to overwrite input PDF "${basename(full)}".`);
+      }
+      const dstTxt = absTextOut !== undefined ? join(absTextOut, outName.replace(/\.pdf$/i, '.txt')) : undefined;
+      return { inputPath: full, outputPath: dstPdf, ...(dstTxt !== undefined ? { textOutPath: dstTxt } : {}) };
+    });
   }
 
   throw new Error('Input path is neither a regular file nor a directory.');
@@ -180,6 +212,8 @@ interface PublicJobSummary {
   readonly written: boolean;
   readonly nerLoaded: boolean;
   readonly nerStatus: 'loaded' | 'disabled' | 'unavailable';
+  readonly assuranceLevel: AssuranceLevel;
+  readonly assuranceReasons: readonly string[];
   readonly report: RedactionReport;
 }
 
@@ -195,7 +229,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     return 2;
   }
 
-  const jobs = collectPdfJobs(parsed.input, parsed.out, parsed.textOut);
+  const jobs = collectPdfJobs(parsed.input, parsed.out, parsed.textOut, parsed.keepFilenames);
   const managed = await createNodeAdapters({
     enableNer: parsed.enableNer,
     ocrMode: parsed.ocrMode,
@@ -208,7 +242,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   }
 
   const summaries: PublicJobSummary[] = [];
-  let anyAuditFailed = false;
+  let anyBlocked = false;
+  let anyReview = false;
   const nerStatus: 'loaded' | 'disabled' | 'unavailable' = !parsed.enableNer
     ? 'disabled'
     : managed.modelLoaded
@@ -224,22 +259,25 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           redactEin: parsed.redactEin,
           ocrMode: parsed.ocrMode,
           enableNer: parsed.enableNer,
+          verifyOutputPixels: parsed.verifyOutputPixels,
           allowUnverified: parsed.allowUnverified,
           ...(job.textOutPath !== undefined ? { textOutPath: job.textOutPath } : {}),
         },
         managed.adapters,
       );
+      const assurance = result.report.assurance;
       summaries.push({
         inputFile: basename(job.inputPath),
         outputFile: basename(job.outputPath),
         written,
         nerLoaded: managed.modelLoaded,
         nerStatus,
+        assuranceLevel: assurance.level,
+        assuranceReasons: assurance.reasons.map((r) => r.code),
         report: result.report,
       });
-      if (!result.report.selfAudit.passed || result.report.imageOnlyUnscannedPages.length > 0) {
-        anyAuditFailed = true;
-      }
+      if (assurance.level === 'blocked') anyBlocked = true;
+      if (assurance.level === 'review') anyReview = true;
     }
   } finally {
     await managed.dispose();
@@ -255,36 +293,21 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         .filter(([, count]) => count > 0)
         .map(([cat, count]) => `${cat}=${count}`)
         .join(', ');
+      const reasonStr = s.assuranceReasons.length > 0 ? ` reasons=[${s.assuranceReasons.join(',')}]` : '';
+      const statusLabel =
+        s.assuranceLevel === 'blocked'
+          ? 'BLOCKED'
+          : s.assuranceLevel === 'review'
+            ? 'REVIEW'
+            : 'VERIFIED';
       io.writeOut(
-        `${s.written ? 'Redacted' : 'BLOCKED'} ${s.inputFile} -> ${s.outputFile} | pages=${r.pageCount} ocr=${r.ocrPages.length} redactions=${r.totalRedactions} (${cats || 'none'}) | ner=${s.nerStatus}${s.nerStatus === 'unavailable' ? ' (warning: model missing, rules-only)' : ''} | audit=${r.selfAudit.passed ? 'PASS' : 'FAIL'}`,
+        `${statusLabel} ${s.outputFile} | pages=${r.pageCount} ocr=${r.ocrPages.length} redactions=${r.totalRedactions} (${cats || 'none'}) | ner=${s.nerStatus} | audit=${r.selfAudit.passed ? 'PASS' : 'FAIL'}${reasonStr}`,
       );
     }
   }
 
-  return anyAuditFailed ? 1 : 0;
-}
-
-let isMain = false;
-if (process.argv[1] !== undefined) {
-  try {
-    isMain = realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    isMain = resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-  }
-}
-if (isMain) {
-  runCli(process.argv.slice(2))
-    .then((code) => {
-      process.exitCode = code;
-    })
-    .catch((err) => {
-      const safeMsg =
-        err instanceof Error && 'code' in err && typeof err.code === 'string' && 'path' in err && typeof err.path === 'string'
-          ? `${err.code}: ${basename(err.path)}`
-          : err instanceof Error
-            ? err.message
-            : String(err);
-      process.stderr.write(`Fatal error: ${safeMsg}\n`);
-      process.exitCode = 1;
-    });
+  // P0-4: Single-owner CLI exit codes from computeAssurance: 1 on blocked, 3 on review unless --accept-review, 0 on verified.
+  if (anyBlocked) return 1;
+  if (anyReview && !parsed.acceptReview) return 3;
+  return 0;
 }

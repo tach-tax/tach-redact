@@ -8,6 +8,12 @@ export interface PdfViewportLike {
 export interface ExtractedAnnotations {
   readonly items: readonly RawTextItem[];
   readonly hasOpaqueAnnotations: boolean;
+  /** Visible Widget / FreeText rects with hasAppearance === true (P0-2). */
+  readonly appearanceRects: readonly BBox[];
+  /** Visible appearance-bearing widgets whose /V is empty (unexplained ink even without /V). */
+  readonly emptyAppearanceRects: readonly BBox[];
+  /** Text-input (`Tx`) widget rects whose full field box should be covered when an OCR token inside is redacted. */
+  readonly textWidgetRects: readonly BBox[];
 }
 
 const OPAQUE_ANNOTATION_SUBTYPES = new Set<string>([
@@ -19,20 +25,36 @@ const OPAQUE_ANNOTATION_SUBTYPES = new Set<string>([
   'Redact',
 ]);
 
+/** Non-rendered comment/popup annotation subtypes whose /Contents must never leak into output text (P1-2). */
+const NON_RENDERED_COMMENT_SUBTYPES = new Set<string>([
+  'Text',
+  'Popup',
+  'Note',
+  'Link',
+  'Highlight',
+  'Underline',
+  'Squiggly',
+  'StrikeOut',
+  'Caret',
+]);
+
+const PDF_ANNOT_FLAG_HIDDEN = 1 << 1; // 2
+const PDF_ANNOT_FLAG_NOVIEW = 1 << 5; // 32
+
 export function isSsnFieldName(raw: string): boolean {
   if (raw.trim().length === 0) return false;
   const tokens = raw
-    .replace(/([a-z])([A-Z])/g, "$1 $2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .split(/[^A-Za-z]+/)
     .map((t) => t.toLowerCase())
     .filter((t) => t.length > 0);
   for (let i = 0; i < tokens.length; i += 1) {
     const cur = tokens[i];
     const next = tokens[i + 1];
-    if (cur === "ssn" || cur === "tin") return true;
-    if (cur === "social" && next === "security") return true;
-    if (cur === "taxpayer" && (next === "id" || next === "identification")) return true;
+    if (cur === 'ssn' || cur === 'tin') return true;
+    if (cur === 'social' && next === 'security') return true;
+    if (cur === 'taxpayer' && (next === 'id' || next === 'identification')) return true;
   }
   return false;
 }
@@ -56,29 +78,43 @@ function readStringField(obj: Record<string, unknown>, key: string): string[] {
   return [];
 }
 
+function isHiddenOrNoViewAnnotation(annot: Record<string, unknown>): boolean {
+  if (annot['hidden'] === true || annot['noView'] === true) return true;
+  const flags = typeof annot['annotationFlags'] === 'number' ? annot['annotationFlags'] : 0;
+  return (flags & (PDF_ANNOT_FLAG_HIDDEN | PDF_ANNOT_FLAG_NOVIEW)) !== 0;
+}
+
 /**
  * Extracts visible text and full widget bounding boxes from PDF AcroForm widget fields and annotations
  * (`page.getAnnotations({ intent: 'display' })`).
+ *  - Drops hidden / NoView annotations and non-rendered sticky-note/popup contents (P1-2).
  *  - Never ingests invisible author metadata (`titleObj` / `/T`) into output text.
- *  - Flags opaque annotations (Ink, Stamp, Signature widgets, appearance-only FreeText) purely by
- *    subtype/appearance regardless of text properties so OCR / manual review cannot be bypassed.
- *  - Attaches full `widgetRect` so redaction bars cover the entire widget box regardless of glyph alignment.
- *  - Tags 9-digit comb or SSN-named widget fields with `widgetCategory: 'SSN'` (IRS fillable 1040/W-2).
+ *  - Tags every extracted token with `provenance: 'annot'` so it never explains pixels on its own (P0-2).
+ *  - Records every visible `hasAppearance === true` Widget/FreeText rect in `appearanceRects` so OCR
+ *    verifies rendered appearance streams even when `/V` is empty or disagrees with `/AP` (P0-2).
  */
 export function extractAnnotationItems(
   annotations: readonly unknown[],
   viewport: PdfViewportLike,
 ): ExtractedAnnotations {
   const items: RawTextItem[] = [];
+  const appearanceRects: BBox[] = [];
+  const emptyAppearanceRects: BBox[] = [];
+  const textWidgetRects: BBox[] = [];
   let hasOpaqueAnnotations = false;
 
   for (const raw of annotations) {
     if (typeof raw !== 'object' || raw === null) continue;
-    // Narrow validated annotation dictionary record from pdfjs getAnnotations().
     const annot = raw as Record<string, unknown>;
+    // P1-2: Never ingest hidden or NoView annotations into tokens or output text.
+    if (isHiddenOrNoViewAnnotation(annot)) continue;
+
     const subtype = typeof annot['subtype'] === 'string' ? annot['subtype'] : '';
     const fieldType = typeof annot['fieldType'] === 'string' ? annot['fieldType'] : '';
     const hasAppearance = annot['hasAppearance'] === true;
+
+    // P1-2: Sticky-note comments, popups, and markup notes are not rendered as visible page text.
+    if (NON_RENDERED_COMMENT_SUBTYPES.has(subtype)) continue;
 
     if (OPAQUE_ANNOTATION_SUBTYPES.has(subtype) || (subtype === 'Widget' && fieldType === 'Sig')) {
       hasOpaqueAnnotations = true;
@@ -106,13 +142,26 @@ export function extractAnnotationItems(
     const h = Math.max(6, y2 - y1);
     const widgetRect: BBox = { x: x1, y: y1, w, h };
 
-    // Extract ONLY displayed text values — never `titleObj` (/T author metadata).
-    const texts: string[] = [
-      ...readStringField(annot, 'fieldValue'),
-      ...readStringField(annot, 'contentsObj'),
-      ...readStringField(annot, 'contents'),
-      ...readStringField(annot, 'richText'),
-    ];
+    // P0-2: Every visible Widget or FreeText with an appearance stream is tracked for pixel/OCR verification.
+    if (hasAppearance && (subtype === 'Widget' || subtype === 'FreeText')) {
+      appearanceRects.push(widgetRect);
+      if (subtype === 'Widget' && fieldType === 'Tx') {
+        textWidgetRects.push(widgetRect);
+      }
+    }
+
+    // Extract ONLY displayed text values — never `titleObj` (/T author metadata) and never sticky notes.
+    const texts: string[] =
+      subtype === 'Widget'
+        ? readStringField(annot, 'fieldValue')
+        : subtype === 'FreeText'
+          ? [
+              ...readStringField(annot, 'contentsObj'),
+              ...readStringField(annot, 'contents'),
+              ...readStringField(annot, 'richText'),
+            ]
+          : [];
+
     const deduped: string[] = [];
     const seen = new Set<string>();
     for (const t of texts) {
@@ -123,8 +172,11 @@ export function extractAnnotationItems(
     }
 
     if (deduped.length === 0) {
-      if (subtype === 'FreeText' && hasAppearance) {
-        hasOpaqueAnnotations = true;
+      if (hasAppearance && (subtype === 'FreeText' || (subtype === 'Widget' && (fieldType === 'Tx' || fieldType === 'Btn' || fieldType === 'Ch')))) {
+        emptyAppearanceRects.push(widgetRect);
+        if (subtype === 'FreeText') {
+          hasOpaqueAnnotations = true;
+        }
       }
       continue;
     }
@@ -157,13 +209,14 @@ export function extractAnnotationItems(
         w,
         h: lineH,
         fontSize,
+        provenance: 'annot',
         widgetRect,
         ...(widgetCategory !== undefined ? { widgetCategory } : {}),
       });
     }
   }
 
-  return { items, hasOpaqueAnnotations };
+  return { items, hasOpaqueAnnotations, appearanceRects, emptyAppearanceRects, textWidgetRects };
 }
 
 export interface PdfOpsLike {
@@ -173,13 +226,27 @@ export interface PdfOpsLike {
   readonly paintImageXObject: number;
   readonly paintInlineImageXObject: number;
   readonly paintImageMaskXObject: number;
+  readonly paintImageMaskXObjectGroup?: number;
+  readonly paintInlineImageXObjectGroup?: number;
+  readonly paintImageXObjectRepeat?: number;
+  readonly paintImageMaskXObjectRepeat?: number;
+  readonly paintSolidColorImageMask?: number;
+  readonly paintFormXObjectBegin?: number;
+  readonly paintFormXObjectEnd?: number;
+  readonly beginAnnotation?: number;
+  readonly endAnnotation?: number;
   readonly constructPath?: number;
+  readonly stroke?: number;
+  readonly closeStroke?: number;
   readonly fill?: number;
   readonly eoFill?: number;
   readonly fillStroke?: number;
   readonly eoFillStroke?: number;
   readonly closeFillStroke?: number;
   readonly closeEOFillStroke?: number;
+  readonly endPath?: number;
+  readonly clip?: number;
+  readonly eoClip?: number;
 }
 
 function mulMatrix(m1: readonly number[], m2: readonly number[]): [number, number, number, number, number, number] {
@@ -205,86 +272,6 @@ function mulMatrix(m1: readonly number[], m2: readonly number[]): [number, numbe
   ];
 }
 
-/**
- * Estimates fraction of page area covered by raster image XObjects (0..1) by tracking CTM transforms
- * across the pdf.js operator list so scanned pages with heavy fax/e-sign text overlays (>120 chars)
- * still trigger local OCR cleanly.
- */
-export function computeRasterImageCoverage(
-  fnArray: readonly number[],
-  argsArray: readonly unknown[],
-  ops: PdfOpsLike,
-  pageWidth: number,
-  pageHeight?: number,
-): { readonly hasRasterImages: boolean; readonly coverage: number; readonly isSingleFullPageImage: boolean } {
-  const hasDims = pageHeight !== undefined && pageWidth > 0 && pageHeight > 0;
-  const safeArea = Math.max(1, hasDims ? pageWidth * pageHeight : pageWidth);
-  let ctm: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
-  const stack: [number, number, number, number, number, number][] = [];
-  let hasRasterImages = false;
-  let imageCount = 0;
-  let maxImageArea = 0;
-  let singleCtm: [number, number, number, number, number, number] | null = null;
-
-  for (let i = 0; i < fnArray.length; i += 1) {
-    const fn = fnArray[i];
-    if (fn === ops.save) {
-      stack.push([...ctm]);
-    } else if (fn === ops.restore) {
-      const prev = stack.pop();
-      if (prev !== undefined) ctm = prev;
-    } else if (fn === ops.transform) {
-      const args = argsArray[i];
-      if (Array.isArray(args) && args.length >= 6 && args.every((n) => typeof n === 'number')) {
-        ctm = mulMatrix(ctm, args);
-      }
-    } else if (
-      fn === ops.paintImageXObject ||
-      fn === ops.paintInlineImageXObject ||
-      fn === ops.paintImageMaskXObject
-    ) {
-      hasRasterImages = true;
-      imageCount += 1;
-      singleCtm = [...ctm];
-      const area = Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]);
-      if (area > maxImageArea) maxImageArea = area;
-    }
-  }
-
-  let isSingleFullPageImage = false;
-  if (hasDims && imageCount === 1 && singleCtm !== null) {
-    const [a, b, c, d, e, f] = singleCtm;
-    // Transform unit square corners (0,0), (1,0), (0,1), (1,1) into PDF user space.
-    const xs = [e, a + e, c + e, a + c + e];
-    const ys = [f, b + f, d + f, b + d + f];
-    const minX = Math.min(...xs);
-    const maxX = Math.max(...xs);
-    const minY = Math.min(...ys);
-    const maxY = Math.max(...ys);
-    const tolX = Math.max(2, pageWidth * 0.02);
-    const tolY = Math.max(2, pageHeight * 0.02);
-    const uprightAligned = Math.abs(b) <= 1 && Math.abs(c) <= 1 && a > 0 && d > 0;
-    isSingleFullPageImage =
-      uprightAligned &&
-      Math.abs(minX) <= tolX &&
-      Math.abs(minY) <= tolY &&
-      Math.abs(maxX - pageWidth) <= tolX &&
-      Math.abs(maxY - pageHeight) <= tolY;
-  }
-
-  return { hasRasterImages, coverage: Math.min(1, maxImageArea / safeArea), isSingleFullPageImage };
-}
-
-const VECTOR_GLYPH_MIN_SUBPATHS_WITH_CURVES = 100;
-const VECTOR_GLYPH_MIN_CURVED_SUBPATHS = 75;
-const VECTOR_GLYPH_MIN_POLYGONAL_SUBPATHS = 220;
-
-export interface VectorOutlinedGlyphStats {
-  readonly glyphSubpaths: number;
-  readonly curvedGlyphSubpaths: number;
-  readonly hasVectorOutlinedText: boolean;
-}
-
 function isNumericBufferLike(val: unknown): val is ArrayLike<number> {
   return (
     val !== null &&
@@ -295,10 +282,98 @@ function isNumericBufferLike(val: unknown): val is ArrayLike<number> {
   );
 }
 
+function toMatrix6(val: unknown): [number, number, number, number, number, number] | null {
+  if (!isNumericBufferLike(val) || val.length < 6) return null;
+  const m: [number, number, number, number, number, number] = [
+    Number(val[0]),
+    Number(val[1]),
+    Number(val[2]),
+    Number(val[3]),
+    Number(val[4]),
+    Number(val[5]),
+  ];
+  return m.every((n) => Number.isFinite(n)) ? m : null;
+}
+
 /**
- * Detects vector-outlined text (glyphs converted to filled PDF Bezier/polygonal curves)
- * outside extracted selectable text boxes so forms like ADP W-2s with a digital banner/footer
- * still trigger local OCR cleanly without false positives on table grid lines or state logos.
+ * Positive-only pre-signal estimating fraction of page area covered by raster images (0..1).
+ * Tracks all 8 pdf.js image ops (including grouped & repeated image ops), sums tiled/strip image
+ * areas (capped at 1.0), and tracks Form XObject / annotation matrices. Never used to skip pixel-level ink detection (P0-1).
+ */
+export function computeRasterImageCoverage(
+  fnArray: readonly number[],
+  argsArray: readonly unknown[],
+  ops: PdfOpsLike,
+  pageWidth: number,
+  pageHeight?: number,
+): { readonly hasRasterImages: boolean; readonly coverage: number } {
+  const hasDims = pageHeight !== undefined && pageWidth > 0 && pageHeight > 0;
+  const safeArea = Math.max(1, hasDims ? pageWidth * pageHeight : pageWidth);
+  let ctm: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
+  const stack: [number, number, number, number, number, number][] = [];
+  let hasRasterImages = false;
+  let totalImageArea = 0;
+
+  const imageOps = new Set<number>([
+    ops.paintImageXObject,
+    ops.paintInlineImageXObject,
+    ops.paintImageMaskXObject,
+  ]);
+  if (ops.paintImageMaskXObjectGroup !== undefined) imageOps.add(ops.paintImageMaskXObjectGroup);
+  if (ops.paintInlineImageXObjectGroup !== undefined) imageOps.add(ops.paintInlineImageXObjectGroup);
+  if (ops.paintImageXObjectRepeat !== undefined) imageOps.add(ops.paintImageXObjectRepeat);
+  if (ops.paintImageMaskXObjectRepeat !== undefined) imageOps.add(ops.paintImageMaskXObjectRepeat);
+  if (ops.paintSolidColorImageMask !== undefined) imageOps.add(ops.paintSolidColorImageMask);
+
+  for (let i = 0; i < fnArray.length; i += 1) {
+    const fn = fnArray[i];
+    if (fn === ops.save) {
+      stack.push([...ctm]);
+    } else if (fn === ops.restore || fn === ops.paintFormXObjectEnd || fn === ops.endAnnotation) {
+      const prev = stack.pop();
+      if (prev !== undefined) ctm = prev;
+    } else if (fn === ops.transform) {
+      const m = toMatrix6(argsArray[i]);
+      if (m !== null) ctm = mulMatrix(ctm, m);
+    } else if (fn === ops.paintFormXObjectBegin) {
+      stack.push([...ctm]);
+      const args = argsArray[i];
+      if (Array.isArray(args)) {
+        const m = toMatrix6(args[0]);
+        if (m !== null) ctm = mulMatrix(ctm, m);
+      }
+    } else if (fn === ops.beginAnnotation) {
+      stack.push([...ctm]);
+      const args = argsArray[i];
+      if (Array.isArray(args)) {
+        const m = toMatrix6(args[2]);
+        if (m !== null) ctm = mulMatrix(ctm, m);
+      }
+    } else if (fn !== undefined && imageOps.has(fn)) {
+      hasRasterImages = true;
+      const area = Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]);
+      totalImageArea += area;
+    }
+  }
+
+  return { hasRasterImages, coverage: Math.min(1, totalImageArea / safeArea) };
+}
+
+const VECTOR_GLYPH_MIN_SUBPATHS_WITH_CURVES = 30;
+const VECTOR_GLYPH_MIN_CURVED_SUBPATHS = 16;
+const VECTOR_GLYPH_MIN_POLYGONAL_SUBPATHS = 120;
+
+export interface VectorOutlinedGlyphStats {
+  readonly glyphSubpaths: number;
+  readonly curvedGlyphSubpaths: number;
+  readonly hasVectorOutlinedText: boolean;
+  readonly hasUnparseableOps: boolean;
+}
+
+/**
+ * Positive-only pre-signal for vector-outlined text (filled, stroked, or clip-painted paths),
+ * including Form XObject / annotation CTM tracking. Fails closed (`hasUnparseableOps: true`)
+ * if pdf.js changes the `constructPath` argument layout (P0-1).
  */
 export function computeVectorOutlinedGlyphStats(
   fnArray: readonly number[],
@@ -308,24 +383,34 @@ export function computeVectorOutlinedGlyphStats(
   textBoxes: readonly BBox[],
 ): VectorOutlinedGlyphStats {
   if (ops.constructPath === undefined) {
-    return { glyphSubpaths: 0, curvedGlyphSubpaths: 0, hasVectorOutlinedText: false };
+    return { glyphSubpaths: 0, curvedGlyphSubpaths: 0, hasVectorOutlinedText: false, hasUnparseableOps: true };
   }
 
-  const fillOps = new Set<number>();
-  if (ops.fill !== undefined) fillOps.add(ops.fill);
-  if (ops.eoFill !== undefined) fillOps.add(ops.eoFill);
-  if (ops.fillStroke !== undefined) fillOps.add(ops.fillStroke);
-  if (ops.eoFillStroke !== undefined) fillOps.add(ops.eoFillStroke);
-  if (ops.closeFillStroke !== undefined) fillOps.add(ops.closeFillStroke);
-  if (ops.closeEOFillStroke !== undefined) fillOps.add(ops.closeEOFillStroke);
-  if (fillOps.size === 0) {
-    return { glyphSubpaths: 0, curvedGlyphSubpaths: 0, hasVectorOutlinedText: false };
+  const paintOps = new Set<number>();
+  for (const op of [
+    ops.fill,
+    ops.eoFill,
+    ops.fillStroke,
+    ops.eoFillStroke,
+    ops.closeFillStroke,
+    ops.closeEOFillStroke,
+    ops.stroke,
+    ops.closeStroke,
+    ops.endPath,
+    ops.clip,
+    ops.eoClip,
+  ]) {
+    if (op !== undefined) paintOps.add(op);
+  }
+  if (paintOps.size === 0) {
+    return { glyphSubpaths: 0, curvedGlyphSubpaths: 0, hasVectorOutlinedText: false, hasUnparseableOps: true };
   }
 
   let ctm: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
   const stack: [number, number, number, number, number, number][] = [];
   let glyphSubpaths = 0;
   let curvedGlyphSubpaths = 0;
+  let hasUnparseableOps = false;
 
   const finishSubpath = (
     minX: number,
@@ -337,7 +422,6 @@ export function computeVectorOutlinedGlyphStats(
     m: readonly number[],
   ): void => {
     if (!Number.isFinite(minX)) return;
-    // Skip simple filled rectangles, table cell shading, underlines, and rules.
     if (curveCount === 0 && lineCount <= 4) return;
     const a = m[0] ?? 1;
     const b = m[1] ?? 0;
@@ -357,10 +441,10 @@ export function computeVectorOutlinedGlyphStats(
     const by = Math.min(y0, y1, y2, y3);
     const bw = Math.max(x0, x1, x2, x3) - bx;
     const bh = Math.max(y0, y1, y2, y3) - by;
-    if (bw < 0.5 || bw > 32 || bh < 2 || bh > 32) return;
+    if (bw < 0.5 || bw > 45 || bh < 2 || bh > 45) return;
 
     for (const tb of textBoxes) {
-      if (bx < tb.x + tb.w + 2 && bx + bw > tb.x - 2 && by < tb.y + tb.h + 2 && by + bh > tb.y - 2) {
+      if (bx < tb.x + tb.w + 1 && bx + bw > tb.x - 1 && by < tb.y + tb.h + 1 && by + bh > tb.y - 1) {
         return;
       }
     }
@@ -372,22 +456,46 @@ export function computeVectorOutlinedGlyphStats(
     const fn = fnArray[i];
     if (fn === ops.save) {
       stack.push([...ctm]);
-    } else if (fn === ops.restore) {
+    } else if (fn === ops.restore || fn === ops.paintFormXObjectEnd || fn === ops.endAnnotation) {
       const prev = stack.pop();
       if (prev !== undefined) ctm = prev;
     } else if (fn === ops.transform) {
+      const m = toMatrix6(argsArray[i]);
+      if (m !== null) ctm = mulMatrix(ctm, m);
+    } else if (fn === ops.paintFormXObjectBegin) {
+      stack.push([...ctm]);
       const args = argsArray[i];
-      if (Array.isArray(args) && args.length >= 6 && args.every((n) => typeof n === 'number')) {
-        ctm = mulMatrix(ctm, args);
+      if (Array.isArray(args)) {
+        const m = toMatrix6(args[0]);
+        if (m !== null) ctm = mulMatrix(ctm, m);
+      }
+    } else if (fn === ops.beginAnnotation) {
+      stack.push([...ctm]);
+      const args = argsArray[i];
+      if (Array.isArray(args)) {
+        const m = toMatrix6(args[2]);
+        if (m !== null) ctm = mulMatrix(ctm, m);
       }
     } else if (fn === ops.constructPath) {
       const args = argsArray[i];
-      if (!Array.isArray(args) || args.length < 2) continue;
+      if (!Array.isArray(args) || args.length < 2) {
+        hasUnparseableOps = true;
+        continue;
+      }
       const paintOp = args[0];
-      if (typeof paintOp !== 'number' || !fillOps.has(paintOp)) continue;
+      if (typeof paintOp !== 'number') {
+        hasUnparseableOps = true;
+        continue;
+      }
+      if (!paintOps.has(paintOp)) continue;
       const rawData = args[1];
       const maybeBuf = Array.isArray(rawData) ? rawData[0] : rawData;
-      if (!isNumericBufferLike(maybeBuf) || maybeBuf.length === 0) continue;
+      if (maybeBuf === null || maybeBuf === undefined) continue;
+      if (!isNumericBufferLike(maybeBuf)) {
+        hasUnparseableOps = true;
+        continue;
+      }
+      if (maybeBuf.length === 0) continue;
 
       const m = mulMatrix(viewportTransform, ctm);
       let minX = Number.POSITIVE_INFINITY;
@@ -404,7 +512,6 @@ export function computeVectorOutlinedGlyphStats(
         if (py > maxY) maxY = py;
       };
 
-      // pdf.js DrawOPS: 0=moveTo(2), 1=lineTo(2), 2=curveTo(6), 3=quadraticCurveTo(4), 4=closePath(0)
       let j = 0;
       while (j < maybeBuf.length) {
         const cmd = maybeBuf[j];
@@ -439,8 +546,9 @@ export function computeVectorOutlinedGlyphStats(
           addPt(maybeBuf[j + 2] ?? 0, maybeBuf[j + 3] ?? 0);
           j += 4;
         } else if (cmd === 4) {
-          // closePath consumes 0 coordinates
+          // closePath
         } else {
+          hasUnparseableOps = true;
           break;
         }
       }
@@ -449,9 +557,10 @@ export function computeVectorOutlinedGlyphStats(
   }
 
   const hasVectorOutlinedText =
+    hasUnparseableOps ||
     (glyphSubpaths >= VECTOR_GLYPH_MIN_SUBPATHS_WITH_CURVES &&
       curvedGlyphSubpaths >= VECTOR_GLYPH_MIN_CURVED_SUBPATHS) ||
     glyphSubpaths >= VECTOR_GLYPH_MIN_POLYGONAL_SUBPATHS;
 
-  return { glyphSubpaths, curvedGlyphSubpaths, hasVectorOutlinedText };
+  return { glyphSubpaths, curvedGlyphSubpaths, hasVectorOutlinedText, hasUnparseableOps };
 }

@@ -1,7 +1,10 @@
-import type { CanvasAdapter, CanvasSurface } from '../core/types.ts';
-
-const BAR_FILL_COLOR = '#1A1D21';
-const BAR_LABEL_COLOR = '#F8FAFC';
+import {
+  BAR_FILL_COLOR,
+  BAR_LABEL_COLOR,
+  rgbaToLuma,
+  sampleInkRatioFromLuma,
+} from '../core/inkMap.ts';
+import type { CanvasAdapter, CanvasSurface, LumaImage } from '../core/types.ts';
 
 type BrowserCanvasBacking = OffscreenCanvas | HTMLCanvasElement;
 type BrowserContext2D = OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
@@ -60,8 +63,7 @@ async function encodeCanvasBlob(
 
 /**
  * Browser/WebWorker CanvasSurface using OffscreenCanvas (with HTMLCanvasElement fallback).
- * Implements pixel ink sampling, opaque redaction bar burning, post-burn RANSAC deskew rotation,
- * and JPEG/PNG encoding without any Node native dependency.
+ * Shares identical luma conversion, ink thresholds, and bar colors with NodeCanvasSurface (P1-9).
  */
 export class BrowserCanvasSurface implements CanvasSurface {
   public readonly width: number;
@@ -79,6 +81,33 @@ export class BrowserCanvasSurface implements CanvasSurface {
     this.ctx.fillRect(0, 0, this.width, this.height);
   }
 
+  public readLuma(): LumaImage {
+    const rgba = this.ctx.getImageData(0, 0, this.width, this.height).data;
+    return {
+      data: rgbaToLuma(rgba, this.width, this.height),
+      width: this.width,
+      height: this.height,
+    };
+  }
+
+  public cropRegion(px: number, py: number, pw: number, ph: number): BrowserCanvasSurface {
+    const x0 = Math.max(0, Math.min(this.width - 1, Math.floor(px)));
+    const y0 = Math.max(0, Math.min(this.height - 1, Math.floor(py)));
+    const w = Math.max(1, Math.min(this.width - x0, Math.ceil(pw)));
+    const h = Math.max(1, Math.min(this.height - y0, Math.ceil(ph)));
+    const dst = new BrowserCanvasSurface(w, h);
+    dst.ctx.drawImage(this.canvas, x0, y0, w, h, 0, 0, w, h);
+    return dst;
+  }
+
+  public resizeTo(targetWidth: number, targetHeight: number): BrowserCanvasSurface {
+    const w = Math.max(1, Math.round(targetWidth));
+    const h = Math.max(1, Math.round(targetHeight));
+    const dst = new BrowserCanvasSurface(w, h);
+    dst.ctx.drawImage(this.canvas, 0, 0, this.width, this.height, 0, 0, w, h);
+    return dst;
+  }
+
   public sampleInkRatio(px: number, py: number, pw: number, ph: number): number {
     const x0 = Math.max(0, Math.min(this.width - 1, Math.floor(px)));
     const y0 = Math.max(0, Math.min(this.height - 1, Math.floor(py)));
@@ -88,20 +117,9 @@ export class BrowserCanvasSurface implements CanvasSurface {
     const rh = y1 - y0;
     if (rw <= 0 || rh <= 0) return 0;
 
-    const img = this.ctx.getImageData(x0, y0, rw, rh);
-    const data = img.data;
-    const totalPixels = rw * rh;
-    let inkPixels = 0;
-    for (let i = 0; i < data.length; i += 4) {
-      const r = data[i] ?? 255;
-      const g = data[i + 1] ?? 255;
-      const b = data[i + 2] ?? 255;
-      const a = data[i + 3] ?? 0;
-      if (a > 20 && (r < 242 || g < 242 || b < 242)) {
-        inkPixels += 1;
-      }
-    }
-    return totalPixels > 0 ? inkPixels / totalPixels : 0;
+    const rgba = this.ctx.getImageData(x0, y0, rw, rh).data;
+    const luma: LumaImage = { data: rgbaToLuma(rgba, rw, rh), width: rw, height: rh };
+    return sampleInkRatioFromLuma(luma, 0, 0, rw, rh);
   }
 
   public drawRedactionBar(px: number, py: number, pw: number, ph: number, label: string): void {

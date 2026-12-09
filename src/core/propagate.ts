@@ -1,17 +1,27 @@
 import { bboxFromToken, bboxUnion, groupTokensIntoLines } from './geometry.ts';
 import { isPlausibleAccountValue } from './patterns.ts';
-import { isFinancialInstitutionText, isTaxFormBoilerplate, normalizePhrase } from './protect.ts';
+import {
+  findMatchedFinancialBrandPhrase,
+  isAmbiguousBrandPhrase,
+  isTaxFormBoilerplate,
+  normalizePhrase,
+} from './protect.ts';
 import { isCorporateEntityText, looksLikePersonName } from './spatial.ts';
 import type { PageData, PageToken, RedactionCategory, RedactionSpan } from './types.ts';
 
 function normWord(w: string): string {
-  return w.toLowerCase().replace(/^[^a-z0-9*•&]+|[^a-z0-9*•&]+$/g, '');
+  return w.toLowerCase().replace(/^[^\p{L}0-9*•&]+|[^\p{L}0-9*•&]+$/gu, '');
 }
 
 interface PropagationTarget {
   readonly category: RedactionCategory;
   readonly words: readonly string[];
   readonly rawValue: string;
+}
+
+function isUnambiguousBrand(text: string): boolean {
+  const brand = findMatchedFinancialBrandPhrase(text);
+  return brand !== null && !isAmbiguousBrandPhrase(brand);
 }
 
 function collectPropagationTargets(seedSpans: readonly RedactionSpan[]): PropagationTarget[] {
@@ -45,9 +55,15 @@ function collectPropagationTargets(seedSpans: readonly RedactionSpan[]): Propaga
     }
 
     if (span.category === 'NAME') {
-      if (rawWords.length >= 2 && !isFinancialInstitutionText(span.value) && !isCorporateEntityText(span.value) && !isTaxFormBoilerplate(span.value)) {
+      const isAnchored = span.source === 'spatial' || span.source === 'manual';
+      if (
+        rawWords.length >= 2 &&
+        !isUnambiguousBrand(span.value) &&
+        !isCorporateEntityText(span.value, isAnchored) &&
+        (isAnchored || !isTaxFormBoilerplate(span.value))
+      ) {
         addTarget('NAME', rawWords, span.value);
-        const alphaOnly = rawWords.filter((w) => /^[a-z]{2,}$/.test(w) && w !== 'and');
+        const alphaOnly = rawWords.filter((w) => /^\p{L}{2,}$/u.test(w) && w !== 'and');
         const first = alphaOnly[0];
         const last = alphaOnly[alphaOnly.length - 1];
         if (first !== undefined && last !== undefined && first !== last) {
@@ -59,7 +75,7 @@ function collectPropagationTargets(seedSpans: readonly RedactionSpan[]): Propaga
     }
 
     if (span.category === 'STREET_ADDRESS') {
-      if (rawWords.length >= 2 && !isFinancialInstitutionText(span.value)) {
+      if (rawWords.length >= 2 && !isUnambiguousBrand(span.value)) {
         addTarget('STREET_ADDRESS', rawWords, span.value);
       }
     }
@@ -171,14 +187,8 @@ export function detectRepeatedHeaderFooterSpans(pages: readonly PageData[]): Red
   return out;
 }
 
-const CLEAN_NAME_WORD_RE = /^[A-Z][a-zA-Z'-]{1,24}$|^&$/;
+const CLEAN_NAME_WORD_RE = /^\p{Lu}[\p{L}'-]{1,24}$|^&$/u;
 
-/**
- * Street-address-anchored name recovery:
- * On noisy fax/phone W-2 and 1099 scans where the 6pt box header is unreadable and fax speckles
- * sit next to the employee name, any confirmed non-issuer STREET_ADDRESS has the taxpayer's name
- * directly above it (within 26pt vertically, left-aligned in the same column band).
- */
 export function recoverNamesAboveStreetAddresses(
   page: PageData,
   existingSpans: readonly RedactionSpan[],
@@ -217,7 +227,6 @@ export function recoverNamesAboveStreetAddresses(
       .sort((a, b) => (Math.abs(a.y - b.y) > 4 ? b.y - a.y : a.x - b.x));
 
     if (aboveTokens.length < 2) continue;
-    // Keep only the single visual line closest above the street address.
     const closestY = aboveTokens[0]!.y;
     const rowTokens = aboveTokens
       .filter((t) => Math.abs(t.y - closestY) <= Math.max(t.h * 0.7, 6))
@@ -231,7 +240,6 @@ export function recoverNamesAboveStreetAddresses(
       continue;
     }
 
-    // Extract the longest contiguous clean capitalized name run (skipping fax speckles like "|", "+", "oo", "$0.00").
     let bestRun: PageToken[] = [];
     let curRun: PageToken[] = [];
     for (const tok of rowTokens) {
@@ -268,15 +276,9 @@ export function recoverNamesAboveStreetAddresses(
 }
 
 const STREET_NUM_RE = /^\d{1,5}$/;
-const STREET_WORD_RE = /^[A-Za-z0-9.#,'-]+$/;
+const STREET_WORD_RE = /^[\p{L}0-9.#,'-]+$/u;
 const US_STATE_STOP_RE = /^(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)$/;
 
-/**
- * On tilted phone scans (3-5 deg), a single-word NAME match like "Ellis" can be split from its
- * left neighbor "Morgan" by a few points of tilt. Expands 1-word OCR NAME spans to include
- * an adjacent capitalized alphabetic word immediately to the left or right when the combined
- * phrase passes looksLikePersonName().
- */
 export function expandTiltedOcrNames(
   page: PageData,
   spans: readonly RedactionSpan[],
@@ -291,7 +293,6 @@ export function expandTiltedOcrNames(
     const words = (span.value ?? '').trim().split(/\s+/).filter((w) => w.length > 0);
     if (words.length !== 1) continue;
 
-    // Look for an adjacent capitalized word immediately to the left (e.g. "Morgan" left of "Ellis").
     const leftCands = page.tokens
       .filter(
         (t) =>
@@ -330,13 +331,6 @@ export function expandTiltedOcrNames(
   return out;
 }
 
-/**
- * Twin of recoverNamesAboveStreetAddresses:
- * On tilted W-2/1099 phone scans where a confirmed non-issuer NAME sits directly above a street
- * line (e.g. "820 N Michigan Ave" or "550 Terry" below "Elena Rostova" / "Morgan Ellis"),
- * collects the street-number-led tokens directly beneath the name even when a 5-deg tilt shifts
- * trailing street words ("Ave,") slightly up or down.
- */
 export function recoverStreetAddressesBelowNames(
   page: PageData,
   existingSpans: readonly RedactionSpan[],
@@ -363,7 +357,6 @@ export function recoverStreetAddressesBelowNames(
     const minY = name.bbox.y + name.bbox.h * 0.4;
     const maxY = name.bbox.y + Math.max(name.bbox.h * 3.8, 34);
 
-    // Find a house-number token (e.g. "820", "550") directly below the taxpayer name.
     const numCands = page.tokens
       .filter(
         (t) =>
@@ -380,7 +373,6 @@ export function recoverStreetAddressesBelowNames(
     const numTok = numCands[0];
     if (numTok === undefined) continue;
 
-    // Chain contiguous street tokens moving left-to-right from numTok, tolerating +/- 11pt baseline tilt.
     const chain: PageToken[] = [numTok];
     let cur = numTok;
     for (let step = 0; step < 6; step += 1) {
@@ -408,8 +400,7 @@ export function recoverStreetAddressesBelowNames(
       if (nextCand.str.endsWith(',') && chain.length >= 3) break;
     }
 
-    // Must have house number + at least 1 alphabetic street word (e.g. "550 Terry" or "820 N Michigan Ave,").
-    const alphaTokens = chain.slice(1).filter((t) => /[A-Za-z]{2,}/.test(t.str));
+    const alphaTokens = chain.slice(1).filter((t) => /\p{L}{2,}/u.test(t.str));
     if (alphaTokens.length === 0) continue;
 
     for (const t of chain) alreadyCovered.add(t.tokenIndex);

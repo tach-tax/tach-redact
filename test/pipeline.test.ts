@@ -137,7 +137,8 @@ describe('Headless tach-redact CLI', () => {
 
     const stdoutLines: string[] = [];
     const stderrLines: string[] = [];
-    const code = await runCli(
+    // P0-4: `--ocr never` skips post-burn pixel verification, so CLI exits 3 (review) unless `--accept-review`.
+    const reviewCode = await runCli(
       [w2Path, '--out', outPdf, '--report-json', '--text-out', outTxt, '--ocr', 'never'],
       {
         writeOut: (l) => stdoutLines.push(l),
@@ -145,7 +146,7 @@ describe('Headless tach-redact CLI', () => {
       },
     );
 
-    expect(code).toBe(0);
+    expect(reviewCode).toBe(3);
     const stdoutAll = stdoutLines.join('\n');
     const stderrAll = stderrLines.join('\n');
     const combinedIo = `${stdoutAll}\n${stderrAll}`;
@@ -160,13 +161,20 @@ describe('Headless tach-redact CLI', () => {
     expect(txtContent).toContain('$185,400.00');
     expect(txtContent).not.toContain('900-00-1234');
 
+    // With `--accept-review`, review results exit 0.
+    const acceptedCode = await runCli(
+      [w2Path, '--out', outPdf, '--ocr', 'never', '--accept-review'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(acceptedCode).toBe(0);
+
     const bBytes = await createSyntheticMultiPage1099BPdf(2);
     mkdirSync(inDir, { recursive: true });
     writeFileSync(join(inDir, 'a_w2.pdf'), w2Bytes);
     writeFileSync(join(inDir, 'b_1099b.pdf'), bBytes);
 
     const batchOut: string[] = [];
-    const batchCode = await runCli([inDir, '--out', outDir, '--text-out', txtDir, '--ocr', 'never', '--no-ner'], {
+    const batchCode = await runCli([inDir, '--out', outDir, '--text-out', txtDir, '--ocr', 'never', '--no-ner', '--accept-review'], {
       writeOut: (l) => batchOut.push(l),
       writeErr: () => {},
     });

@@ -1,3 +1,4 @@
+import { mergeOcrPasses } from './ocrText.ts';
 import type { OcrWordBox, RotationDegrees } from './types.ts';
 
 /**
@@ -32,6 +33,8 @@ export interface ScoredOcrAttempt {
   readonly goodWordCount: number;
   readonly keywordHits: number;
   readonly meanConfidence: number;
+  /** Fraction of multi-character words (>= 3 chars) whose bounding box is landscape (wider than tall). */
+  readonly horizontalRatio: number;
 }
 
 /** Parses Tesseract GetTSVText(0) output into word-level bounding boxes. */
@@ -73,61 +76,63 @@ export function scoreOcrWords(
   let keywordHits = 0;
   let confSum = 0;
   let confCount = 0;
+  let landscapeWords = 0;
+  let portraitWords = 0;
 
   for (const w of words) {
     const clean = w.text.toLowerCase().replace(/^[^a-z0-9$-]+|[^a-z0-9$-]+$/g, '');
     if (clean.length === 0) continue;
+    const bw = w.x1 - w.x0;
+    const bh = w.y1 - w.y0;
     if (w.confidence >= 45 && /[a-z0-9]/i.test(clean)) {
       goodWordCount += 1;
       confSum += w.confidence;
       confCount += 1;
+    }
+    // Multi-character words (>= 3 chars) on an upright page are landscape (bw > bh);
+    // Tesseract PSM 3's vertical-line detector on 90/270-deg rotated scans produces portrait boxes (bh > bw)!
+    if (clean.length >= 3 && w.confidence >= 35 && bw > 0 && bh > 0) {
+      if (bw >= bh * 1.1) {
+        landscapeWords += 1;
+      } else if (bh >= bw * 1.15) {
+        portraitWords += 1;
+      }
     }
     if (TAX_OCR_KEYWORDS.has(clean) || /^\$[\d,]+\.\d{2}$/.test(clean) || /^\d{3}-\d{2}-\d{4}$/.test(clean)) {
       keywordHits += 1;
     }
   }
 
+  const orientedTotal = landscapeWords + portraitWords;
+  const horizontalRatio = orientedTotal >= 3 ? landscapeWords / orientedTotal : 1;
   const meanConfidence = confCount > 0 ? confSum / confCount : 0;
-  const score = goodWordCount * 2 + keywordHits * 18 + (meanConfidence >= 60 ? meanConfidence * 0.4 : 0);
-  return { words, rotationDeg, uprightWidth, uprightHeight, score, goodWordCount, keywordHits, meanConfidence };
-}
-
-function ocrBoxIntersects(a: OcrWordBox, b: OcrWordBox, pad: number): boolean {
-  return a.x0 < b.x1 + pad && a.x1 + pad > b.x0 && a.y0 < b.y1 + pad && a.y1 + pad > b.y0;
+  let score = goodWordCount * 2 + keywordHits * 18 + (meanConfidence >= 60 ? meanConfidence * 0.4 : 0);
+  // Heavily penalize sideways (90/270-deg) orientations so upright horizontal text always wins.
+  if (portraitWords >= 3 && horizontalRatio < 0.75) {
+    score *= Math.max(0.15, horizontalRatio * 0.4);
+  }
+  return {
+    words,
+    rotationDeg,
+    uprightWidth,
+    uprightHeight,
+    score,
+    goodWordCount,
+    keywordHits,
+    meanConfidence,
+    horizontalRatio,
+  };
 }
 
 /**
- * Merges a supplemental PSM 11 (sparse text) OCR pass into a primary PSM 3 (auto layout) pass:
- *  - Preserves high-confidence primary words (dense tables, decimal dollar figures)
- *  - Replaces low-confidence merged cell blobs (or tiny punctuation speckles) when PSM 11
- *    produces a substantially higher-confidence word in the same region
- *  - Appends reliable PSM 11 words that do not overlap any kept primary word
+ * Merges a supplemental PSM 11 (sparse text) OCR pass into a primary PSM 3 (auto layout) pass
+ * via the hardened P1-4 sanitizer & area-coverage merger in `ocrText.ts`.
  */
 export function mergeSparseOcrWords(
   primaryWords: readonly OcrWordBox[],
   sparseWords: readonly OcrWordBox[],
 ): OcrWordBox[] {
-  const keptPrimary = primaryWords.filter((p) => {
-    const isPunctSpeckle = /^[^A-Za-z0-9$]+$/.test(p.text);
-    if (isPunctSpeckle && p.confidence < 80) {
-      const replacedByAlpha = sparseWords.some(
-        (s) => s.confidence >= 65 && /[A-Za-z0-9]/.test(s.text) && ocrBoxIntersects(p, s, 4),
-      );
-      if (replacedByAlpha) return false;
-    }
-    if (p.confidence >= 55) return true;
-    const replacedByBetter = sparseWords.some(
-      (s) => s.confidence > p.confidence + 15 && ocrBoxIntersects(p, s, 4),
-    );
-    return !replacedByBetter;
-  });
-
-  const addedSparse = sparseWords.filter((s) => {
-    if (s.confidence < 55) return false;
-    return !keptPrimary.some((p) => ocrBoxIntersects(p, s, 2));
-  });
-
-  return [...keptPrimary, ...addedSparse];
+  return mergeOcrPasses(primaryWords, sparseWords);
 }
 
 export interface TesseractCoreInstance {
@@ -138,6 +143,7 @@ export interface TesseractCoreInstance {
   readonly TessBaseAPI: new () => {
     Init(datapath: string, lang: string, oem: number): number;
     SetPageSegMode?(psm: number): void;
+    SetVariable?(name: string, value: string): boolean | number | void;
     SetImageFile(): number | undefined;
     GetTSVText(pageNumber: number): string;
     End(): void;

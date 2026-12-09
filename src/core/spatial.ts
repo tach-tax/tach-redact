@@ -4,8 +4,15 @@ import {
   groupTokensIntoLines,
   type TextLine,
 } from './geometry.ts';
-import { isPlausibleAccountValue } from './patterns.ts';
-import { hasLegalEntitySuffix, isFinancialInstitutionText, isTaxFormBoilerplate } from './protect.ts';
+import { confusableDigitView } from './ocrText.ts';
+import { isPlausibleAccountValue, normalizeForPatternDetection } from './patterns.ts';
+import {
+  findMatchedFinancialBrandPhrase,
+  hasLegalEntitySuffix,
+  isAmbiguousBrandPhrase,
+  isFinancialInstitutionText,
+  isTaxFormBoilerplate,
+} from './protect.ts';
 import type { PageData, PageToken, RedactionCategory, RedactionSpan } from './types.ts';
 
 export interface LineSegment {
@@ -27,6 +34,7 @@ interface AnchorRule {
   readonly isIssuerSide: boolean;
   readonly allowAddressBelow: boolean;
   readonly allowSingleWordName?: boolean;
+  readonly multiRowColumn?: boolean;
 }
 
 const ANCHOR_RULES: readonly AnchorRule[] = [
@@ -59,11 +67,15 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
       'your social security number',
       'spouse s social security number',
       'beneficiary s ssn',
+      'covered individual s ssn',
+      'covered individuals ssn',
+      'dependent s ssn',
       'taxpayer identification number',
       'social security number',
     ],
     isIssuerSide: false,
     allowAddressBelow: false,
+    multiRowColumn: true,
   },
   {
     id: 'issuer_ein',
@@ -74,6 +86,9 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
       'employer s fed id number',
       'employers fed id number',
       'employer fed id number',
+      'employer s fed id',
+      'employers fed id',
+      'employer fed id',
       'payer s tin',
       'payers tin',
       'payer s federal identification number',
@@ -84,6 +99,20 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
     ],
     isIssuerSide: true,
     allowAddressBelow: false,
+  },
+  {
+    id: 'recipient_first_name',
+    category: 'NAME',
+    phrases: [
+      'your first name and middle initial',
+      'spouse s first name and middle initial',
+      'first name and middle initial',
+      'first name',
+    ],
+    isIssuerSide: false,
+    allowAddressBelow: false,
+    allowSingleWordName: true,
+    multiRowColumn: true,
   },
   {
     id: 'recipient_name',
@@ -118,12 +147,28 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
       'owner name',
       'taxpayer name',
       'prepared for',
-      'your first name and middle initial',
-      'spouse s first name and middle initial',
       'registration',
     ],
     isIssuerSide: false,
     allowAddressBelow: true,
+    allowSingleWordName: true,
+  },
+  {
+    id: 'table_person_name',
+    category: 'NAME',
+    phrases: [
+      'covered individual s name',
+      'covered individuals name',
+      'covered individual name',
+      'covered individuals',
+      'dependent name',
+      'dependents',
+      'name of covered individual',
+    ],
+    isIssuerSide: false,
+    allowAddressBelow: false,
+    allowSingleWordName: false,
+    multiRowColumn: true,
   },
   {
     id: 'recipient_last_name',
@@ -137,6 +182,7 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
     isIssuerSide: false,
     allowAddressBelow: false,
     allowSingleWordName: true,
+    multiRowColumn: true,
   },
   {
     id: 'issuer_name',
@@ -191,18 +237,29 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
     ],
     isIssuerSide: false,
     allowAddressBelow: false,
+    multiRowColumn: true,
   },
   {
     id: 'dob_anchor',
     category: 'DOB',
-    phrases: ['date of birth', 'birth date', 'birthdate', 'dob'],
+    phrases: [
+      'covered individual s date of birth',
+      'date of birth',
+      'birth date',
+      'birthdate',
+      'dob',
+    ],
     isIssuerSide: false,
     allowAddressBelow: false,
+    multiRowColumn: true,
   },
 ];
 
 const FORM_SIGNATURES: readonly { readonly label: string; readonly re: RegExp }[] = [
-  { label: 'W-2', re: /\b(?:form\s+)?w-?2\b|wage\s+and\s+tax\s+statement/i },
+  {
+    label: 'W-2',
+    re: /\bform\s+w[-.\s]?2\b|\bw[-.]?2\b|wage\s+and\s+tax\s+statement|wage\s+and\s+tax\b[\s\S]{0,120}\bstatement/i,
+  },
   { label: '1099-B', re: /\b1099-?b\b|proceeds\s+from\s+broker\s+and\s+barter/i },
   { label: '1099-DIV', re: /\b1099-?div\b|dividends\s+and\s+distributions/i },
   { label: '1099-INT', re: /\b1099-?int\b|interest\s+income/i },
@@ -216,17 +273,18 @@ const FORM_SIGNATURES: readonly { readonly label: string; readonly re: RegExp }[
   { label: '1098-T', re: /\b1098-?t\b|tuition\s+statement/i },
   { label: '1098-E', re: /\b1098-?e\b|student\s+loan\s+interest/i },
   { label: '1098', re: /\bform\s+1098\b|mortgage\s+interest\s+statement/i },
+  { label: '1095-A', re: /\b1095-?a\b|health\s+insurance\s+marketplace\s+statement/i },
   { label: 'K-1', re: /\bschedule\s+k-?1\b/i },
   { label: '1040', re: /\bform\s+1040\b|u\.?s\.?\s+individual\s+income\s+tax\s+return/i },
   { label: 'BROKERAGE_STATEMENT', re: /\b(?:consolidated|composite)\s+(?:tax\s+)?statement\b|\bbrokerage\s+statement\b/i },
 ];
 
 const UNAMBIGUOUS_CORPORATE_WORDS = new Set<string>([
-  "incorporated", "llc", "llp", "corp", "corporation", "company", "ltd", "limited", "plc",
-  "systems", "technologies", "technology", "solutions", "services", "holdings",
-  "partnership", "university", "college", "hospital", "department", "agency",
-  "investments", "securities", "brokerage", "financial", "clearing", "payroll",
-  "enterprises", "industries", "funds", "logistics", "cloud", "tech", "healthvault",
+  'incorporated', 'llc', 'llp', 'corp', 'corporation', 'company', 'ltd', 'limited', 'plc',
+  'systems', 'technologies', 'technology', 'solutions', 'services', 'holdings',
+  'partnership', 'university', 'college', 'hospital', 'department', 'agency',
+  'investments', 'securities', 'brokerage', 'financial', 'clearing', 'payroll',
+  'enterprises', 'industries', 'funds', 'logistics', 'cloud', 'tech', 'healthvault',
 ]);
 
 export function isCorporateEntityText(text: string, isRecipientAnchored = false): boolean {
@@ -234,7 +292,7 @@ export function isCorporateEntityText(text: string, isRecipientAnchored = false)
   if (isRecipientAnchored) return false;
   const words = text
     .toLowerCase()
-    .replace(/[^a-z0-9]/g, " ")
+    .replace(/[^a-z0-9]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length > 0);
   return words.some((w) => UNAMBIGUOUS_CORPORATE_WORDS.has(w));
@@ -275,12 +333,18 @@ export function splitLinesIntoSegments(lines: readonly TextLine[], pageWidth: nu
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
     const line = lines[lineIdx];
     if (line === undefined || line.tokens.length === 0) continue;
+    const firstLineTok = line.tokens[0];
+    const firstDeg = firstLineTok !== undefined ? ((firstLineTok.angleDeg ?? 0) % 360 + 360) % 360 : 0;
+    const isVertLine = (firstDeg > 45 && firstDeg < 135) || (firstDeg > 225 && firstDeg < 315);
+
     const rawGroups: PageToken[][] = [];
     let current: PageToken[] = [];
     for (const tok of line.tokens) {
       const prev = current[current.length - 1];
       if (prev !== undefined) {
-        const gap = tok.x - (prev.x + prev.w);
+        const gap = isVertLine
+          ? Math.max(0, tok.y - (prev.y + prev.h), prev.y - (tok.y + tok.h))
+          : tok.x - (prev.x + prev.w);
         const gapThreshold = Math.max(prev.fontSize * 1.8, 16);
         const distinctWidget =
           prev.widgetRect !== undefined &&
@@ -327,7 +391,8 @@ function matchAnchorRule(
   for (const rule of ANCHOR_RULES) {
     for (const phrase of rule.phrases) {
       if (norm === phrase || norm.startsWith(`${phrase} `) || norm.includes(phrase)) {
-        if (norm.length > phrase.length + 45 && !segText.includes(':')) continue;
+        // Allow up to 60 chars of slack so official IRS PAYER labels don't overflow by 1 char (P2-2).
+        if (norm.length > phrase.length + 60 && !segText.includes(':')) continue;
         return { rule, matchedPhrase: phrase, hasInlineColon: segText.includes(':') };
       }
     }
@@ -341,39 +406,75 @@ function matchAnchorRule(
   return null;
 }
 
-const STREET_START_RE = /^(?:\d{1,6}\s+[A-Za-z0-9]|\bP\.?\s*O\.?\s*Box\b|\bPO\s+Box\b)/i;
-const STREET_SUFFIX_RE = /\b(?:st|street|ave|avenue|blvd|boulevard|rd|road|dr|drive|ln|lane|ct|court|way|pl|place|ter|terrace|cir|circle|pkwy|parkway|hwy|highway|apt|suite|ste|unit|fl|floor|bldg|#\d+)\b/i;
-const CITY_STATE_ZIP_RE = /^[A-Za-z .'-]+,?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$/;
+const STREET_START_RE = /^(?:\d{1,6}\s+[\p{L}0-9]|\bP\.?\s*O\.?\s*Box\b|\bPO\s+Box\b)/iu;
+/** Comprehensive USPS Publication 28 C1 street suffixes (singular, plural, and abbreviations). */
+const STREET_SUFFIX_RE =
+  /\b(?:st|street|streets|ave|avenue|avenues|blvd|boulevard|rd|road|roads|dr|drive|drives|ln|lane|lanes|way|ways|ct|court|courts|pl|place|places|plz|plaza|cir|circle|circles|pkwy|parkway|ter|terrace|trl|trail|trails|hwy|highway|broadway|turnpike|pike|sq|square|squares|loop|aly|alley|pass|row|run|xing|crossing|prairie|rapid|rapids|branch|ranch|valley|valleys|summit|ridge|ridges|bridge|bridges|fort|forge|forges|forest|island|islands|mission|cliff|cliffs|inlet|glen|glens|brook|brooks|creek|creeks|meadow|meadows|heights|hill|hills|park|parks|point|points|spring|springs|station|view|views|village|vista|walk|well|wells|woods|estate|estates|field|fields|flat|flats|garden|gardens|grove|groves|harbor|haven|hollow|junction|knoll|knolls|lake|lakes|landing|lodge|manor|mill|mills|mount|orchard|oval|overpass|path|pine|pines|plain|plains|port|rest|river|shoal|shore|shores|skyway|spur|stream|trace|track|tunnel|union|viaduct|apt|suite|ste|unit|fl|floor|bldg|#\d+)\b/i;
+const SECONDARY_ADDR_LINE_RE = /^(?:(?:apt|apartment|suite|ste|unit|fl|floor|bldg|building|rm|room|lot|dept|box)\b\.?\s*[A-Za-z0-9#-]+|#[A-Za-z0-9-]+|(?:c\/o|care\s+of|attn:?)\s+\S.+)$/i;
+const CITY_STATE_ZIP_RE = /^[\p{L} .'-]+,?\s+[A-Z]{2}\s+\d{5}(?:\s*-\d{4})?$/u;
+const CITY_STATE_ZIP_OCR_RE = /^[\p{L} .'-]+,?\s+[A-Z]{2}\s+\d{5}(?:\s*-\d{1,4})?$/u;
 const DOLLAR_LIKE_RE = /^\(?-?\$?\d{1,3}(?:,\d{3})*(?:\.\d{2})\)?$/;
+const REGISTRATION_KEYWORD_RE = /\b(?:jt\s*ten|jtwros|jt\s*wros|wros|cust|utma|ugma|tod|pod|fbo|ira|roth\s+ira|ten\s+com|ttee|trustee|c\/f|jtten|ten\s+ent)\b/i;
+const PERSONAL_TRUST_RE = /\b(?:revocable|irrevocable|living|family\s+trust|grantor|testamentary|trustee|ttee|fbo|u\/a|dtd|estate\s+of)\b/i;
 
 function looksLikeStreetLine(text: string): boolean {
   const trimmed = text.trim();
-  if (trimmed.length < 5) return false;
+  if (trimmed.length < 4) return false;
   if (CITY_STATE_ZIP_RE.test(trimmed)) return false;
   if (STREET_START_RE.test(trimmed)) return true;
+  if (SECONDARY_ADDR_LINE_RE.test(trimmed)) return true;
   if (/\d/.test(trimmed) && STREET_SUFFIX_RE.test(trimmed) && !DOLLAR_LIKE_RE.test(trimmed)) return true;
   return false;
 }
 
-/** Recognizes individual or joint taxpayer names (including "&" and "and", e.g. "Sam & Taylor Chen"). */
+function isCareOfLine(text: string): boolean {
+  return /^(?:c\/o|care\s+of)\s+/i.test(text.trim());
+}
+
+/**
+ * Recognizes individual, joint, Unicode (`JOSÉ GARCÍA`), personal trust, and brokerage registration
+ * taxpayer names (`JOHN A SMITH & JANE B SMITH JT TEN WROS`) (P0-5, P1-6).
+ * Skips boilerplate veto when `isRecipientAnchored === true` so names like `GRANT HILL` and `LARRY PAGE`
+ * are never suppressed!
+ */
 export function looksLikePersonName(text: string, isRecipientAnchored = false, allowGluedCamel = false): boolean {
   const cleaned = text.trim();
-  const isPersonalTrust =
-    /\b(?:revocable|irrevocable|living|family\s+trust|grantor|testamentary|trustee|ttee|fbo|u\/a|dtd|estate\s+of)\b/i.test(cleaned);
-  if (cleaned.length < 3 || cleaned.length > (isPersonalTrust ? 96 : 72)) return false;
-  if (!isPersonalTrust && /\d/.test(cleaned)) return false;
-  // Recipient/employee box anchors take precedence over financial brand phrases (e.g. taxpayer named William Blair).
-  if (!isRecipientAnchored && !isPersonalTrust && isFinancialInstitutionText(cleaned)) return false;
-  if (isCorporateEntityText(cleaned, isRecipientAnchored || isPersonalTrust)) return false;
-  if (isTaxFormBoilerplate(cleaned)) return false;
+  const isPersonalTrust = PERSONAL_TRUST_RE.test(cleaned);
+  const isRegistration = REGISTRATION_KEYWORD_RE.test(cleaned);
+  const maxLen = isRegistration ? 115 : isPersonalTrust ? 96 : 76;
+  if (cleaned.length < 3 || cleaned.length > maxLen) return false;
+  if (!isPersonalTrust && !isRegistration && /\d/.test(cleaned)) return false;
+
+  // P0-5: Recipient anchors override financial brands; uncorroborated person-shaped brands do not block mailing blocks.
+  if (!isRecipientAnchored && !isPersonalTrust && !isRegistration) {
+    const matchedBrand = findMatchedFinancialBrandPhrase(cleaned);
+    if (matchedBrand !== null && !isAmbiguousBrandPhrase(matchedBrand)) return false;
+  }
+  if (isCorporateEntityText(cleaned, isRecipientAnchored || isPersonalTrust || isRegistration)) return false;
+  // P0-5 #5: Skip boilerplate veto completely when recipient-anchored!
+  if (!isRecipientAnchored && isTaxFormBoilerplate(cleaned)) return false;
+
   const normalized =
-    (allowGluedCamel || isRecipientAnchored) && /^[A-Z][a-z]{2,15}[A-Z][a-z]{2,15}$/.test(cleaned)
-      ? cleaned.replace(/([a-z])([A-Z])/g, "$1 $2")
+    (allowGluedCamel || isRecipientAnchored) && /^\p{Lu}\p{Ll}{2,15}\p{Lu}\p{Ll}{2,15}$/u.test(cleaned)
+      ? cleaned.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
       : cleaned;
   const words = normalized.replace(/[,.'&/-]/g, ' ').split(/\s+/).filter((w) => w.length > 0);
-  if (words.length < 2 || words.length > (isPersonalTrust ? 10 : 6)) return false;
-  const alphaWords = words.filter((w) => /^[A-Za-z]+$/.test(w));
+  const maxWords = isRegistration ? 12 : isPersonalTrust ? 10 : 6;
+  if (words.length < 2 || words.length > maxWords) return false;
+  const alphaWords = words.filter((w) => /^\p{L}+$/u.test(w));
   return alphaWords.length >= 2;
+}
+
+function isValidSingleWordName(text: string, isRecipientAnchored: boolean): boolean {
+  const cleaned = text.trim().replace(/^[,.:;]+|[,.:;]+$/g, '');
+  if (!/^[\p{L}][\p{L}'-]{1,35}$/u.test(cleaned)) return false;
+  if (isCorporateEntityText(cleaned, true)) return false;
+  if (!isRecipientAnchored && isTaxFormBoilerplate(cleaned)) return false;
+  // Even when recipient-anchored, reject pure form-label words standing alone
+  if (/^(?:first|last|name|initial|middle|none|n\/a|see|instructions|box|line|page|form|total)$/i.test(cleaned)) {
+    return false;
+  }
+  return true;
 }
 
 function extractInlineAfterColon(seg: LineSegment): readonly PageToken[] {
@@ -401,7 +502,7 @@ function extractInlineLabeledSpans(
     if (tok === undefined) continue;
     const raw = tok.str.trim();
 
-    const prevRaw = i > 0 ? (tokens[i - 1]?.str.trim() ?? "") : "";
+    const prevRaw = i > 0 ? (tokens[i - 1]?.str.trim() ?? '') : '';
     const isMultiTokenNameLabel =
       /^name:$/i.test(raw) &&
       /^(?:employee(?:'s|s)?|recipient(?:'s|s)?|taxpayer(?:'s|s)?|payee(?:'s|s)?|borrower(?:'s|s)?|student(?:'s|s)?|participant(?:'s|s)?|beneficiary(?:'s|s)?|holder(?:'s|s)?|owner(?:'s|s)?|partner(?:'s|s)?|shareholder(?:'s|s)?|full|member(?:'s|s)?|customer(?:'s|s)?)$/i.test(prevRaw);
@@ -409,12 +510,17 @@ function extractInlineLabeledSpans(
     const isAddrLabel = INLINE_ADDR_LABEL_RE.test(raw);
     if (!isNameLabel && !isAddrLabel) continue;
 
+    const tokDeg = ((tok.angleDeg ?? 0) % 360 + 360) % 360;
+    const isVertTok = (tokDeg > 45 && tokDeg < 135) || (tokDeg > 225 && tokDeg < 315);
+
     const collected: PageToken[] = [];
     for (let j = i + 1; j < tokens.length; j += 1) {
       const next = tokens[j];
       if (next === undefined) break;
       const prev = j === i + 1 ? tok : tokens[j - 1]!;
-      const gap = next.x - (prev.x + prev.w);
+      const gap = isVertTok
+        ? Math.max(0, next.y - (prev.y + prev.h), prev.y - (next.y + next.h))
+        : next.x - (prev.x + prev.w);
       if (j > i + 1 && gap > Math.max(prev.fontSize * 2.2, 20)) break;
       if (INLINE_STOP_TOKEN_RE.test(next.str.trim()) || /^[A-Za-z]{2,15}:$/.test(next.str.trim())) break;
       collected.push(next);
@@ -449,6 +555,7 @@ function findSegmentsBelow(
   allSegments: readonly LineSegment[],
   maxLines: number,
   skipNumericSegments: boolean,
+  stopAtCityStateZip = false,
 ): LineSegment[] {
   const results: LineSegment[] = [];
   const minX = anchor.x - 18;
@@ -460,10 +567,11 @@ function findSegmentsBelow(
     if (cand.y <= anchor.y + anchor.h * 0.4) continue;
     if (cand.y - lastY > maxGap) break;
     if (cand.x < minX || cand.x >= maxX) continue;
-    if (skipNumericSegments && isNumericOrTabularSegment(cand)) break;
+    if (skipNumericSegments && isNumericOrTabularSegment(cand)) continue;
     if (matchAnchorRule(cand.text) !== null) break;
     results.push(cand);
     lastY = cand.y + cand.h;
+    if (stopAtCityStateZip && CITY_STATE_ZIP_RE.test(cand.text.trim())) break;
     if (results.length >= maxLines) break;
   }
   return results;
@@ -494,6 +602,81 @@ function addSpatialSpan(
   });
 }
 
+function pickOcrNameTokens(tokens: readonly PageToken[]): PageToken[] {
+  const picked: PageToken[] = [];
+  for (const t of tokens) {
+    const alpha = t.str.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '');
+    if (alpha.length < 1 || !/^\p{L}+$/u.test(alpha)) {
+      if (t.str === '&' && picked.length > 0) {
+        picked.push(t);
+        continue;
+      }
+      if (picked.length > 0 && (/\$|\d/.test(t.str) || /[|]/.test(t.str))) break;
+      continue;
+    }
+    const prev = picked[picked.length - 1];
+    if (prev !== undefined && t.x - (prev.x + prev.w) > Math.max(prev.h * 2.5, 22)) break;
+    picked.push(t);
+  }
+  return picked;
+}
+
+/**
+ * When two adjacent box labels (e.g. "b Employer's FED ID number" and "a Employee's SSA number")
+ * merge into a single horizontal segment on tight forms/OCR, narrows the anchor's horizontal origin
+ * to the exact sub-tokens matching `matchedPhrase` so `findSegmentsBelow` never drifts left into
+ * the neighboring column (e.g. Box b Employer EIN).
+ */
+function narrowSegmentToMatchedPhrase(seg: LineSegment, matchedPhrase: string): LineSegment {
+  const phraseWords = matchedPhrase.split(' ').filter((w) => w.length > 0);
+  if (phraseWords.length === 0 || seg.tokens.length <= 1) return seg;
+
+  // Build flat word-to-token index map across seg.tokens (a single OCR token like "Employee’s_SSA_number"
+  // can expand into multiple normalized words).
+  const flatWords: { readonly word: string; readonly tokIdx: number }[] = [];
+  for (let ti = 0; ti < seg.tokens.length; ti += 1) {
+    const norm = normLabel(seg.tokens[ti]!.str);
+    for (const w of norm.split(' ')) {
+      if (w.length > 0) flatWords.push({ word: w, tokIdx: ti });
+    }
+  }
+
+  for (let i = 0; i + phraseWords.length <= flatWords.length; i += 1) {
+    let ok = true;
+    for (let k = 0; k < phraseWords.length; k += 1) {
+      if (flatWords[i + k]!.word !== phraseWords[k]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      const startTokIdx = flatWords[i]!.tokIdx;
+      const endTokIdx = flatWords[i + phraseWords.length - 1]!.tokIdx;
+      if (startTokIdx === 0) return seg;
+      // Only narrow horizontal origin when the prefix to the left belongs to a DIFFERENT box/column
+      // (another anchor rule, an issuer keyword like "Employer"/"Payer"/"FED ID", or > 65pt to the left),
+      // NOT a short label prefix like "e Employee's" before "first name and initial"!
+      const startTok = seg.tokens[startTokIdx]!;
+      const endTok = seg.tokens[endTokIdx]!;
+      const prefixText = seg.tokens.slice(0, startTokIdx).map((t) => t.str).join(' ');
+      const hasDistinctPrefix =
+        matchAnchorRule(prefixText) !== null ||
+        /\b(?:employer|payer|filer|lender|fed\s*id|ein)\b/i.test(prefixText) ||
+        startTok.x - seg.x > 65;
+      if (!hasDistinctPrefix) return seg;
+      const subTokens = seg.tokens.slice(startTokIdx);
+      return {
+        ...seg,
+        x: startTok.x,
+        xEnd: Math.max(endTok.x + endTok.w, seg.xEnd),
+        tokens: subTokens,
+        text: subTokens.map((t) => t.str).join(' '),
+      };
+    }
+  }
+  return seg;
+}
+
 function resolveAnchorValue(
   rule: AnchorRule,
   anchor: LineSegment,
@@ -507,56 +690,60 @@ function resolveAnchorValue(
 
   if (rule.category === 'NAME') {
     const isRecip = !rule.isIssuerSide;
-    if (inlineToks.length > 0 && looksLikePersonName(inlineText, isRecip)) {
+    if (
+      inlineToks.length > 0 &&
+      (looksLikePersonName(inlineText, isRecip) || (rule.allowSingleWordName === true && isValidSingleWordName(inlineText, isRecip)))
+    ) {
       addSpatialSpan(out, counter, anchor.page, 'NAME', inlineToks, 0.94, rule.id);
-    } else {
-      const below = findSegmentsBelow(anchor, allSegments, rule.allowAddressBelow ? 3 : 1, true);
-      let nameTaken = false;
-      for (const b of below) {
-        let bNameTokens: readonly PageToken[] = b.tokens;
+      return;
+    }
+
+    const maxRows = rule.multiRowColumn === true ? 12 : rule.allowAddressBelow ? 4 : 1;
+    const below = findSegmentsBelow(anchor, allSegments, maxRows, true);
+    let nameCount = 0;
+
+    for (const b of below) {
+      const bNameTokens = ocrUsed ? pickOcrNameTokens(b.tokens) : b.tokens;
+      const bNameText = ocrUsed
+        ? bNameTokens.map((t) => t.str.replace(/^[^\p{L}&]+|[^\p{L}&]+$/gu, '')).filter((s) => s.length > 0).join(' ')
+        : b.text;
+
+      const matchesMultiWord = looksLikePersonName(bNameText, isRecip, ocrUsed);
+      const matchesSingleWord =
+        rule.allowSingleWordName === true && isValidSingleWordName(bNameText, isRecip);
+
+      if (rule.multiRowColumn === true && !rule.allowAddressBelow) {
+        if (bNameTokens.length > 0 && (matchesMultiWord || matchesSingleWord)) {
+          addSpatialSpan(out, counter, anchor.page, 'NAME', bNameTokens, 0.92, rule.id);
+          nameCount += 1;
+        } else {
+          break;
+        }
+        continue;
+      }
+
+      if (nameCount === 0 && bNameTokens.length > 0 && (matchesMultiWord || matchesSingleWord)) {
+        addSpatialSpan(out, counter, anchor.page, 'NAME', bNameTokens, 0.93, rule.id);
+        nameCount += 1;
+      } else if (rule.allowAddressBelow && isCareOfLine(b.text)) {
+        addSpatialSpan(out, counter, anchor.page, 'NAME', b.tokens, 0.9, `${rule.id}_co`);
+      } else if (rule.allowAddressBelow && looksLikeStreetLine(b.text)) {
+        let addrToks: readonly PageToken[] = b.tokens;
         if (ocrUsed) {
           const picked: PageToken[] = [];
           for (const t of b.tokens) {
-            const alpha = t.str.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, "");
-            if (alpha.length < 2 || !/^[A-Za-z]+$/.test(alpha)) {
-              if (picked.length > 0 && (/\$|\d/.test(t.str) || /[|]/.test(t.str))) break;
-              continue;
-            }
+            if (!/[\p{L}0-9]/u.test(t.str)) continue;
             const prev = picked[picked.length - 1];
-            if (prev !== undefined && t.x - (prev.x + prev.w) > Math.max(prev.h * 2.5, 22)) break;
+            if (prev !== undefined && t.x - (prev.x + prev.w) > Math.max(prev.h * 3, 28)) break;
             picked.push(t);
           }
-          bNameTokens = picked;
+          addrToks = picked;
         }
-        const bNameText = ocrUsed
-          ? bNameTokens.map((t) => t.str.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, "")).filter((s) => s.length > 0).join(" ")
-          : b.text;
-        const isSingleSurname =
-          rule.allowSingleWordName === true &&
-          /^[A-Za-z][A-Za-z'-]{1,35}$/.test(bNameText.trim()) &&
-          !isTaxFormBoilerplate(bNameText) &&
-          !isCorporateEntityText(bNameText, true);
-        if (!nameTaken && bNameTokens.length > 0 && (looksLikePersonName(bNameText, isRecip, ocrUsed) || isSingleSurname)) {
-          addSpatialSpan(out, counter, anchor.page, 'NAME', bNameTokens, 0.93, rule.id);
-          nameTaken = true;
-        } else if (rule.allowAddressBelow && looksLikeStreetLine(b.text)) {
-          let addrToks: readonly PageToken[] = b.tokens;
-          if (ocrUsed) {
-            const picked: PageToken[] = [];
-            for (const t of b.tokens) {
-              if (!/[A-Za-z0-9]/.test(t.str)) continue;
-              const prev = picked[picked.length - 1];
-              if (prev !== undefined && t.x - (prev.x + prev.w) > Math.max(prev.h * 3, 28)) break;
-              picked.push(t);
-            }
-            addrToks = picked;
-          }
-          if (addrToks.length > 0) {
-            addSpatialSpan(out, counter, anchor.page, 'STREET_ADDRESS', addrToks, 0.91, `${rule.id}_addr`);
-          }
-        } else if (CITY_STATE_ZIP_RE.test(b.text.trim())) {
-          break;
+        if (addrToks.length > 0) {
+          addSpatialSpan(out, counter, anchor.page, 'STREET_ADDRESS', addrToks, 0.91, `${rule.id}_addr`);
         }
+      } else if (CITY_STATE_ZIP_RE.test(b.text.trim())) {
+        break;
       }
     }
     return;
@@ -567,7 +754,7 @@ function resolveAnchorValue(
       addSpatialSpan(out, counter, anchor.page, 'STREET_ADDRESS', inlineToks, 0.93, rule.id);
       return;
     }
-    const below = findSegmentsBelow(anchor, allSegments, 2, true);
+    const below = findSegmentsBelow(anchor, allSegments, 3, true);
     for (const b of below) {
       if (looksLikeStreetLine(b.text)) {
         addSpatialSpan(out, counter, anchor.page, 'STREET_ADDRESS', b.tokens, 0.92, rule.id);
@@ -579,29 +766,61 @@ function resolveAnchorValue(
   }
 
   if (rule.category === 'ACCOUNT_NUMBER') {
-    const candidates = inlineToks.length > 0 ? [{ tokens: inlineToks, text: inlineText }] : findSegmentsBelow(anchor, allSegments, 1, false);
+    const candidates =
+      inlineToks.length > 0
+        ? [{ tokens: inlineToks, text: inlineText }]
+        : findSegmentsBelow(anchor, allSegments, rule.multiRowColumn === true ? 15 : 1, false);
+    let matchedAny = false;
     for (const c of candidates) {
+      // Collect all plausible account tokens (handles grouped account numbers like "1234 5678 9012 3456"!)
+      const joinedClean = c.tokens.map((t) => t.str).join(' ');
+      const groupedDigitTokens = c.tokens.filter((t) => /^[0-9*•●#X-]+$/i.test(t.str) && /\d/.test(t.str));
+      if (groupedDigitTokens.length >= 2 && isPlausibleAccountValue(joinedClean)) {
+        addSpatialSpan(out, counter, anchor.page, 'ACCOUNT_NUMBER', groupedDigitTokens, 0.94, rule.id);
+        matchedAny = true;
+        continue;
+      }
       const plausible = c.tokens.filter((t) => isPlausibleAccountValue(t.str));
       if (plausible.length > 0) {
         addSpatialSpan(out, counter, anchor.page, 'ACCOUNT_NUMBER', plausible, 0.94, rule.id);
-        return;
+        matchedAny = true;
+        if (rule.multiRowColumn !== true) return;
+      } else if (matchedAny) {
+        // Stop multi-row column walk at first non-matching row
+        break;
       }
     }
     return;
   }
 
   if (rule.category === 'SSN' || rule.category === 'EIN') {
-    const candidates = inlineToks.length > 0 ? [{ tokens: inlineToks, text: inlineText }] : findSegmentsBelow(anchor, allSegments, 1, false);
+    const candidates =
+      inlineToks.length > 0
+        ? [{ tokens: inlineToks, text: inlineText }]
+        : findSegmentsBelow(anchor, allSegments, rule.multiRowColumn === true && !rule.isIssuerSide ? 12 : 2, false);
+    let matchedAny = false;
     for (const c of candidates) {
-      const hasOcrToken = ocrUsed;
-      if (
-        /(?:\d{3}[-.\s]\d{2}[-.\s]\d{4}|\b\d{9}\b|\*{3}|XXX)/i.test(c.text) ||
-        (hasOcrToken && rule.category === 'SSN' && /\b\d{2}[-.\s]\d{2}[-.\s]\d{4}\b/.test(c.text))
-      ) {
-        addSpatialSpan(out, counter, anchor.page, 'SSN', c.tokens, 0.97, rule.id);
-        return;
-      }
-      if (rule.category === 'EIN' && /\d{2}-\d{7}/.test(c.text)) {
+      const norm = normalizeForPatternDetection(c.text);
+      const confNorm = c.tokens
+        .map((t) => normalizeForPatternDetection(confusableDigitView(t.str, true)))
+        .join(' ');
+      const compactDigits = confNorm.replace(/\D/g, '');
+
+      if (rule.category === 'SSN') {
+        // P1-5: Any TIN/SSN shape under a recipient-side TIN anchor is redacted (including 2-7 EIN shape, masked, comb 9-digit, confusables).
+        const isTinShape =
+          /(?:\d{3}[-.\s]\d{2}[-.\s]\d{4}|\d{2}-\d{7}|\b\d{9}\b|X{3}[-.\s]?X{2}|X{5,}\d{1,4})/i.test(norm) ||
+          /(?:\d{3}[-.\s]\d{2}[-.\s]\d{4}|\d{2}-\d{7})/.test(confNorm) ||
+          compactDigits.length === 9 ||
+          (ocrUsed && /\b\d{2}[-.\s]\d{2}[-.\s]\d{4}\b/.test(confNorm));
+        if (isTinShape) {
+          addSpatialSpan(out, counter, anchor.page, 'SSN', c.tokens, 0.97, rule.id);
+          matchedAny = true;
+          if (rule.multiRowColumn !== true) return;
+          continue;
+        }
+        if (matchedAny) break;
+      } else if (rule.category === 'EIN' && /\d{2}-\d{7}/.test(norm)) {
         addSpatialSpan(out, counter, anchor.page, 'EIN', c.tokens, 0.95, rule.id);
         return;
       }
@@ -610,16 +829,39 @@ function resolveAnchorValue(
   }
 
   if (rule.category === 'DOB') {
-    const candidates = inlineToks.length > 0 ? [{ tokens: inlineToks, text: inlineText }] : findSegmentsBelow(anchor, allSegments, 1, false);
+    const candidates =
+      inlineToks.length > 0
+        ? [{ tokens: inlineToks, text: inlineText }]
+        : findSegmentsBelow(anchor, allSegments, rule.multiRowColumn === true ? 12 : 1, false);
+    let matchedAny = false;
     for (const c of candidates) {
       if (/\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}/.test(c.text)) {
         addSpatialSpan(out, counter, anchor.page, 'DOB', c.tokens, 0.95, rule.id);
-        return;
+        matchedAny = true;
+        if (rule.multiRowColumn !== true) return;
+      } else if (matchedAny) {
+        break;
       }
     }
   }
 }
 
+function isCorroboratedIssuerLine(text: string, blockHasEin: boolean): boolean {
+  if (isCorporateEntityText(text, false)) return true;
+  const brand = findMatchedFinancialBrandPhrase(text);
+  if (brand === null) return false;
+  if (!isAmbiguousBrandPhrase(brand)) return true;
+  return blockHasEin || hasLegalEntitySuffix(text, false);
+}
+
+/**
+ * Unanchored mailing-block detector (P0-5, P1-6):
+ * Walks upward from each non-issuer `CITY, ST ZIP` anchor (including split `City ST` | `ZIP`
+ * segments on the same line, common on W-2 Box f and OCR scans), collecting ALL contiguous street /
+ * apartment / unit / `C/O` lines until reaching the owner name line (merging split `First` | `Last`
+ * W-2 Box e segments on that same line). Never skips uncorroborated person-shaped or street-shaped
+ * brands (`ALEX BROWN / 12345 SIXTH STREET`).
+ */
 function detectUnanchoredAddressBlocks(
   segments: readonly LineSegment[],
   issuerOwnedSegmentSet: ReadonlySet<LineSegment>,
@@ -627,63 +869,211 @@ function detectUnanchoredAddressBlocks(
   out: RedactionSpan[],
   counter: { n: number },
 ): void {
+  const cityStateZipRe = ocrUsed ? CITY_STATE_ZIP_OCR_RE : CITY_STATE_ZIP_RE;
+  const byLine = new Map<number, LineSegment[]>();
+  for (const s of segments) {
+    const arr = byLine.get(s.lineIndex) ?? [];
+    arr.push(s);
+    byLine.set(s.lineIndex, arr);
+  }
+  for (const arr of byLine.values()) arr.sort((a, b) => a.x - b.x);
+
+  const usedAnchorLines = new Set<string>();
+
   for (const seg of segments) {
     if (issuerOwnedSegmentSet.has(seg) || isNumericOrTabularSegment(seg)) continue;
-    const hasCityStateZip = CITY_STATE_ZIP_RE.test(seg.text.trim());
-    const hasOcrStreetAndZip = ocrUsed && looksLikeStreetLine(seg.text) && /\b\d{5}(?:-\d{4})?\b/.test(seg.text);
+    let hasCityStateZip = cityStateZipRe.test(seg.text.trim());
+    let anchorCombinedText = seg.text.trim();
+
+    // Handle City/State/ZIP split across 2-3 adjacent horizontal segments on the same (or slightly tilted) line
+    // (e.g. "West Steven OR" [gap 22pt] "75097-4243", or "North Barbarafort" [gap] "VA" [gap] "61715-34")
+    if (!hasCityStateZip && /^[\p{L} .'-]+,?(?:\s+[A-Z]{2})?$/u.test(seg.text.trim())) {
+      const segMidY = seg.y + seg.h * 0.5;
+      const rightNeighbors = segments
+        .filter(
+          (cand) =>
+            cand !== seg &&
+            !issuerOwnedSegmentSet.has(cand) &&
+            !isNumericOrTabularSegment(cand) &&
+            cand.x >= seg.xEnd - 2 &&
+            cand.x <= seg.xEnd + 110 &&
+            Math.abs(cand.y + cand.h * 0.5 - segMidY) <= Math.max(seg.h, cand.h) * 0.85,
+        )
+        .sort((a, b) => a.x - b.x);
+
+      let joined = seg.text.trim();
+      let prevEnd = seg.xEnd;
+      for (let k = 0; k < Math.min(rightNeighbors.length, 2); k += 1) {
+        const nxt = rightNeighbors[k]!;
+        if (nxt.x - prevEnd > 60) break;
+        joined = `${joined} ${nxt.text.trim()}`;
+        prevEnd = nxt.xEnd;
+        if (cityStateZipRe.test(joined)) {
+          hasCityStateZip = true;
+          anchorCombinedText = joined;
+          break;
+        }
+      }
+    }
+
+    const hasOcrStreetAndZip = ocrUsed && looksLikeStreetLine(seg.text) && /\b\d{5}(?:-\d{1,4})?\b/.test(seg.text);
     if (!hasCityStateZip && !hasOcrStreetAndZip) continue;
 
-    const singleLineStreet = looksLikeStreetLine(seg.text);
-    const above = segments.filter(
-      (s) =>
-        s.y < seg.y &&
-        seg.y - (s.y + s.h) <= Math.max(seg.h * 2.5, 28) &&
-        Math.abs(s.x - seg.x) <= 28 &&
-        !isNumericOrTabularSegment(s) &&
-        !issuerOwnedSegmentSet.has(s),
-    );
-    above.sort((a, b) => b.y - a.y);
-    const streetCand = singleLineStreet ? seg : above[0];
-    if (streetCand === undefined || !looksLikeStreetLine(streetCand.text)) continue;
+    const anchorKey = `${seg.lineIndex}:${Math.round(seg.x / 10)}`;
+    if (usedAnchorLines.has(anchorKey)) continue;
+    usedAnchorLines.add(anchorKey);
 
-    const aboveStreet = singleLineStreet
-      ? above
-      : segments.filter(
-          (s) =>
-            s.y < streetCand.y &&
-            streetCand.y - (s.y + s.h) <= Math.max(streetCand.h * 2.5, 28) &&
-            Math.abs(s.x - streetCand.x) <= 28,
-        );
-    aboveStreet.sort((a, b) => b.y - a.y);
-    const ownerLine = aboveStreet[0];
-    if (ownerLine !== undefined && (issuerOwnedSegmentSet.has(ownerLine) || isFinancialInstitutionText(ownerLine.text) || isCorporateEntityText(ownerLine.text))) {
+    const singleLineStreet = looksLikeStreetLine(anchorCombinedText);
+    const streetLines: LineSegment[] = [];
+    const careOfLines: LineSegment[] = [];
+    let cursor = seg;
+
+    if (singleLineStreet) {
+      streetLines.push(seg);
+    } else {
+      // Walk upward collecting contiguous street-like / apt / unit / C/O lines (up to 4 lines).
+      for (let step = 0; step < 4; step += 1) {
+        const above = segments
+          .filter(
+            (s) =>
+              s.y < cursor.y &&
+              cursor.y - (s.y + s.h) <= Math.max(cursor.h * 2.8, 28) &&
+              Math.abs(s.x - cursor.x) <= 28 &&
+              !isNumericOrTabularSegment(s) &&
+              !issuerOwnedSegmentSet.has(s) &&
+              matchAnchorRule(s.text) === null,
+          )
+          .sort((a, b) => b.y - a.y);
+        const top = above[0];
+        if (top === undefined) break;
+        if (isCareOfLine(top.text)) {
+          careOfLines.push(top);
+          cursor = top;
+          continue;
+        }
+        if (looksLikeStreetLine(top.text)) {
+          streetLines.push(top);
+          cursor = top;
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (streetLines.length === 0) continue;
+
+    // Look for owner line immediately above the highest street / C/O line.
+    // On OCR pages, skip a single thin OCR-garbage artifact line (e.g. "1} acre, Teepe i=" or "= -- -- 12")
+    // between Box e (name) and Box f (address) if needed.
+    const aboveTop = segments
+      .filter(
+        (s) =>
+          s.y < cursor.y &&
+          cursor.y - (s.y + s.h) <= Math.max(cursor.h * 3.2, 34) &&
+          Math.abs(s.x - cursor.x) <= 28 &&
+          matchAnchorRule(s.text) === null,
+      )
+      .sort((a, b) => b.y - a.y);
+    let ownerLine = aboveTop[0];
+    if (
+      ocrUsed &&
+      ownerLine !== undefined &&
+      aboveTop[1] !== undefined &&
+      !/^\p{Lu}[\p{L}'-]+(?:\s+\p{Lu}[\p{L}'-]+)*$/u.test(ownerLine.text.trim()) &&
+      /^\p{Lu}[\p{L}'-]+/u.test(aboveTop[1].text.trim())
+    ) {
+      ownerLine = aboveTop[1];
+    }
+
+    // Merge split W-2 Box e "First name" | "Last name" segments on the same line (gap <= 60pt)
+    let ownerLineSegments: LineSegment[] = ownerLine !== undefined ? [ownerLine] : [];
+    if (ownerLine !== undefined && ownerLine.tokens.length === 1 && /^[\p{L}'-]+$/u.test(ownerLine.text.trim())) {
+      const sameOwnerLine = byLine.get(ownerLine.lineIndex) ?? [];
+      const oPos = sameOwnerLine.indexOf(ownerLine);
+      if (oPos >= 0) {
+        let prevEnd = ownerLine.xEnd;
+        for (let k = oPos + 1; k < Math.min(sameOwnerLine.length, oPos + 3); k += 1) {
+          const sib = sameOwnerLine[k]!;
+          if (issuerOwnedSegmentSet.has(sib) || isNumericOrTabularSegment(sib)) break;
+          if (sib.x - prevEnd > 60) break;
+          if (sib.x > cursor.x + 210) break;
+          const sibAlpha = sib.tokens.filter((t) => /^\p{Lu}[\p{L}'-]{1,24}$/u.test(t.str.replace(/^[,.:;]+|[,.:;]+$/g, '')));
+          if (sibAlpha.length === 0) break;
+          ownerLineSegments.push(sib);
+          prevEnd = sib.xEnd;
+        }
+      }
+    }
+
+    const ownerCombinedText = ownerLineSegments.map((s) => s.text).join(' ');
+    const blockHasEin = [...ownerLineSegments, ...careOfLines, ...streetLines, seg].some(
+      (s) => /\b\d{2}-\d{7}\b/.test(s.text),
+    );
+    if (
+      ownerLine !== undefined &&
+      (ownerLineSegments.some((s) => issuerOwnedSegmentSet.has(s)) ||
+        isCorroboratedIssuerLine(ownerCombinedText, blockHasEin))
+    ) {
       continue;
     }
-    if (isFinancialInstitutionText(streetCand.text)) continue;
 
     if (!singleLineStreet) {
-      addSpatialSpan(out, counter, streetCand.page, 'STREET_ADDRESS', streetCand.tokens, 0.89, 'mailing_block');
-    }
-    if (ownerLine !== undefined) {
-      let ownerTokens: readonly PageToken[] = ownerLine.tokens;
-      if (ocrUsed) {
-        const picked: PageToken[] = [];
-        for (const t of ownerLine.tokens) {
-          const alpha = t.str.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, "");
-          if (alpha.length < 2 || !/^[A-Za-z]+$/.test(alpha)) {
-            if (picked.length > 0 && (/\$|\d/.test(t.str) || /[|]/.test(t.str))) break;
-            continue;
+      for (const sl of streetLines) {
+        // Never skip street-shaped brands like "12345 SIXTH STREET" or "88 LAUREL ROAD"
+        const brand = findMatchedFinancialBrandPhrase(sl.text);
+        if (brand !== null && !isAmbiguousBrandPhrase(brand)) continue;
+        const slToks: PageToken[] = [...sl.tokens];
+        // On tilted scans, a trailing unit/suite suffix ("Suite 931" or "381" after "Apt.") can land on an
+        // adjacent line just above the street's rightmost token. Collect any immediate unit continuation.
+        const lastTok = slToks[slToks.length - 1];
+        if (lastTok !== undefined) {
+          const lastRight = lastTok.x + lastTok.w;
+          const lastMidY = lastTok.y + lastTok.h * 0.5;
+          const endsWithUnitPrefix = /\b(?:apt|apartment|suite|ste|unit|fl|floor|bldg|rm|room|lot|#)\.?$/i.test(
+            sl.text.trim(),
+          );
+          const rightCont = segments
+            .filter(
+              (cand) =>
+                cand !== sl &&
+                !issuerOwnedSegmentSet.has(cand) &&
+                !isNumericOrTabularSegment(cand) &&
+                cand.x >= lastRight - 2 &&
+                cand.x - lastRight <= Math.max(lastTok.fontSize * 2.5, 20) &&
+                Math.abs(cand.y + cand.h * 0.5 - lastMidY) <= Math.max(lastTok.h, cand.h) * 0.75 &&
+                (SECONDARY_ADDR_LINE_RE.test(cand.text.trim()) ||
+                  (endsWithUnitPrefix && /^[A-Za-z0-9#-]{1,8}$/.test(cand.text.trim()))),
+            )
+            .sort((a, b) => a.x - b.x)[0];
+          if (rightCont !== undefined) {
+            for (const rt of rightCont.tokens) slToks.push(rt);
           }
-          const prev = picked[picked.length - 1];
-          if (prev !== undefined && t.x - (prev.x + prev.w) > Math.max(prev.h * 2.5, 22)) break;
-          picked.push(t);
         }
-        ownerTokens = picked;
+        addSpatialSpan(out, counter, sl.page, 'STREET_ADDRESS', slToks, 0.89, 'mailing_block');
+      }
+      for (const co of careOfLines) {
+        addSpatialSpan(out, counter, co.page, 'NAME', co.tokens, 0.87, 'mailing_block_co');
+      }
+    }
+
+    if (ownerLine !== undefined) {
+      let ownerTokens = ocrUsed
+        ? ownerLineSegments.flatMap((s) => pickOcrNameTokens(s.tokens))
+        : ownerLineSegments.flatMap((s) => s.tokens);
+      // On OCR pages, drop trailing all-lowercase junk tokens (e.g. "Joseph Brooks us") after >= 2 capitalized words
+      if (ocrUsed && ownerTokens.length >= 3) {
+        const capPrefix: PageToken[] = [];
+        for (const t of ownerTokens) {
+          const cleanT = t.str.replace(/^[^\p{L}&]+|[^\p{L}&]+$/gu, '');
+          if (capPrefix.length >= 2 && /^[a-z]{1,4}$/.test(cleanT)) break;
+          capPrefix.push(t);
+        }
+        if (capPrefix.length >= 2) ownerTokens = capPrefix;
       }
       const ownerText = ownerTokens
-        .map((t) => t.str.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, ""))
+        .map((t) => t.str.replace(/^[^\p{L}&]+|[^\p{L}&]+$/gu, ''))
         .filter((s) => s.length > 0)
-        .join(" ");
+        .join(' ');
       if (ownerTokens.length > 0 && looksLikePersonName(ownerText, false, ocrUsed)) {
         addSpatialSpan(out, counter, ownerLine.page, 'NAME', ownerTokens, 0.86, 'mailing_block_name');
       }
@@ -696,8 +1086,12 @@ export interface SpatialOptions {
 }
 
 /**
- * Returns all token indices inside issuer/employer/payer blocks (e.g. "Employer's name, address",
- * "PAYER'S name, street address") when redactEin is false so ONNX NER never over-redacts payer identity.
+ * Returns all token indices inside issuer/employer/payer blocks when redactEin is false so ONNX NER
+ * never over-redacts payer identity.
+ *  - P1-6: Stops issuer block collection at the FIRST City/State/ZIP line so employee PII below can
+ *    never be swallowed even if the employee label is OCR-mangled.
+ *  - P0-5: Requires corroboration (issuer anchor, legal suffix, EIN, or form header) before marking
+ *    person-shaped or street-shaped brand phrases (`ALEX BROWN`, `EDWARD JONES`, `SIXTH STREET`) issuer-owned.
  */
 export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolean): Set<number> {
   const owned = new Set<number>();
@@ -710,16 +1104,33 @@ export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolea
     const matched = matchAnchorRule(seg.text);
     if (matched !== null && matched.rule.isIssuerSide) {
       for (const t of seg.tokens) owned.add(t.tokenIndex);
-      for (const child of findSegmentsBelow(seg, segments, 4, false)) {
-        for (const t of child.tokens) owned.add(t.tokenIndex);
+      // Only `issuer_name` owns a multi-line address block below; `issuer_ein` owns at most 1 EIN line
+      // and NEVER swallows a recipient mailing block sitting beneath an inline `PAYER'S TIN: XX-XXXXXXX`!
+      if (matched.rule.allowAddressBelow) {
+        for (const child of findSegmentsBelow(seg, segments, 4, false, true)) {
+          for (const t of child.tokens) owned.add(t.tokenIndex);
+        }
+      } else if (!/\b\d{2}-\d{7}\b/.test(seg.text)) {
+        for (const child of findSegmentsBelow(seg, segments, 1, false, false)) {
+          if (/\b\d{2}-\d{7}\b/.test(child.text)) {
+            for (const t of child.tokens) owned.add(t.tokenIndex);
+          }
+        }
       }
       continue;
     }
-    // Also treat corporate/bank header lines (e.g. "Lone Star Savings Bank", "Nimbus Cloud Inc.")
-    // and their 1-2 immediate address lines beneath them as issuer-owned!
-    if (isCorporateEntityText(seg.text) || isFinancialInstitutionText(seg.text)) {
+
+    const isCorp = isCorporateEntityText(seg.text);
+    const matchedBrand = findMatchedFinancialBrandPhrase(seg.text);
+    const isUnambiguousBrand =
+      matchedBrand !== null &&
+      (!isAmbiguousBrandPhrase(matchedBrand) ||
+        hasLegalEntitySuffix(seg.text, false) ||
+        /\b(?:form\s+(?:1099|1098|w-?2|5498)|consolidated|statement|\d{2}-\d{7})\b/i.test(seg.text));
+
+    if (isCorp || isUnambiguousBrand) {
       for (const t of seg.tokens) owned.add(t.tokenIndex);
-      for (const child of findSegmentsBelow(seg, segments, 2, true)) {
+      for (const child of findSegmentsBelow(seg, segments, 3, true, true)) {
         if (looksLikeStreetLine(child.text) || CITY_STATE_ZIP_RE.test(child.text.trim())) {
           for (const t of child.tokens) owned.add(t.tokenIndex);
         }
@@ -729,7 +1140,7 @@ export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolea
   return owned;
 }
 
-/** Layer 2: 2D Box-Anchor + Inline Key-Value Spatial Engine over a single page. */
+/** Layer 2: 2D Box-Anchor + Inline Key-Value + Column-Table Spatial Engine over a single page. */
 export function detectSpatialSpans(page: PageData, options: SpatialOptions): RedactionSpan[] {
   const lines = groupTokensIntoLines(page.tokens);
   const segments = splitLinesIntoSegments(lines, page.width);
@@ -747,8 +1158,17 @@ export function detectSpatialSpans(page: PageData, options: SpatialOptions): Red
     if (matched === null) continue;
     if (matched.rule.isIssuerSide && !options.redactEin) {
       issuerOwnedSegments.add(seg);
-      for (const child of findSegmentsBelow(seg, segments, 4, false)) {
-        issuerOwnedSegments.add(child);
+      // P1-6: Stop issuer block at first City/State/ZIP line; NEVER let `issuer_ein` swallow recipient lines below!
+      if (matched.rule.allowAddressBelow) {
+        for (const child of findSegmentsBelow(seg, segments, 4, false, true)) {
+          issuerOwnedSegments.add(child);
+        }
+      } else if (!/\b\d{2}-\d{7}\b/.test(seg.text)) {
+        for (const child of findSegmentsBelow(seg, segments, 1, false, false)) {
+          if (/\b\d{2}-\d{7}\b/.test(child.text)) {
+            issuerOwnedSegments.add(child);
+          }
+        }
       }
       if (matched.rule.id === 'issuer_ein') {
         const inlineToks = extractInlineAfterColon(seg);
@@ -761,9 +1181,12 @@ export function detectSpatialSpans(page: PageData, options: SpatialOptions): Red
       }
       continue;
     }
-    resolveAnchorValue(matched.rule, seg, segments, page.ocrUsed, out, counter);
+    const narrowedAnchor = narrowSegmentToMatchedPhrase(seg, matched.matchedPhrase);
+    resolveAnchorValue(matched.rule, narrowedAnchor, segments, page.ocrUsed, out, counter);
   }
 
   detectUnanchoredAddressBlocks(segments, issuerOwnedSegments, page.ocrUsed, out, counter);
   return out;
 }
+
+export { isFinancialInstitutionText };

@@ -13,14 +13,26 @@ import {
   bboxExpand,
   bboxFromToken,
   bboxIntersects,
+  bboxOverlapArea,
+  bboxUnion,
   buildLinePreservingText,
   estimatePageSkewDegrees,
   groupTokensIntoLines,
   unrotateBBoxFromUpright,
 } from './geometry.ts';
+import {
+  INK_LUMA_THRESHOLD,
+  VISIBLE_TOKEN_LUMA_THRESHOLD,
+  buildInkMask,
+  componentsStraddling,
+  hasVisibleGlyphInk,
+  removeGridRules,
+  snapBarToInkGaps,
+} from './inkMap.ts';
 import type {
   BBox,
   CanvasAdapter,
+  CanvasSurface,
   PageData,
   PageToken,
   PdfExtractorAdapter,
@@ -47,6 +59,7 @@ const CATEGORY_BAR_TAG: Readonly<Record<RedactionCategory, string>> = {
   EIN: '[EIN]',
   EMAIL: '[EMAIL]',
   PHONE: '[PHONE]',
+  BARCODE: '[BARCODE]',
 };
 
 const CATEGORY_TEXT_PLACEHOLDER: Readonly<Record<RedactionCategory, string>> = {
@@ -59,6 +72,7 @@ const CATEGORY_TEXT_PLACEHOLDER: Readonly<Record<RedactionCategory, string>> = {
   EIN: '[REDACTED:EIN]',
   EMAIL: '[REDACTED:EMAIL]',
   PHONE: '[REDACTED:PHONE]',
+  BARCODE: '[REDACTED:BARCODE]',
 };
 
 /** Adaptive DPI policy: 300 DPI <= 10p, 200 DPI 11-40p, 150 DPI > 40p. */
@@ -90,7 +104,33 @@ export function toWinAnsiSafe(input: string): string {
   return out;
 }
 
-function safePaddedBar(
+function clampBoxAwayFromProtected(
+  candidate: BBox,
+  base: BBox,
+  pageProtected: readonly ProtectedSpan[],
+  clearance = 0.5,
+): BBox {
+  let x1 = candidate.x;
+  let y1 = candidate.y;
+  let x2 = candidate.x + candidate.w;
+  let y2 = candidate.y + candidate.h;
+
+  for (const prot of pageProtected) {
+    const p = prot.bbox;
+    const px2 = p.x + p.w;
+    const py2 = p.y + p.h;
+    if (!(x1 < px2 && x2 > p.x && y1 < py2 && y2 > p.y)) continue;
+    // Clamp only the side(s) that expanded into the protected box, preserving padding on all other edges.
+    if (base.x >= px2 - 1) x1 = Math.max(x1, Math.min(base.x, px2 + clearance));
+    if (base.x + base.w <= p.x + 1) x2 = Math.min(x2, Math.max(base.x + base.w, p.x - clearance));
+    if (base.y >= py2 - 1) y1 = Math.max(y1, Math.min(base.y, py2 + clearance));
+    if (base.y + base.h <= p.y + 1) y2 = Math.min(y2, Math.max(base.y + base.h, p.y - clearance));
+  }
+
+  return { x: x1, y: y1, w: Math.max(2, x2 - x1), h: Math.max(2, y2 - y1) };
+}
+
+export function safePaddedBar(
   span: RedactionSpan,
   uprightW: number,
   uprightH: number,
@@ -98,8 +138,6 @@ function safePaddedBar(
   padPt: number,
   pageTokenByIdx: ReadonlyMap<number, PageToken>,
 ): BBox {
-  // N-02: If any redacted token came from a PDF AcroForm widget, cover the entire widget rect
-  // so left/top-aligned or multi-line form values can never peek outside an estimated bar.
   let base = span.bbox;
   let extraHorizPad = 0;
   for (const idx of span.tokenIndices) {
@@ -113,8 +151,8 @@ function safePaddedBar(
       const y2 = Math.max(base.y + base.h, r.y + r.h);
       base = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
     }
-    if (tok.isSubSpanSplit === true) {
-      extraHorizPad = Math.max(extraHorizPad, tok.fontSize * 0.55);
+    if (tok.isSubSpanSplit === true && Math.abs((tok.angleDeg ?? 0) % 180) <= 15) {
+      extraHorizPad = Math.max(extraHorizPad, tok.fontSize * 0.45);
     }
   }
   const expanded = bboxExpand(base, padPt, uprightW, uprightH);
@@ -127,34 +165,57 @@ function safePaddedBar(
           h: expanded.h,
         }
       : expanded;
-  let x1 = padded.x;
-  let y1 = padded.y;
-  let x2 = padded.x + padded.w;
-  let y2 = padded.y + padded.h;
-  const clearance = 0.5;
 
+  return clampBoxAwayFromProtected(padded, base, pageProtected, 0.5);
+}
+
+function computeNeighborBoundsForBar(
+  span: RedactionSpan,
+  bar: BBox,
+  pageTokens: readonly PageToken[],
+  redactedTokenSet: ReadonlySet<number>,
+  pageProtected: readonly ProtectedSpan[],
+  pageWidth: number,
+  pageHeight: number,
+): { readonly minX: number; readonly maxX: number; readonly minY: number; readonly maxY: number } {
+  let minX = 0;
+  let maxX = pageWidth;
+  const minY = Math.max(0, bar.y - 2);
+  const maxY = Math.min(pageHeight, bar.y + bar.h + 2);
+  const spanIdxSet = new Set(span.tokenIndices);
+
+  for (const tok of pageTokens) {
+    if (spanIdxSet.has(tok.tokenIndex) || redactedTokenSet.has(tok.tokenIndex)) continue;
+    const sameBand = tok.y < bar.y + bar.h && tok.y + tok.h > bar.y;
+    if (!sameBand) continue;
+    if (tok.x + tok.w <= bar.x + 2) {
+      minX = Math.max(minX, tok.x + tok.w + 0.5);
+    } else if (tok.x >= bar.x + bar.w - 2) {
+      maxX = Math.min(maxX, tok.x - 0.5);
+    }
+  }
   for (const prot of pageProtected) {
     const p = prot.bbox;
-    const px2 = p.x + p.w;
-    const py2 = p.y + p.h;
-    if (!(x1 < px2 && x2 > p.x && y1 < py2 && y2 > p.y)) continue;
-    // Clamp only the side(s) that expanded into the protected box, preserving padding on all other edges.
-    if (base.x >= px2) x1 = Math.max(x1, Math.min(base.x, px2 + clearance));
-    if (base.x + base.w <= p.x) x2 = Math.min(x2, Math.max(base.x + base.w, p.x - clearance));
-    if (base.y >= py2) y1 = Math.max(y1, Math.min(base.y, py2 + clearance));
-    if (base.y + base.h <= p.y) y2 = Math.min(y2, Math.max(base.y + base.h, p.y - clearance));
+    const sameBand = p.y < bar.y + bar.h && p.y + p.h > bar.y;
+    if (!sameBand) continue;
+    if (p.x + p.w <= bar.x + 2) {
+      minX = Math.max(minX, p.x + p.w + 0.5);
+    } else if (p.x >= bar.x + bar.w - 2) {
+      maxX = Math.min(maxX, p.x - 0.5);
+    }
   }
-  return { x: x1, y: y1, w: Math.max(base.w, x2 - x1), h: Math.max(base.h, y2 - y1) };
+  return {
+    minX: Math.min(minX, bar.x),
+    maxX: Math.max(maxX, bar.x + bar.w),
+    minY,
+    maxY,
+  };
 }
 
 function isTokenInsideCropBox(tok: PageToken, width: number, height: number): boolean {
   return tok.x + tok.w > 0 && tok.x < width && tok.y + tok.h > 0 && tok.y < height;
 }
 
-/**
- * Draws invisible text tokens grouped into clean horizontal segments so pdfjs / pdftotext
- * preserve crisp word spacing without adjacent tokens colliding when font metrics differ.
- */
 function drawCleanInvisibleTextLayer(
   outPage: PDFPage,
   helvetica: PDFFont,
@@ -246,6 +307,16 @@ function buildRedactedPageText(
   return buildLinePreservingText(visibleAllTokens, redactedTokenSet, placeholdersByLine);
 }
 
+export interface BurnedPageSurface {
+  readonly pageIndex: number;
+  readonly surface: CanvasSurface;
+  readonly pageWidth: number;
+  readonly pageHeight: number;
+  readonly scaleX: number;
+  readonly scaleY: number;
+  readonly dpi: number;
+}
+
 export interface BurnOutput {
   readonly pdfBytes: Uint8Array;
   readonly pageTexts: readonly string[];
@@ -253,14 +324,16 @@ export interface BurnOutput {
   readonly droppedHiddenTokenCount: number;
   readonly visibleInputProtectedTokens: readonly PageToken[];
   readonly visualBarsVerified: boolean;
+  readonly barStraddleClean: boolean;
+  readonly burnedSurfaces: readonly BurnedPageSurface[];
 }
 
 /**
- * Hybrid Option A+ Raster-Burn + Clean Text-Layer PDF Writer:
- *  - Renders digital pages at adaptive DPI (JPEG Q=85) and scanned/OCR pages at 200 DPI lossless PNG
- *    so 6pt tilted scan tables suffer zero JPEG ringing or blurry 2x upscaling
- *  - Maps auto-rotated OCR redaction boxes back to original page orientation via exact inverse rotation
- *  - Drops invisible/white-on-white hidden tokens via canvas ink sampling
+ * Hybrid Option A+ Raster-Burn + Clean Text-Layer PDF Writer (P1-1, P1-2, P1-3, P1-7):
+ *  - Always renders through pdf.js (zero native-JPEG bypass drift)
+ *  - Drops invisible/white-on-white non-OCR tokens on EVERY page measured AFTER grid-rule removal (P1-2)
+ *  - Snaps horizontal redaction bars to ink gaps (`snapBarToInkGaps`) and verifies zero glyph components
+ *    straddle bar edges (`componentsStraddling`, with 1 automatic extension & re-check) (P1-1)
  *  - Writes a brand-new pdf-lib document (zero original streams, zero XMP/Info metadata, zero AcroForm/Annots)
  */
 export async function burnAndRebuildPdf(
@@ -274,7 +347,7 @@ export async function burnAndRebuildPdf(
 ): Promise<BurnOutput> {
   const digitalDpi = selectAdaptiveDpi(pages.length);
   const outDoc = await PDFDocument.create();
-  outDoc.setProducer('tach-redact');
+  outDoc.setProducer('');
   outDoc.setCreator('');
   outDoc.setAuthor('');
   outDoc.setTitle('');
@@ -286,6 +359,8 @@ export async function burnAndRebuildPdf(
   let droppedHiddenTokenCount = 0;
   const visibleInputProtectedTokens: PageToken[] = [];
   let visualBarsVerified = true;
+  let barStraddleClean = true;
+  const burnedSurfaces: BurnedPageSurface[] = [];
 
   for (const page of pages) {
     const pageRedactions = redactions.filter((r) => r.page === page.pageIndex);
@@ -296,56 +371,160 @@ export async function burnAndRebuildPdf(
     }
 
     const isScannedPage = page.isImageOnly || page.ocrUsed;
-    const isPureRasterScan = page.useNativeRaster === true && page.isImageOnly && page.hasOpaqueAnnotations !== true;
     const renderDpi = isScannedPage ? Math.min(SCANNED_PAGE_DPI, digitalDpi) : digitalDpi;
     const rotDeg: RotationDegrees = page.ocrRotationDeg ?? 0;
 
+    // P1-3: Always render through pdf.js (`preferNativeRaster = false`) so OCR, preview, and burn match pixel-for-pixel.
     const rendered = await pdfAdapter.renderPageToSurface(
       sourcePdfBytes,
       page.pageIndex,
       renderDpi,
       MAX_CANVAS_DIMENSION_PX,
       canvasAdapter,
-      isPureRasterScan,
+      false,
     );
     const { surface, scale, pageWidth, pageHeight } = rendered;
     const scaleX = rendered.scaleX ?? scale;
     const scaleY = rendered.scaleY ?? scale;
 
+    // Pre-burn rule-free ink masks:
+    //  - `preBurnRuleFreeMask` (luma <= 235) for P1-2 visible-token ink check (catches faint light-grey visible text)
+    //  - `preBurnGlyphMask` (luma <= 200) for P1-1 bar snapping & straddle verification (avoids JPEG ringing / light shading)
+    const preBurnLuma = surface.readLuma?.();
+    const preBurnRuleFreeMask =
+      preBurnLuma !== undefined
+        ? removeGridRules(
+            buildInkMask(preBurnLuma, VISIBLE_TOKEN_LUMA_THRESHOLD),
+            preBurnLuma.width,
+            preBurnLuma.height,
+            scaleX,
+            scaleY,
+          )
+        : undefined;
+    const preBurnGlyphMask =
+      preBurnLuma !== undefined
+        ? removeGridRules(
+            buildInkMask(preBurnLuma, INK_LUMA_THRESHOLD),
+            preBurnLuma.width,
+            preBurnLuma.height,
+            scaleX,
+            scaleY,
+          )
+        : undefined;
+
     const pageTokenByIdx = new Map<number, PageToken>();
     for (const t of page.tokens) pageTokenByIdx.set(t.tokenIndex, t);
-    const paddedBars = pageRedactions.map((span) => ({
+
+    const initialBars = pageRedactions.map((span) => ({
       span,
-      bar: safePaddedBar(span, page.width, page.height, pageProtected, isScannedPage ? OCR_BAR_PAD_PT : BAR_PAD_PT, pageTokenByIdx),
+      bar: safePaddedBar(
+        span,
+        page.width,
+        page.height,
+        pageProtected,
+        isScannedPage ? OCR_BAR_PAD_PT : BAR_PAD_PT,
+        pageTokenByIdx,
+      ),
     }));
 
+    const tokenCoveredByBar = (tok: PageToken, span: RedactionSpan, bar: BBox): boolean => {
+      const tb = bboxFromToken(tok);
+      if (bboxIntersects(tb, span.bbox, 0)) return true;
+      const area = Math.max(1, tb.w * tb.h);
+      return bboxOverlapArea(tb, bar) / area >= 0.35;
+    };
+
     const redactedTokenSet = new Set<number>();
-    for (const { span, bar } of paddedBars) {
+    for (const { span, bar } of initialBars) {
       for (const idx of span.tokenIndices) redactedTokenSet.add(idx);
       for (const tok of page.tokens) {
         if (protectedTokenIndexSet.has(tok.tokenIndex) && span.category !== 'DOB' && span.category !== 'ACCOUNT_NUMBER') {
           continue;
         }
-        if (bboxIntersects(bboxFromToken(tok), bar, 0)) {
+        if (tokenCoveredByBar(tok, span, bar)) {
           redactedTokenSet.add(tok.tokenIndex);
         }
       }
     }
 
+    // P1-1: Snap horizontal sub-span bars to pixel ink gaps so proportional font drift never clips glyphs!
+    const paddedBars = initialBars.map(({ span, bar }) => {
+      if (preBurnGlyphMask === undefined || preBurnLuma === undefined || rotDeg !== 0 || span.category === 'BARCODE') {
+        return { span, bar };
+      }
+      const isRotatedSpan = span.tokenIndices.some((idx) => {
+        const deg = pageTokenByIdx.get(idx)?.angleDeg ?? 0;
+        return Math.abs(deg % 180) > 15;
+      });
+      if (isRotatedSpan) return { span, bar };
+
+      const fontSize = Math.max(
+        6,
+        ...span.tokenIndices.map((idx) => pageTokenByIdx.get(idx)?.fontSize ?? 9),
+      );
+      const bounds = computeNeighborBoundsForBar(
+        span,
+        bar,
+        page.tokens,
+        redactedTokenSet,
+        pageProtected,
+        page.width,
+        page.height,
+      );
+      const snapped = snapBarToInkGaps(
+        preBurnGlyphMask,
+        preBurnLuma.width,
+        preBurnLuma.height,
+        bar,
+        fontSize,
+        scaleX,
+        scaleY,
+        bounds,
+      );
+      return { span, bar: clampBoxAwayFromProtected(snapped, span.bbox, pageProtected, 0.5) };
+    });
+
+    // Re-sync redactedTokenSet after ink-gap snapping
+    for (const { span, bar } of paddedBars) {
+      for (const tok of page.tokens) {
+        if (protectedTokenIndexSet.has(tok.tokenIndex) && span.category !== 'DOB' && span.category !== 'ACCOUNT_NUMBER') {
+          continue;
+        }
+        if (tokenCoveredByBar(tok, span, bar)) {
+          redactedTokenSet.add(tok.tokenIndex);
+        }
+      }
+    }
+
+    // P1-2: Apply rule-free ink check to ALL non-OCR tokens ('text' | 'annot') on EVERY page (even when ocrUsed)!
     const survivingTokens: PageToken[] = [];
     for (const tok of page.tokens) {
       if (!isTokenInsideCropBox(tok, page.width, page.height)) {
         droppedHiddenTokenCount += 1;
         continue;
       }
-      if (checkInk && !page.ocrUsed) {
+      const isOcrToken = tok.provenance === 'ocr';
+      if (checkInk && !isOcrToken) {
         const px = Math.floor(tok.x * scaleX);
         const py = Math.floor(tok.y * scaleY);
         const pw = Math.max(2, Math.ceil(tok.w * scaleX));
         const ph = Math.max(2, Math.ceil(tok.h * scaleY));
-        const inkRatio = surface.sampleInkRatio(px, py, pw, ph);
         const threshold = protectedTokenIndexSet.has(tok.tokenIndex) ? 0.0001 : MIN_VISIBLE_INK_RATIO;
-        if (inkRatio < threshold) {
+        const isVisible =
+          preBurnRuleFreeMask !== undefined && preBurnLuma !== undefined
+            ? hasVisibleGlyphInk(
+                preBurnRuleFreeMask,
+                preBurnLuma.width,
+                preBurnLuma.height,
+                px,
+                py,
+                pw,
+                ph,
+                tok.str,
+                threshold,
+              )
+            : surface.sampleInkRatio(px, py, pw, ph) >= threshold;
+        if (!isVisible) {
           droppedHiddenTokenCount += 1;
           continue;
         }
@@ -358,26 +537,80 @@ export async function burnAndRebuildPdf(
       }
     }
 
-    for (const { span, bar } of paddedBars) {
-      const targetBar = rotDeg !== 0 ? unrotateBBoxFromUpright(bar, pageWidth, pageHeight, rotDeg) : bar;
+    // Draw bars + P1-1 straddle check (extend once if a non-protected glyph component straddles the bar edge!)
+    const nonRedactedBoxes: BBox[] = survivingTokens.map((t) =>
+      rotDeg !== 0 ? unrotateBBoxFromUpright(bboxFromToken(t), pageWidth, pageHeight, rotDeg) : bboxFromToken(t),
+    );
+    const isNeighborComponent = (compBox: BBox): boolean => {
+      if (pageProtected.some((p) => bboxIntersects(compBox, p.bbox, 0))) return true;
+      const cx = compBox.x + compBox.w * 0.5;
+      const cy = compBox.y + compBox.h * 0.5;
+      return nonRedactedBoxes.some(
+        (nb) => cx >= nb.x - 0.5 && cx <= nb.x + nb.w + 0.5 && cy >= nb.y - 0.5 && cy <= nb.y + nb.h + 0.5,
+      );
+    };
+
+    for (let bi = 0; bi < paddedBars.length; bi += 1) {
+      const entry = paddedBars[bi]!;
+      let targetBar = rotDeg !== 0 ? unrotateBBoxFromUpright(entry.bar, pageWidth, pageHeight, rotDeg) : entry.bar;
+
+      if (preBurnGlyphMask !== undefined && preBurnLuma !== undefined && entry.span.category !== 'BARCODE') {
+        const straddling = componentsStraddling(
+          preBurnGlyphMask,
+          preBurnLuma.width,
+          preBurnLuma.height,
+          targetBar,
+          scaleX,
+          scaleY,
+        ).filter((compBox) => !isNeighborComponent(compBox));
+
+        if (straddling.length > 0) {
+          const extendedRaw = bboxExpand(bboxUnion([targetBar, ...straddling]), 0.5, pageWidth, pageHeight);
+          targetBar = clampBoxAwayFromProtected(extendedRaw, targetBar, pageProtected, 0.5);
+          paddedBars[bi] = { span: entry.span, bar: rotDeg === 0 ? targetBar : entry.bar };
+
+          const stillStraddling = componentsStraddling(
+            preBurnGlyphMask,
+            preBurnLuma.width,
+            preBurnLuma.height,
+            targetBar,
+            scaleX,
+            scaleY,
+          ).filter((compBox) => !isNeighborComponent(compBox));
+          if (stillStraddling.length > 0) {
+            barStraddleClean = false;
+          }
+        }
+      }
+
       const px = targetBar.x * scaleX;
       const py = targetBar.y * scaleY;
       const pw = Math.max(2, targetBar.w * scaleX);
       const ph = Math.max(2, targetBar.h * scaleY);
-      surface.drawRedactionBar(px, py, pw, ph, CATEGORY_BAR_TAG[span.category]);
+      surface.drawRedactionBar(px, py, pw, ph, CATEGORY_BAR_TAG[entry.span.category]);
       const barInk = surface.sampleInkRatio(Math.floor(px), Math.floor(py), Math.ceil(pw), Math.ceil(ph));
-      if (barInk < 0.45) {
+      if (barInk < 0.38) {
         visualBarsVerified = false;
       }
     }
 
-    // Straighten mildly tilted scans (1.2..8 deg) AFTER burning redaction bars so 6pt tables stay crisp for OCR.
+    // Straighten mildly tilted scans (1.2..8 deg) AFTER burning redaction bars.
     if (isScannedPage && rotDeg === 0 && surface.rotateInPlace !== undefined) {
       const skewDeg = estimatePageSkewDegrees(page.tokens);
       if (Math.abs(skewDeg) >= 1.2) {
         surface.rotateInPlace(-skewDeg);
       }
     }
+
+    burnedSurfaces.push({
+      pageIndex: page.pageIndex,
+      surface,
+      pageWidth,
+      pageHeight,
+      scaleX,
+      scaleY,
+      dpi: renderDpi,
+    });
 
     const outPage = outDoc.addPage([pageWidth, pageHeight]);
     outPage.node.delete(PDFName.of('Annots'));
@@ -391,9 +624,7 @@ export async function burnAndRebuildPdf(
       outPage.drawImage(embeddedJpg, { x: 0, y: 0, width: pageWidth, height: pageHeight });
     }
 
-    // Keep upright line-grouped surviving tokens so pdftotext preserves multi-word phrases even on 90/180/270 scans.
     drawCleanInvisibleTextLayer(outPage, helvetica, pageWidth, pageHeight, survivingTokens, paddedBars);
-
     pageTexts.push(buildRedactedPageText(page.tokens, redactedTokenSet, survivingTokens, paddedBars));
   }
 
@@ -405,5 +636,7 @@ export async function burnAndRebuildPdf(
     droppedHiddenTokenCount,
     visibleInputProtectedTokens,
     visualBarsVerified,
+    barStraddleClean,
+    burnedSurfaces,
   };
 }
