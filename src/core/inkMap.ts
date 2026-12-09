@@ -93,6 +93,7 @@ export function hasVisibleGlyphInk(
   ph: number,
   tokenStr: string,
   minInkRatio: number,
+  luma?: LumaImage,
 ): boolean {
   const x0 = Math.max(0, Math.min(width - 1, Math.floor(px)));
   const y0 = Math.max(0, Math.min(height - 1, Math.floor(py)));
@@ -126,8 +127,44 @@ export function hasVisibleGlyphInk(
     }
   }
 
-  const ratio = count / (rw * rh);
+  const totalPx = rw * rh;
+  const ratio = count / totalPx;
   if (ratio < minInkRatio) return false;
+
+  // R-2 / P1-2: Local luma-contrast gate. Text hidden underneath a solid opaque dark rectangle,
+  // Square annotation, or uniform shaded cover has >= 90% mask coverage and near-zero luma spread
+  // (p98 - p2 < 40). Reverse-video white text on dark bars and dark text on shaded cells retain high spread.
+  if (luma !== undefined && ratio >= 0.9) {
+    const hist = new Int32Array(256);
+    const lumaData = luma.data;
+    const lumaW = luma.width;
+    for (let y = y0; y < y1; y += 1) {
+      const row = y * lumaW;
+      for (let x = x0; x < x1; x += 1) {
+        hist[lumaData[row + x] ?? 255] = (hist[lumaData[row + x] ?? 255] ?? 0) + 1;
+      }
+    }
+    const lowTarget = Math.max(1, Math.floor(totalPx * 0.02));
+    const highTarget = Math.max(1, Math.ceil(totalPx * 0.98));
+    let acc = 0;
+    let pLow = 0;
+    let pHigh = 255;
+    let foundLow = false;
+    for (let v = 0; v < 256; v += 1) {
+      acc += hist[v] ?? 0;
+      if (!foundLow && acc >= lowTarget) {
+        pLow = v;
+        foundLow = true;
+      }
+      if (acc >= highTarget) {
+        pHigh = v;
+        break;
+      }
+    }
+    if (pHigh - pLow < 40) {
+      return false;
+    }
+  }
 
   // For alphanumeric tokens, reject thin 1D horizontal/vertical rule remnants (e.g. white text
   // drawn directly across a black grid line so only 4-6 rows out of 39 have ink).

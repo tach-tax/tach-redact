@@ -388,9 +388,14 @@ function matchAnchorRule(
 ): { readonly rule: AnchorRule; readonly matchedPhrase: string; readonly hasInlineColon: boolean } | null {
   const norm = normLabel(segText);
   if (norm.length < 3) return null;
+  const paddedNorm = ` ${norm} `;
   for (const rule of ANCHOR_RULES) {
     for (const phrase of rule.phrases) {
-      if (norm === phrase || norm.startsWith(`${phrase} `) || norm.includes(phrase)) {
+      // R-1: Require word-boundary match so PII values containing short anchor words
+      // (e.g. "DOBSON", "DOBBS", "1234 N DOBSON RD" containing "dob") are never treated as labels.
+      const wordMatch = paddedNorm.includes(` ${phrase} `);
+      const ocrGluedMatch = ocrUsed && phrase.length >= 10 && norm.includes(phrase);
+      if (wordMatch || ocrGluedMatch) {
         // Allow up to 60 chars of slack so official IRS PAYER labels don't overflow by 1 char (P2-2).
         if (norm.length > phrase.length + 60 && !segText.includes(':')) continue;
         return { rule, matchedPhrase: phrase, hasInlineColon: segText.includes(':') };

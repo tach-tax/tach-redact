@@ -60,7 +60,8 @@
     "build": "tsc -p tsconfig.build.json",
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:browser": "vitest run test/browserWorkerParity.test.ts"
   },
   "dependencies": {
     "onnxruntime-web": "1.31.1",

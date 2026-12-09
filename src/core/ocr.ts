@@ -226,6 +226,7 @@ export async function enrichPagesWithOcr(
     let barcodeBoxes: readonly BBox[] = [];
     let handwritingRegions: readonly BBox[] = [];
 
+    let lumaUnavailable = false;
     if (pdfBytes.byteLength > 0) {
       const scanRendered = await pdfAdapter.renderPageToSurface(
         pdfBytes,
@@ -254,6 +255,9 @@ export async function enrichPagesWithOcr(
         inkOcrRegions = ink.ocrRegions;
         barcodeBoxes = ink.barcodeBoxes;
         handwritingRegions = ink.handwritingRegions;
+      } else {
+        // Q-11: Never silently skip pixel-first ink inspection when a CanvasSurface omits readLuma().
+        lumaUnavailable = true;
       }
     }
 
@@ -301,7 +305,7 @@ export async function enrichPagesWithOcr(
         glyphClusters: inkGlyphClusters,
         explainedByText,
         explainedByOcr: 0,
-        unexplained: unexplainedClusterBoxes.length + handwritingRegions.length,
+        unexplained: unexplainedClusterBoxes.length + handwritingRegions.length + (lumaUnavailable ? 1 : 0),
         ocrMeanConf: null,
         ...(handwritingRegions.length > 0 ? { unreadHandwritingRegions: handwritingRegions.length } : {}),
       };

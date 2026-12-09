@@ -1,0 +1,500 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { createRequire } from 'node:module';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { build as viteBuild } from 'vite';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
+import { NodeTesseractOcrAdapter, resolveOcrDataPath } from '../src/cli/ocrAdapter.ts';
+import { NodePdfJsAdapter } from '../src/cli/pdfjsAdapter.ts';
+import { redactPdf } from '../src/core/pipeline.ts';
+import type { RedactionReport } from '../src/core/types.ts';
+import {
+  createPartialOutlinedW2Pdf,
+  createSyntheticMultiPage1099BPdf,
+  createSyntheticW2Pdf,
+} from './helpers/syntheticPdfs.ts';
+
+const require = createRequire(import.meta.url);
+const REPO_ROOT = resolve(import.meta.dirname, '..');
+
+function findChromiumExecutable(): string {
+  const envChrome = process.env['CHROME_PATH'];
+  const candidates: string[] = [];
+  if (envChrome !== undefined && envChrome.trim().length > 0) candidates.push(envChrome.trim());
+  candidates.push(
+    join(homedir(), '.local/bin/chromium'),
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  );
+  const pwRoot = join(homedir(), '.cache/ms-playwright');
+  if (existsSync(pwRoot)) {
+    for (const entry of readdirSync(pwRoot).sort().reverse()) {
+      if (entry.startsWith('chromium-')) {
+        candidates.push(join(pwRoot, entry, 'chrome-linux64', 'chrome'));
+        candidates.push(join(pwRoot, entry, 'chrome-linux', 'chrome'));
+      }
+    }
+  }
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  throw new Error(
+    'Headless Chromium executable not found for browser/worker parity tests. Set CHROME_PATH or install Chromium.',
+  );
+}
+
+interface CdpClient {
+  send<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T>;
+  close(): Promise<void>;
+}
+
+async function connectCdp(wsUrl: string): Promise<CdpClient> {
+  const ws = new WebSocket(wsUrl);
+  await new Promise<void>((resolveOpen, rejectOpen) => {
+    ws.addEventListener('open', () => resolveOpen(), { once: true });
+    ws.addEventListener('error', (ev) => rejectOpen(new Error(`CDP WebSocket error: ${String(ev)}`)), { once: true });
+  });
+
+  let nextId = 1;
+  const pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
+
+  ws.addEventListener('message', (ev) => {
+    const raw = typeof ev.data === 'string' ? ev.data : String(ev.data);
+    const msg = JSON.parse(raw) as { id?: number; result?: unknown; error?: { message?: string } };
+    if (msg.id !== undefined) {
+      const slot = pending.get(msg.id);
+      if (slot !== undefined) {
+        pending.delete(msg.id);
+        if (msg.error !== undefined) {
+          slot.reject(new Error(msg.error.message ?? 'CDP error'));
+        } else {
+          slot.resolve(msg.result);
+        }
+      }
+    }
+  });
+
+  return {
+    send<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+      const id = nextId++;
+      return new Promise<T>((resolveCall, rejectCall) => {
+        pending.set(id, {
+          resolve: (v) => resolveCall(v as T),
+          reject: rejectCall,
+        });
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+    },
+    async close(): Promise<void> {
+      ws.close();
+    },
+  };
+}
+
+interface WorkerRunResult {
+  readonly report: RedactionReport;
+  readonly redactedText: string;
+  readonly beforePreviewBase64: string;
+  readonly afterPreviewBase64: string;
+}
+
+const HARNESS_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>tach-redact browser worker parity</title></head>
+<body>
+<script type="module">
+  const worker = new Worker('/worker.bundle.mjs', { type: 'module' });
+  let readyPromise = null;
+  let readyResolve = null;
+  let readyReject = null;
+  const pendingJobs = new Map();
+
+  worker.addEventListener('message', (ev) => {
+    const msg = ev.data;
+    if (msg.type === 'ready') {
+      readyResolve?.(msg);
+      return;
+    }
+    if (msg.type === 'result') {
+      const slot = pendingJobs.get(msg.jobId);
+      if (slot) {
+        pendingJobs.delete(msg.jobId);
+        slot.resolve(msg);
+      }
+      return;
+    }
+    if (msg.type === 'error') {
+      if (msg.jobId && pendingJobs.has(msg.jobId)) {
+        const slot = pendingJobs.get(msg.jobId);
+        pendingJobs.delete(msg.jobId);
+        slot.reject(new Error(msg.message));
+      } else {
+        readyReject?.(new Error(msg.message));
+      }
+    }
+  });
+  worker.addEventListener('error', (ev) => {
+    const err = new Error('Worker error: ' + (ev.message || String(ev)));
+    readyReject?.(err);
+    for (const slot of pendingJobs.values()) slot.reject(err);
+    pendingJobs.clear();
+  });
+
+  function b64ToBuf(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out.buffer;
+  }
+
+  function bufToB64(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  window.__initWorker = async function initWorker() {
+    readyPromise = new Promise((res, rej) => { readyResolve = res; readyReject = rej; });
+    const [wasmResp, langResp] = await Promise.all([
+      fetch('/tesseract-core-simd-lstm.wasm'),
+      fetch('/eng.traineddata'),
+    ]);
+    const tesseractWasmBytes = await wasmResp.arrayBuffer();
+    const tesseractLangBytes = await langResp.arrayBuffer();
+    worker.postMessage(
+      { type: 'init', tesseractWasmBytes, tesseractLangBytes },
+      [tesseractWasmBytes, tesseractLangBytes],
+    );
+    return await readyPromise;
+  };
+
+  window.__runWorkerRedact = async function runWorkerRedact(jobId, pdfB64, opts) {
+    const pdfBuf = b64ToBuf(pdfB64);
+    const p = new Promise((res, rej) => pendingJobs.set(jobId, { resolve: res, reject: rej }));
+    worker.postMessage(
+      {
+        type: 'redact',
+        jobId,
+        pdfBytes: pdfBuf,
+        redactEin: opts.redactEin ?? false,
+        enableNer: opts.enableNer ?? false,
+        ocrMode: opts.ocrMode ?? 'auto',
+        verifyOutputPixels: opts.verifyOutputPixels ?? true,
+      },
+      [pdfBuf],
+    );
+    const msg = await p;
+    worker.postMessage({ type: 'dispose_job', jobId });
+    return {
+      report: msg.report,
+      redactedText: msg.redactedText,
+      beforePreviewBase64: msg.beforePreviewPngs?.[0] ? bufToB64(msg.beforePreviewPngs[0]) : '',
+      afterPreviewBase64: msg.afterPreviewPngs?.[0] ? bufToB64(msg.afterPreviewPngs[0]) : '',
+    };
+  };
+
+  window.__measurePreviewInk = async function measurePreviewInk(pngB64, normBox) {
+    const buf = b64ToBuf(pngB64);
+    const bmp = await createImageBitmap(new Blob([buf], { type: 'image/png' }));
+    try {
+      const c = new OffscreenCanvas(bmp.width, bmp.height);
+      const ctx = c.getContext('2d');
+      ctx.drawImage(bmp, 0, 0);
+      const x0 = Math.max(0, Math.floor(normBox.x * bmp.width));
+      const y0 = Math.max(0, Math.floor(normBox.y * bmp.height));
+      const w = Math.max(2, Math.ceil(normBox.w * bmp.width));
+      const h = Math.max(2, Math.ceil(normBox.h * bmp.height));
+      const data = ctx.getImageData(x0, y0, Math.min(w, bmp.width - x0), Math.min(h, bmp.height - y0)).data;
+      let dark = 0;
+      const total = data.length / 4;
+      for (let i = 0; i < data.length; i += 4) {
+        const luma = (77 * data[i] + 150 * data[i + 1] + 29 * data[i + 2]) >> 8;
+        if (luma <= 200) dark++;
+      }
+      return { width: bmp.width, height: bmp.height, inkRatio: total > 0 ? dark / total : 0 };
+    } finally {
+      bmp.close();
+    }
+  };
+</script>
+</body>
+</html>`;
+
+describe('R-3 & Exit Criteria #1/#7: Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry.js)', () => {
+  let tmpDir = '';
+  let userDataDir = '';
+  let server: Server | null = null;
+  let chromeProc: ChildProcess | null = null;
+  let cdp: CdpClient | null = null;
+  let nodeCanvas: NodeCanvasAdapter;
+  let nodePdf: NodePdfJsAdapter;
+  let nodeOcr: NodeTesseractOcrAdapter;
+
+  async function evalBrowser<T>(expression: string): Promise<T> {
+    if (cdp === null) throw new Error('CDP client not connected.');
+    const res = await cdp.send<{
+      result?: { value?: T; description?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails !== undefined) {
+      throw new Error(
+        `Browser evaluation failed: ${res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? 'unknown error'}`,
+      );
+    }
+    return res.result?.value as T;
+  }
+
+  beforeAll(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'tach-redact-browser-parity-'));
+    userDataDir = join(tmpDir, 'chrome-profile');
+    const workerEntryPath = resolve(REPO_ROOT, 'dist/browser/workerEntry.js');
+    if (!existsSync(workerEntryPath)) {
+      throw new Error(`Missing built worker artifact ${workerEntryPath}. Run "npm run build" first.`);
+    }
+
+    // 1. Bundle the exact shipped dist/browser/workerEntry.js into a standalone ES module worker
+    await viteBuild({
+      configFile: false,
+      logLevel: 'silent',
+      build: {
+        outDir: tmpDir,
+        emptyOutDir: false,
+        target: 'es2022',
+        minify: false,
+        lib: {
+          entry: workerEntryPath,
+          formats: ['es'],
+          fileName: () => 'worker.bundle.mjs',
+        },
+        rollupOptions: {
+          output: { codeSplitting: false },
+        },
+      },
+    });
+
+    const coreDir = dirname(require.resolve('tesseract.js-core/package.json'));
+    const wasmBytes = readFileSync(join(coreDir, 'tesseract-core-simd-lstm.wasm'));
+    const langPath = resolveOcrDataPath();
+    if (langPath === null) {
+      throw new Error('Missing local eng.traineddata for browser worker OCR parity test.');
+    }
+    const langBytes = readFileSync(langPath);
+    const workerBundleBytes = readFileSync(join(tmpDir, 'worker.bundle.mjs'));
+
+    // 2. Serve harness HTML, worker bundle, and local Tesseract WASM/traineddata on 127.0.0.1
+    server = createServer((req, res) => {
+      if (req.url === '/' || req.url === '/index.html') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(HARNESS_HTML);
+      } else if (req.url === '/worker.bundle.mjs') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+        res.end(workerBundleBytes);
+      } else if (req.url === '/tesseract-core-simd-lstm.wasm') {
+        res.writeHead(200, { 'Content-Type': 'application/wasm' });
+        res.end(wasmBytes);
+      } else if (req.url === '/eng.traineddata') {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(langBytes);
+      } else {
+        res.writeHead(404);
+        res.end('not found');
+      }
+    });
+    await new Promise<void>((resolveListen) => server!.listen(0, '127.0.0.1', () => resolveListen()));
+    const addr = server.address();
+    if (addr === null || typeof addr === 'string') throw new Error('Failed to bind local test HTTP server.');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 3. Launch real headless Chromium with CDP
+    const chromeBin = findChromiumExecutable();
+    chromeProc = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${userDataDir}`,
+        'about:blank',
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+
+    const browserWsUrl = await new Promise<string>((resolveWs, rejectWs) => {
+      let stderrBuf = '';
+      const timer = setTimeout(() => rejectWs(new Error(`Timed out waiting for Chromium CDP: ${stderrBuf}`)), 15_000);
+      chromeProc!.stderr!.on('data', (chunk: Buffer) => {
+        stderrBuf += chunk.toString('utf8');
+        const m = /DevTools listening on (ws:\/\/\S+)/.exec(stderrBuf);
+        if (m !== null && m[1] !== undefined) {
+          clearTimeout(timer);
+          resolveWs(m[1]);
+        }
+      });
+      chromeProc!.once('exit', (code) => {
+        clearTimeout(timer);
+        rejectWs(new Error(`Chromium exited prematurely (code=${String(code)}): ${stderrBuf}`));
+      });
+    });
+
+    const portMatch = /ws:\/\/127\.0\.0\.1:(\d+)\//.exec(browserWsUrl);
+    if (portMatch === null || portMatch[1] === undefined) {
+      throw new Error(`Unexpected DevTools URL: ${browserWsUrl}`);
+    }
+    const debugPort = portMatch[1];
+    const targetResp = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+    const targets = (await targetResp.json()) as { type: string; webSocketDebuggerUrl?: string }[];
+    const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl !== undefined);
+    if (pageTarget?.webSocketDebuggerUrl === undefined) {
+      throw new Error('Could not find Chromium page target.');
+    }
+
+    cdp = await connectCdp(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.navigate', { url: `${baseUrl}/index.html` });
+
+    // Wait for page harness globals to attach
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const ready = await evalBrowser<boolean>('typeof window.__initWorker === "function"');
+      if (ready) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const initMsg = await evalBrowser<{ type: string; ocrReady: boolean }>('window.__initWorker()');
+    expect(initMsg.type).toBe('ready');
+    expect(initMsg.ocrReady).toBe(true);
+
+    nodeCanvas = await NodeCanvasAdapter.create();
+    nodePdf = new NodePdfJsAdapter();
+    nodeOcr = new NodeTesseractOcrAdapter();
+  }, 60_000);
+
+  afterAll(async () => {
+    if (nodeOcr !== undefined) await nodeOcr.dispose();
+    if (cdp !== null) await cdp.close();
+    if (chromeProc !== null && !chromeProc.killed) {
+      chromeProc.kill('SIGKILL');
+    }
+    if (server !== null) {
+      await new Promise<void>((r) => server!.close(() => r()));
+    }
+    if (tmpDir.length > 0) {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('shipped worker build renders non-embedded StandardFonts.Helvetica with real dark glyph ink (Exit Criterion #7)', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    page.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font, color: rgb(0, 0, 0) });
+    page.drawText("a Employee's social security number", { x: 40, y: 700, size: 9, font, color: rgb(0, 0, 0) });
+    page.drawText('000-00-1234', { x: 40, y: 682, size: 12, font, color: rgb(0, 0, 0) });
+    page.drawText("e Employee's name", { x: 40, y: 645, size: 9, font, color: rgb(0, 0, 0) });
+    page.drawText('JORDAN M RIVERA', { x: 40, y: 628, size: 11, font, color: rgb(0, 0, 0) });
+    page.drawText('742 EVERGREEN TERRACE', { x: 40, y: 612, size: 10, font, color: rgb(0, 0, 0) });
+    page.drawText('SEATTLE, WA 98101', { x: 40, y: 596, size: 10, font, color: rgb(0, 0, 0) });
+    page.drawText('Box 1 Wages: $94,200.00', { x: 300, y: 682, size: 11, font, color: rgb(0, 0, 0) });
+    const pdfBytes = new Uint8Array(await doc.save());
+
+    const b64 = Buffer.from(pdfBytes).toString('base64');
+    const browserRes = await evalBrowser<WorkerRunResult>(
+      `window.__runWorkerRedact("helvetica-ink", ${JSON.stringify(b64)}, { enableNer: false, ocrMode: "auto", verifyOutputPixels: true })`,
+    );
+
+    const ssnBox = browserRes.report.boxes.find((b) => b.category === 'SSN');
+    expect(ssnBox).toBeDefined();
+    expect(browserRes.beforePreviewBase64.length).toBeGreaterThan(100);
+    expect(browserRes.afterPreviewBase64.length).toBeGreaterThan(100);
+
+    // Measure actual dark glyph pixels on the worker's rendered before-preview PNG inside the Helvetica SSN box!
+    const beforeInk = await evalBrowser<{ inkRatio: number }>(
+      `window.__measurePreviewInk(${JSON.stringify(browserRes.beforePreviewBase64)}, ${JSON.stringify(ssnBox!.normalizedBBox)})`,
+    );
+    expect(beforeInk.inkRatio).toBeGreaterThan(0.05);
+
+    // And confirm the burned after-preview PNG is dark solid bar (> 0.65 ink) over the SSN!
+    const afterInk = await evalBrowser<{ inkRatio: number }>(
+      `window.__measurePreviewInk(${JSON.stringify(browserRes.afterPreviewBase64)}, ${JSON.stringify(ssnBox!.normalizedBBox)})`,
+    );
+    expect(afterInk.inkRatio).toBeGreaterThan(0.65);
+  }, 45_000);
+
+  it('produces deep-equal assurance, countsByCategory, formTypesDetected, and matching redaction boxes between real Chromium worker and Node across digital, multi-page, hidden-cover, and partial-outlined synthetics', async () => {
+    // Build a hidden-under-rectangle + P0-5 victim W-2 synthetic
+    const hiddenDoc = await PDFDocument.create();
+    const hp = hiddenDoc.addPage([612, 792]);
+    const hf = await hiddenDoc.embedFont(StandardFonts.Helvetica);
+    hp.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font: hf });
+    hp.drawText("a Employee's social security number", { x: 40, y: 700, size: 9, font: hf });
+    hp.drawText('000-00-1234', { x: 40, y: 684, size: 10, font: hf });
+    hp.drawText("e Employee's name", { x: 40, y: 650, size: 9, font: hf });
+    hp.drawText('GRANT HILL', { x: 40, y: 634, size: 10, font: hf });
+    hp.drawText('2024 S MAPLE ST', { x: 40, y: 618, size: 10, font: hf });
+    hp.drawText('SEATTLE, WA 98101', { x: 40, y: 602, size: 10, font: hf });
+    hp.drawText('Box 1 Wages: $120,000.00', { x: 300, y: 684, size: 10, font: hf });
+    hp.drawText('SECRET_UNDER_RECT', { x: 40, y: 420, size: 10, font: hf, color: rgb(0, 0, 0) });
+    hp.drawRectangle({ x: 32, y: 412, width: 170, height: 22, color: rgb(0, 0, 0) });
+
+    const cases: readonly { readonly name: string; readonly bytes: Uint8Array; readonly boxTolPt: number }[] = [
+      { name: 'digital_w2', bytes: await createSyntheticW2Pdf(), boxTolPt: 1.5 },
+      { name: 'multipage_1099b', bytes: await createSyntheticMultiPage1099BPdf(2), boxTolPt: 1.5 },
+      { name: 'p05_and_hidden_cover', bytes: new Uint8Array(await hiddenDoc.save()), boxTolPt: 1.5 },
+      { name: 'partial_outlined_fill', bytes: await createPartialOutlinedW2Pdf('fill'), boxTolPt: 4.0 },
+    ];
+
+    for (const tc of cases) {
+      const nodeRes = await redactPdf(
+        tc.bytes,
+        { pdf: nodePdf, canvas: nodeCanvas, ocr: nodeOcr },
+        { enableNer: false, ocrMode: 'auto', verifyOutputPixels: true },
+      );
+
+      const b64 = Buffer.from(tc.bytes).toString('base64');
+      const browserRes = await evalBrowser<WorkerRunResult>(
+        `window.__runWorkerRedact(${JSON.stringify(tc.name)}, ${JSON.stringify(b64)}, { enableNer: false, ocrMode: "auto", verifyOutputPixels: true })`,
+      );
+
+      expect(browserRes.report.assurance, `assurance mismatch on ${tc.name}`).toEqual(nodeRes.report.assurance);
+      expect(browserRes.report.countsByCategory, `counts mismatch on ${tc.name}`).toEqual(nodeRes.report.countsByCategory);
+      expect(browserRes.report.formTypesDetected, `forms mismatch on ${tc.name}`).toEqual(nodeRes.report.formTypesDetected);
+      expect(browserRes.report.ocrPages, `ocrPages mismatch on ${tc.name}`).toEqual(nodeRes.report.ocrPages);
+      expect(browserRes.report.selfAudit.passed, `audit mismatch on ${tc.name}`).toBe(nodeRes.report.selfAudit.passed);
+      expect(browserRes.report.boxes.length, `box count mismatch on ${tc.name}`).toBe(nodeRes.report.boxes.length);
+
+      for (let i = 0; i < nodeRes.report.boxes.length; i += 1) {
+        const nb = nodeRes.report.boxes[i]!;
+        const bb = browserRes.report.boxes[i]!;
+        expect(bb.category, `box[${i}] category mismatch on ${tc.name}`).toBe(nb.category);
+        expect(bb.page, `box[${i}] page mismatch on ${tc.name}`).toBe(nb.page);
+        expect(Math.abs(bb.bbox.x - nb.bbox.x), `box[${i}].x drift on ${tc.name}`).toBeLessThanOrEqual(tc.boxTolPt);
+        expect(Math.abs(bb.bbox.y - nb.bbox.y), `box[${i}].y drift on ${tc.name}`).toBeLessThanOrEqual(tc.boxTolPt);
+        expect(Math.abs(bb.bbox.w - nb.bbox.w), `box[${i}].w drift on ${tc.name}`).toBeLessThanOrEqual(tc.boxTolPt);
+        expect(Math.abs(bb.bbox.h - nb.bbox.h), `box[${i}].h drift on ${tc.name}`).toBeLessThanOrEqual(tc.boxTolPt);
+      }
+
+      if (tc.name === 'p05_and_hidden_cover') {
+        expect(browserRes.redactedText).not.toContain('SECRET_UNDER_RECT');
+        expect(browserRes.redactedText).not.toContain('GRANT');
+        expect(browserRes.redactedText).not.toContain('2024 S MAPLE ST');
+        expect(browserRes.redactedText).toContain('$120,000.00');
+      }
+    }
+  }, 90_000);
+});

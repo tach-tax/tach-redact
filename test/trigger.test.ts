@@ -325,6 +325,70 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     expect(outText).toContain('$115,000.00');
   });
 
+  it('R-2 / P1-2: drops text hidden underneath an opaque dark drawRectangle or solid Square annotation while preserving visible reverse-video and shaded-cell text', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    page.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font });
+    page.drawText("a Employee's social security number", { x: 40, y: 700, size: 9, font });
+    page.drawText('000-00-1234', { x: 40, y: 684, size: 10, font });
+    page.drawText("e Employee's name", { x: 40, y: 650, size: 9, font });
+    page.drawText('JORDAN M RIVERA', { x: 40, y: 634, size: 10, font });
+    page.drawText('742 EVERGREEN TERRACE', { x: 40, y: 618, size: 10, font });
+    page.drawText('SEATTLE, WA 98101', { x: 40, y: 602, size: 10, font });
+    page.drawText('Box 1 Wages: $115,000.00', { x: 300, y: 684, size: 10, font });
+
+    // 1. Text drawn underneath a solid opaque black vector rectangle (user's manual "black box")
+    page.drawText('SECRET_UNDER_RECT', { x: 40, y: 420, size: 10, font, color: rgb(0, 0, 0) });
+    page.drawRectangle({ x: 32, y: 412, width: 170, height: 22, color: rgb(0, 0, 0) });
+
+    // 2. Text drawn underneath a solid black Square annotation (/IC [0 0 0], /C [0 0 0])
+    page.drawText('SECRET_UNDER_SQUARE', { x: 40, y: 360, size: 10, font, color: rgb(0, 0, 0) });
+    const sqDict = doc.context.obj({
+      Type: PDFName.of('Annot'),
+      Subtype: PDFName.of('Square'),
+      Rect: PDFArray.withContext(doc.context),
+      C: PDFArray.withContext(doc.context),
+      IC: PDFArray.withContext(doc.context),
+    });
+    const sqRect = sqDict.get(PDFName.of('Rect')) as PDFArray;
+    sqRect.push(PDFNumber.of(32));
+    sqRect.push(PDFNumber.of(352));
+    sqRect.push(PDFNumber.of(202));
+    sqRect.push(PDFNumber.of(374));
+    const sqC = sqDict.get(PDFName.of('C')) as PDFArray;
+    sqC.push(PDFNumber.of(0));
+    sqC.push(PDFNumber.of(0));
+    sqC.push(PDFNumber.of(0));
+    const sqIc = sqDict.get(PDFName.of('IC')) as PDFArray;
+    sqIc.push(PDFNumber.of(0));
+    sqIc.push(PDFNumber.of(0));
+    sqIc.push(PDFNumber.of(0));
+    page.node.set(PDFName.of('Annots'), doc.context.obj([doc.context.register(sqDict)]));
+
+    // 3. Visible reverse-video white text on a dark header bar (MUST SURVIVE!)
+    page.drawRectangle({ x: 32, y: 292, width: 220, height: 22, color: rgb(0.08, 0.1, 0.14) });
+    page.drawText('VISIBLE_REVERSE_BANNER', { x: 40, y: 300, size: 10, font, color: rgb(1, 1, 1) });
+
+    // 4. Visible dark text on a light-grey shaded cell (MUST SURVIVE!)
+    page.drawRectangle({ x: 32, y: 242, width: 220, height: 22, color: rgb(0.86, 0.86, 0.86) });
+    page.drawText('VISIBLE_SHADED_CELL', { x: 40, y: 250, size: 10, font, color: rgb(0, 0, 0) });
+
+    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(res.redactedText).not.toContain('SECRET_UNDER_RECT');
+    expect(res.redactedText).not.toContain('SECRET_UNDER_SQUARE');
+    const outText = await extractText(res.pdfBytes);
+    expect(outText).not.toContain('SECRET_UNDER_RECT');
+    expect(outText).not.toContain('SECRET_UNDER_SQUARE');
+    expect(outText).toContain('VISIBLE_REVERSE_BANNER');
+    expect(outText).toContain('VISIBLE_SHADED_CELL');
+    expect(outText).toContain('$115,000.00');
+  });
+
   it('P1-3: full-page JPEG scan with a black filled vector cover rect over PRIVATE NOTE preserves the cover rect (no native-JPEG bypass)', async () => {
     const c = createCanvas(1200, 1550);
     const ctx = c.getContext('2d');

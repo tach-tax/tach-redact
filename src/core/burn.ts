@@ -522,6 +522,7 @@ export async function burnAndRebuildPdf(
                 ph,
                 tok.str,
                 threshold,
+                preBurnLuma,
               )
             : surface.sampleInkRatio(px, py, pw, ph) >= threshold;
         if (!isVisible) {

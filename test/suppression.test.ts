@@ -256,4 +256,70 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
     expect(outText).toContain('$125,000.00');
     expect(outText).toContain('SEATTLE, WA 98101');
   });
+
+  it('R-1: never treats PII values containing "dob" (DOBSON, ROBERT DOBSON, 1234 N DOBSON RD) as DOB anchor labels', async () => {
+    // 1. 1040 single-word Last name cell "DOBSON" + First name "ROBERT"
+    const doc1040 = await PDFDocument.create();
+    const p1040 = doc1040.addPage([612, 792]);
+    const font1040 = await doc1040.embedFont(StandardFonts.Helvetica);
+    p1040.drawText('Form 1040 U.S. Individual Income Tax Return 2025', { x: 40, y: 745, size: 12, font: font1040 });
+    p1040.drawText('Your first name and middle initial', { x: 40, y: 705, size: 8, font: font1040 });
+    p1040.drawText('ROBERT', { x: 40, y: 690, size: 10, font: font1040 });
+    p1040.drawText('Last name', { x: 240, y: 705, size: 8, font: font1040 });
+    p1040.drawText('DOBSON', { x: 240, y: 690, size: 10, font: font1040 });
+    p1040.drawText('Your social security number', { x: 420, y: 705, size: 8, font: font1040 });
+    p1040.drawText('000-00-1234', { x: 420, y: 690, size: 10, font: font1040 });
+    p1040.drawText('1a Total amount from Form(s) W-2, box 1: $110,000.00', { x: 40, y: 640, size: 10, font: font1040 });
+
+    const res1040 = await redactPdfBufferNode(new Uint8Array(await doc1040.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(res1040.report.selfAudit.passed).toBe(true);
+    const out1040 = await extractText(res1040.pdfBytes);
+    expect(out1040).not.toContain('ROBERT');
+    expect(out1040).not.toContain('DOBSON');
+    expect(out1040).not.toContain('000-00-1234');
+    expect(out1040).toContain('$110,000.00');
+
+    // 2. W-2 employee "ROBERT DOBSON" at "1234 N DOBSON RD"
+    const w2Bytes = await createP05W2Pdf('ROBERT DOBSON', '1234 N DOBSON RD');
+    const resW2 = await redactPdfBufferNode(w2Bytes, {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(resW2.report.selfAudit.passed).toBe(true);
+    const outW2 = await extractText(resW2.pdfBytes);
+    expect(outW2).not.toContain('ROBERT');
+    expect(outW2).not.toContain('DOBSON');
+    expect(outW2).not.toContain('1234');
+    expect(outW2).toContain('$148,500.00');
+
+    // 3. Digital 1099-DIV recipient at "1234 N DOBSON RD" (unanchored mailing block)
+    const doc1099 = await PDFDocument.create();
+    const p1099 = doc1099.addPage([612, 792]);
+    const font1099 = await doc1099.embedFont(StandardFonts.Helvetica);
+    p1099.drawText('Form 1099-DIV Dividends and Distributions 2025', { x: 40, y: 745, size: 12, font: font1099 });
+    p1099.drawText("PAYER'S TIN: 94-1737782   RECIPIENT'S TIN: 000-00-1234", { x: 40, y: 715, size: 10, font: font1099 });
+    p1099.drawText('SANDRA DOBBS', { x: 40, y: 680, size: 10, font: font1099 });
+    p1099.drawText('1234 N DOBSON RD', { x: 40, y: 664, size: 10, font: font1099 });
+    p1099.drawText('MESA, AZ 85202', { x: 40, y: 648, size: 10, font: font1099 });
+    p1099.drawText('1a Total ordinary dividends: $4,250.00', { x: 40, y: 600, size: 10, font: font1099 });
+
+    const res1099 = await redactPdfBufferNode(new Uint8Array(await doc1099.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(res1099.report.selfAudit.passed).toBe(true);
+    const out1099 = await extractText(res1099.pdfBytes);
+    expect(out1099).not.toContain('SANDRA');
+    expect(out1099).not.toContain('DOBBS');
+    expect(out1099).not.toContain('DOBSON');
+    expect(out1099).not.toContain('1234');
+    expect(out1099).toContain('$4,250.00');
+    expect(out1099).toContain('MESA, AZ 85202');
+  });
 });
