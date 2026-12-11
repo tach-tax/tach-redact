@@ -1,3 +1,5 @@
+import type { UprightBBox } from './geometry.ts';
+
 /**
  * Runtime-neutral domain types and adapter interfaces for Tach PDF redaction.
  * All bounding boxes use top-left origin in PDF points (1 pt = 1/72 in):
@@ -127,8 +129,8 @@ export interface PageData {
   readonly appearanceRects?: readonly BBox[];
   readonly emptyAppearanceRects?: readonly BBox[];
   readonly textWidgetRects?: readonly BBox[];
-  readonly ocrRegions?: readonly BBox[];
-  readonly barcodeBoxes?: readonly BBox[];
+  readonly ocrRegions?: readonly UprightBBox[];
+  readonly barcodeBoxes?: readonly UprightBBox[];
   readonly ocrMeanConfidence?: number;
   readonly coverage?: PageCoverage;
 }
@@ -196,12 +198,16 @@ export interface AssuranceVerdict {
   readonly reasons: readonly AssuranceReason[];
 }
 
+export type AuditVerdict = 'pass' | 'fail' | 'unverified';
+
 export interface SelfAuditResult {
   readonly passed: boolean;
+  readonly verdict: AuditVerdict;
   readonly leakedValueCount: number;
   readonly leakedBytesCount: number;
   readonly residualPatternCount: number;
   readonly residualPixelFindings?: number;
+  readonly unverifiedPixelPages?: readonly number[];
   readonly pixelVerificationRun?: boolean;
   readonly pixelReburnCount?: number;
   readonly barStraddleClean?: boolean;

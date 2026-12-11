@@ -10,6 +10,8 @@ import {
   type PDFPage,
 } from 'pdf-lib';
 import {
+  asRasterBBox,
+  asUprightBBox,
   bboxExpand,
   bboxFromToken,
   bboxIntersects,
@@ -19,6 +21,7 @@ import {
   estimatePageSkewDegrees,
   groupTokensIntoLines,
   unrotateBBoxFromUpright,
+  type RasterBBox,
 } from './geometry.ts';
 import {
   INK_LUMA_THRESHOLD,
@@ -104,19 +107,24 @@ export function toWinAnsiSafe(input: string): string {
   return out;
 }
 
-function clampBoxAwayFromProtected(
-  candidate: BBox,
-  base: BBox,
-  pageProtected: readonly ProtectedSpan[],
+function drawRasterBar(surface: CanvasSurface, bar: RasterBBox, scaleX: number, scaleY: number, label: string): boolean {
+  const [px, py, pw, ph] = [bar.x * scaleX, bar.y * scaleY, Math.max(2, bar.w * scaleX), Math.max(2, bar.h * scaleY)];
+  surface.drawRedactionBar(px, py, pw, ph, label);
+  return surface.sampleInkRatio(Math.floor(px), Math.floor(py), Math.ceil(pw), Math.ceil(ph)) >= 0.38;
+}
+
+function clampBoxAwayFromProtected<T extends BBox>(
+  candidate: T,
+  base: T,
+  protectedBoxes: readonly T[],
   clearance = 0.5,
-): BBox {
+): T {
   let x1 = candidate.x;
   let y1 = candidate.y;
   let x2 = candidate.x + candidate.w;
   let y2 = candidate.y + candidate.h;
 
-  for (const prot of pageProtected) {
-    const p = prot.bbox;
+  for (const p of protectedBoxes) {
     const px2 = p.x + p.w;
     const py2 = p.y + p.h;
     if (!(x1 < px2 && x2 > p.x && y1 < py2 && y2 > p.y)) continue;
@@ -127,7 +135,8 @@ function clampBoxAwayFromProtected(
     if (base.y + base.h <= p.y + 1) y2 = Math.min(y2, Math.max(base.y + base.h, p.y - clearance));
   }
 
-  return { x: x1, y: y1, w: Math.max(2, x2 - x1), h: Math.max(2, y2 - y1) };
+  // Preserves the input coordinate-space brand T (both candidate and protectedBoxes share T).
+  return { x: x1, y: y1, w: Math.max(2, x2 - x1), h: Math.max(2, y2 - y1) } as T;
 }
 
 export function safePaddedBar(
@@ -166,7 +175,7 @@ export function safePaddedBar(
         }
       : expanded;
 
-  return clampBoxAwayFromProtected(padded, base, pageProtected, 0.5);
+  return clampBoxAwayFromProtected(padded, base, pageProtected.map((p) => p.bbox), 0.5);
 }
 
 function computeNeighborBoundsForBar(
@@ -422,7 +431,7 @@ export async function burnAndRebuildPdf(
         page.width,
         page.height,
         pageProtected,
-        isScannedPage ? OCR_BAR_PAD_PT : BAR_PAD_PT,
+        isScannedPage || span.source === 'output_closure' ? OCR_BAR_PAD_PT : BAR_PAD_PT,
         pageTokenByIdx,
       ),
     }));
@@ -481,7 +490,7 @@ export async function burnAndRebuildPdf(
         scaleY,
         bounds,
       );
-      return { span, bar: clampBoxAwayFromProtected(snapped, span.bbox, pageProtected, 0.5) };
+      return { span, bar: clampBoxAwayFromProtected(snapped, span.bbox, pageProtected.map((p) => p.bbox), 0.5) };
     });
 
     // Re-sync redactedTokenSet after ink-gap snapping
@@ -496,9 +505,13 @@ export async function burnAndRebuildPdf(
       }
     }
 
-    // P1-2: Apply rule-free ink check to ALL non-OCR tokens ('text' | 'annot') on EVERY page (even when ocrUsed)!
+    // Keep 'annot' (/V) tokens detection-only; build output text exclusively from visible 'text'/'ocr' tokens.
     const survivingTokens: PageToken[] = [];
     for (const tok of page.tokens) {
+      if (tok.provenance === 'annot') {
+        if (!redactedTokenSet.has(tok.tokenIndex)) droppedHiddenTokenCount += 1;
+        continue;
+      }
       if (!isTokenInsideCropBox(tok, page.width, page.height)) {
         droppedHiddenTokenCount += 1;
         continue;
@@ -538,12 +551,12 @@ export async function burnAndRebuildPdf(
       }
     }
 
-    // Draw bars + P1-1 straddle check (extend once if a non-protected glyph component straddles the bar edge!)
-    const nonRedactedBoxes: BBox[] = survivingTokens.map((t) =>
-      rotDeg !== 0 ? unrotateBBoxFromUpright(bboxFromToken(t), pageWidth, pageHeight, rotDeg) : bboxFromToken(t),
-    );
-    const isNeighborComponent = (compBox: BBox): boolean => {
-      if (pageProtected.some((p) => bboxIntersects(compBox, p.bbox, 0))) return true;
+    // Draw bars + P1-1 straddle check in explicit RasterBBox space (compile-time proof against double-unrotation).
+    const toRaster = (b: BBox): RasterBBox => unrotateBBoxFromUpright(asUprightBBox(b), pageWidth, pageHeight, rotDeg);
+    const rasterProtected: readonly RasterBBox[] = pageProtected.map((p) => toRaster(p.bbox));
+    const nonRedactedBoxes: readonly RasterBBox[] = survivingTokens.map((t) => toRaster(bboxFromToken(t)));
+    const isNeighborComponent = (compBox: RasterBBox): boolean => {
+      if (rasterProtected.some((p) => bboxIntersects(compBox, p, 0))) return true;
       const cx = compBox.x + compBox.w * 0.5;
       const cy = compBox.y + compBox.h * 0.5;
       return nonRedactedBoxes.some(
@@ -553,44 +566,23 @@ export async function burnAndRebuildPdf(
 
     for (let bi = 0; bi < paddedBars.length; bi += 1) {
       const entry = paddedBars[bi]!;
-      let targetBar = rotDeg !== 0 ? unrotateBBoxFromUpright(entry.bar, pageWidth, pageHeight, rotDeg) : entry.bar;
+      let targetBar: RasterBBox = toRaster(entry.bar);
 
       if (preBurnGlyphMask !== undefined && preBurnLuma !== undefined && entry.span.category !== 'BARCODE') {
-        const straddling = componentsStraddling(
-          preBurnGlyphMask,
-          preBurnLuma.width,
-          preBurnLuma.height,
-          targetBar,
-          scaleX,
-          scaleY,
-        ).filter((compBox) => !isNeighborComponent(compBox));
-
-        if (straddling.length > 0) {
-          const extendedRaw = bboxExpand(bboxUnion([targetBar, ...straddling]), 0.5, pageWidth, pageHeight);
-          targetBar = clampBoxAwayFromProtected(extendedRaw, targetBar, pageProtected, 0.5);
+        const findStraddling = (bar: RasterBBox) =>
+          componentsStraddling(preBurnGlyphMask, preBurnLuma.width, preBurnLuma.height, bar, scaleX, scaleY)
+            .filter((compBox) => !isNeighborComponent(compBox));
+        let straddling = findStraddling(targetBar);
+        for (let attempt = 0; attempt < 2 && straddling.length > 0; attempt += 1) {
+          const extendedRaw = asRasterBBox(bboxExpand(bboxUnion([targetBar, ...straddling]), 0.5, pageWidth, pageHeight));
+          targetBar = clampBoxAwayFromProtected(extendedRaw, targetBar, rasterProtected, 0.5);
           paddedBars[bi] = { span: entry.span, bar: rotDeg === 0 ? targetBar : entry.bar };
-
-          const stillStraddling = componentsStraddling(
-            preBurnGlyphMask,
-            preBurnLuma.width,
-            preBurnLuma.height,
-            targetBar,
-            scaleX,
-            scaleY,
-          ).filter((compBox) => !isNeighborComponent(compBox));
-          if (stillStraddling.length > 0) {
-            barStraddleClean = false;
-          }
+          straddling = findStraddling(targetBar);
         }
+        if (straddling.length > 0) barStraddleClean = false;
       }
 
-      const px = targetBar.x * scaleX;
-      const py = targetBar.y * scaleY;
-      const pw = Math.max(2, targetBar.w * scaleX);
-      const ph = Math.max(2, targetBar.h * scaleY);
-      surface.drawRedactionBar(px, py, pw, ph, CATEGORY_BAR_TAG[entry.span.category]);
-      const barInk = surface.sampleInkRatio(Math.floor(px), Math.floor(py), Math.ceil(pw), Math.ceil(ph));
-      if (barInk < 0.38) {
+      if (!drawRasterBar(surface, targetBar, scaleX, scaleY, CATEGORY_BAR_TAG[entry.span.category])) {
         visualBarsVerified = false;
       }
     }

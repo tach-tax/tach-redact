@@ -136,6 +136,23 @@ const STREET_DIRECTIONAL_RE = /^(?:N|S|E|W|NE|NW|SE|SW)$/i;
 const STREET_ORDINAL_RE = /^\d{1,3}(?:st|nd|rd|th)$/i;
 const PO_OR_UNIT_PREFIX_RE = /^(?:box|apt\.?|apartment|unit|ste\.?|suite|fl\.?|floor|bldg\.?|building|rm\.?|room|lot|#)$/i;
 
+/** ISO 6166 Mod-10 Luhn verifier for 12-character ISINs. */
+export function isValidIsin(raw: string): boolean {
+  const s = raw.trim().toUpperCase();
+  if (!ISIN_RE.test(s)) return false;
+  let digits = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s.charCodeAt(i);
+    digits += ch >= 65 && ch <= 90 ? String(ch - 55) : s[i]!;
+  }
+  let sum = 0;
+  for (let i = digits.length - 1, alt = false; i >= 0; i -= 1, alt = !alt) {
+    const v = (digits.charCodeAt(i) - 48) * (alt ? 2 : 1);
+    sum += v > 9 ? v - 9 : v;
+  }
+  return sum % 10 === 0;
+}
+
 /** Standard Mod-10 CUSIP check-digit verifier (ANSI X9.6). */
 export function isValidCusip(raw: string): boolean {
   const s = raw.trim().toUpperCase();
@@ -443,7 +460,9 @@ function classifySingleTokenProtection(
   if (PERCENT_RE.test(raw)) return { kind: 'PERCENTAGE', tier: 'HARD' };
   if (DATE_NUMERIC_RE.test(clean) || upper === 'VARIOUS') return { kind: 'TRADE_DATE', tier: 'HARD' };
   if (DECIMAL_QTY_RE.test(clean)) return { kind: 'SHARE_COUNT', tier: 'HARD' };
-  if (ISIN_RE.test(upper)) return { kind: 'ISIN', tier: 'HARD' };
+  if (ISIN_RE.test(upper) && isValidIsin(upper)) {
+    return { kind: 'ISIN', tier: lineLower.includes('isin') || isTabularLine ? 'HARD' : 'CONTEXTUAL' };
+  }
   if (tok.widgetCategory !== 'SSN' && tok.widgetCategory !== 'COMB9' && CUSIP_SHAPE_RE.test(upper)) {
     if (isValidCusip(upper)) return { kind: 'CUSIP', tier: 'HARD' };
     if (lineLower.includes('cusip') || isTabularLine) return { kind: 'CUSIP', tier: 'CONTEXTUAL' };
@@ -616,7 +635,7 @@ function getTier(prot: ProtectedSpan): ProtectionTier {
   if (
     prot.kind === 'DOLLAR' ||
     prot.kind === 'PERCENTAGE' ||
-    prot.kind === 'ISIN' ||
+    (prot.kind === 'ISIN' && isValidIsin(prot.label)) ||
     prot.kind === 'TRADE_DATE' ||
     (prot.kind === 'CUSIP' && isValidCusip(prot.label))
   ) {
@@ -658,7 +677,7 @@ function isAllowedProtectedOverride(candidate: RedactionSpan, prot: ProtectedSpa
   if (
     candidate.category === 'ACCOUNT_NUMBER' &&
     (candidate.source === 'spatial' || candidate.anchorLabel !== undefined) &&
-    (prot.kind === 'SHARE_COUNT' || prot.kind === 'CUSIP')
+    (prot.kind === 'SHARE_COUNT' || prot.kind === 'CUSIP' || prot.kind === 'ISIN')
   ) {
     return true;
   }
@@ -689,11 +708,17 @@ function isProtectedFromCandidate(candidate: RedactionSpan, prot: ProtectedSpan)
  *  - Bare-ZIP drop after trimming applies ONLY when the bare-ZIP run immediately followed a
  *    protected `US_STATE` token (never dropping 5-digit house numbers like `12345 S MAPLE ST`).
  */
+export interface ProtectionFilterResult {
+  readonly accepted: RedactionSpan[];
+  readonly rejectedCount: number;
+  readonly accounting: { readonly found: number; readonly burned: number; readonly rejected: number; readonly unverified: number };
+}
+
 export function enforceZeroCorruption(
   candidates: readonly RedactionSpan[],
   protectedSpans: readonly ProtectedSpan[],
   pageTokensByPage: ReadonlyMap<number, readonly PageToken[]>,
-): { readonly accepted: RedactionSpan[]; readonly rejectedCount: number } {
+): ProtectionFilterResult {
   const protectedByPage = new Map<number, ProtectedSpan[]>();
   for (const p of protectedSpans) {
     const arr = protectedByPage.get(p.page) ?? [];
@@ -702,7 +727,9 @@ export function enforceZeroCorruption(
   }
 
   const accepted: RedactionSpan[] = [];
-  let rejectedCount = 0;
+  let burned = 0;
+  let rejected = 0;
+  let unverified = 0;
 
   for (const cand of candidates) {
     const pageProt = protectedByPage.get(cand.page) ?? [];
@@ -724,10 +751,8 @@ export function enforceZeroCorruption(
     if (!overlapsProtectedToken) {
       // P0-5 #3: Box-only overlap NEVER rejects an identifier; accept it (bar padding clamps in burn.ts).
       // Record review flag only if the candidate's own base box physically overlaps a HARD protected box.
-      const baseOverlapsHard = hardActiveProt.some((p) => bboxIntersects(cand.bbox, p.bbox, 0));
-      if (baseOverlapsHard) {
-        rejectedCount += 1;
-      }
+      if (hardActiveProt.some((p) => bboxIntersects(cand.bbox, p.bbox, 0))) unverified += 1;
+      else burned += 1;
       accepted.push(cand);
       continue;
     }
@@ -737,8 +762,6 @@ export function enforceZeroCorruption(
       const tokenByIdx = new Map<number, PageToken>();
       for (const t of pageTokens) tokenByIdx.set(t.tokenIndex, t);
 
-      // Partition cand.tokenIndices into contiguous runs around blocked tokens, tracking whether
-      // each run immediately followed a protected US_STATE token.
       const runs: { readonly tokens: PageToken[]; readonly precededByState: boolean }[] = [];
       let curRun: PageToken[] = [];
       let precededByState = false;
@@ -753,38 +776,37 @@ export function enforceZeroCorruption(
           continue;
         }
         const tok = tokenByIdx.get(idx);
-        if (tok !== undefined) {
-          curRun.push(tok);
-        }
+        if (tok !== undefined) curRun.push(tok);
       }
-      if (curRun.length > 0) {
-        runs.push({ tokens: curRun, precededByState });
-      }
+      if (curRun.length > 0) runs.push({ tokens: curRun, precededByState });
 
       let emitted = 0;
       for (const r of runs) {
         const runVal = r.tokens.map((t) => t.str).join(' ').trim();
-        // P0-5 #6: Only drop a trailing bare 5-digit ZIP when it immediately follows a protected US_STATE token!
-        if (cand.category === 'STREET_ADDRESS' && r.precededByState && BARE_ZIP_RE.test(runVal)) {
-          continue;
-        }
-        const runBox = bboxUnion(r.tokens.map(bboxFromToken));
+        if (cand.category === 'STREET_ADDRESS' && r.precededByState && BARE_ZIP_RE.test(runVal)) continue;
         accepted.push({
           ...cand,
           id: runs.length === 1 ? cand.id : `${cand.id}_s${emitted}`,
-          bbox: runBox,
+          bbox: bboxUnion(r.tokens.map(bboxFromToken)),
           tokenIndices: r.tokens.map((t) => t.tokenIndex),
           value: runVal,
         });
         emitted += 1;
       }
-      if (emitted > 0) continue;
+      if (emitted > 0) {
+        burned += 1;
+        continue;
+      }
     }
 
-    rejectedCount += 1;
+    rejected += 1;
   }
 
-  return { accepted, rejectedCount };
+  const found = candidates.length;
+  if (found !== burned + rejected + unverified) {
+    throw new Error(`Protection conservation violated: ${found} !== ${burned}+${rejected}+${unverified}`);
+  }
+  return { accepted, rejectedCount: rejected + unverified, accounting: { found, burned, rejected, unverified } };
 }
 
 export { hasLegalEntitySuffix, isAmbiguousBrandPhrase };

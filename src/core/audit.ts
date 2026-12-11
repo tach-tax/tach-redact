@@ -13,6 +13,7 @@ import { detectPatternSpans, normalizeForPatternDetection } from './patterns.ts'
 import { isTaxFormBoilerplate } from './protect.ts';
 import { detectSpatialSpans } from './spatial.ts';
 import type {
+  AuditVerdict,
   OcrAdapter,
   OcrWordBox,
   PageData,
@@ -33,6 +34,9 @@ const BAR_PLACEHOLDER_RE = /^\[?(?:REDACTED:)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
 }
+
+const AUDIT_PATTERN_CATS = new Set(['SSN', 'ITIN', 'EMAIL', 'DOB', 'ACCOUNT_NUMBER']);
+const AUDIT_SPATIAL_CATS = new Set(['SSN', 'ITIN', 'ACCOUNT_NUMBER']);
 
 function containsRedactedValue(haystackLower: string, rawLower: string): boolean {
   if (rawLower.length >= 4) return haystackLower.includes(rawLower);
@@ -244,6 +248,7 @@ async function inspectPdfStructure(
 export interface OutputPixelVerificationResult {
   readonly findings: readonly RedactionSpan[];
   readonly issues: readonly string[];
+  readonly unverifiedPages: readonly number[];
 }
 
 /**
@@ -261,6 +266,7 @@ export async function verifyOutputPixels(
 ): Promise<OutputPixelVerificationResult> {
   const findings: RedactionSpan[] = [];
   const issues: string[] = [];
+  const unverifiedPages: number[] = [];
   let counter = 0;
 
   const redactedValues: string[] = [];
@@ -318,7 +324,13 @@ export async function verifyOutputPixels(
       });
     }
 
-    if (tokens.length === 0) continue;
+    if (tokens.length === 0) {
+      if (bp.surface.sampleInkRatio(0, 0, bp.surface.width, bp.surface.height) >= 0.001) {
+        unverifiedPages.push(bp.pageIndex);
+        issues.push(`Output pixel OCR returned 0 readable tokens on non-blank page ${bp.pageIndex + 1}; verification inconclusive.`);
+      }
+      continue;
+    }
 
     const ocrPage: PageData = {
       pageIndex: bp.pageIndex,
@@ -345,24 +357,14 @@ export async function verifyOutputPixels(
       issues.push(reason);
     };
 
-    // 1. Deterministic pattern check on burned output pixels (catches missed SSNs/ITINs/emails/DOBs/shifted fonts!)
-    const patSpans = detectPatternSpans(ocrPage, { redactEin });
-    for (const p of patSpans) {
-      if (
-        p.category === 'SSN' ||
-        p.category === 'ITIN' ||
-        p.category === 'EMAIL' ||
-        p.category === 'DOB' ||
-        (redactEin && p.category === 'EIN')
-      ) {
+    // 1. Deterministic pattern & spatial checks on burned output pixels (incl. ACCOUNT_NUMBER)
+    for (const p of detectPatternSpans(ocrPage, { redactEin })) {
+      if (AUDIT_PATTERN_CATS.has(p.category) || (redactEin && p.category === 'EIN')) {
         pushFinding(p, `Output pixel OCR detected surviving ${p.category} on page ${bp.pageIndex + 1}.`);
       }
     }
-
-    // 2. Spatial anchor check on burned output pixels (catches missed SSN/ITIN/recipient name/street!)
-    const spaSpans = detectSpatialSpans(ocrPage, { redactEin });
-    for (const s of spaSpans) {
-      if (s.category === 'SSN' || s.category === 'ITIN') {
+    for (const s of detectSpatialSpans(ocrPage, { redactEin })) {
+      if (AUDIT_SPATIAL_CATS.has(s.category)) {
         pushFinding(s, `Output pixel OCR detected surviving spatial ${s.category} on page ${bp.pageIndex + 1}.`);
       }
     }
@@ -389,7 +391,7 @@ export async function verifyOutputPixels(
     }
   }
 
-  return { findings, issues };
+  return { findings, issues, unverifiedPages };
 }
 
 export interface SelfAuditOptions {
@@ -400,6 +402,7 @@ export interface SelfAuditOptions {
   readonly pixelVerificationRun?: boolean;
   readonly pixelReburnCount?: number;
   readonly pixelIssues?: readonly string[];
+  readonly unverifiedPixelPages?: readonly number[];
 }
 
 /**
@@ -430,6 +433,7 @@ export async function runSelfAudit(
   const residualPixelFindings = opts.residualPixelFindings ?? 0;
   const pixelVerificationRun = opts.pixelVerificationRun ?? false;
   const pixelReburnCount = opts.pixelReburnCount ?? 0;
+  const unverifiedPixelPages = opts.unverifiedPixelPages ?? [];
 
   const outPages = await pdfAdapter.extractPages(outputPdfBytes);
   const fullOutText = outPages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
@@ -474,16 +478,14 @@ export async function runSelfAudit(
 
   let residualPatternCount = 0;
   for (const page of outPages) {
-    const residual = detectPatternSpans(page, { redactEin });
-    for (const r of residual) {
-      if (r.category === 'SSN' || r.category === 'ITIN' || r.category === 'EMAIL' || r.category === 'DOB') {
+    for (const r of detectPatternSpans(page, { redactEin })) {
+      if (AUDIT_PATTERN_CATS.has(r.category)) {
         residualPatternCount += 1;
         issues.push(`Residual ${r.category} pattern detected in rebuilt text layer on page ${page.pageIndex + 1}.`);
       }
     }
-    const spatialResidual = detectSpatialSpans(page, { redactEin });
-    for (const sr of spatialResidual) {
-      if (sr.category === 'SSN' || sr.category === 'ITIN') {
+    for (const sr of detectSpatialSpans(page, { redactEin })) {
+      if (AUDIT_SPATIAL_CATS.has(sr.category)) {
         residualPatternCount += 1;
         issues.push(`Residual spatial ${sr.category} detected in rebuilt text layer on page ${page.pageIndex + 1}.`);
       }
@@ -528,12 +530,20 @@ export async function runSelfAudit(
     barStraddleClean &&
     unscannedPageCount === 0;
 
+  const verdict: AuditVerdict = !passed
+    ? 'fail'
+    : !pixelVerificationRun || unverifiedPixelPages.length > 0
+      ? 'unverified'
+      : 'pass';
+
   return {
     passed,
+    verdict,
     leakedValueCount,
     leakedBytesCount,
     residualPatternCount,
     residualPixelFindings,
+    ...(unverifiedPixelPages.length > 0 ? { unverifiedPixelPages } : {}),
     pixelVerificationRun,
     pixelReburnCount,
     barStraddleClean,

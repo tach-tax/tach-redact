@@ -78,42 +78,27 @@ function round4(n: number): number {
   return Math.round(n * 10_000) / 10_000;
 }
 
-/**
- * Maps an upright bounding box (obtained after rotating a source image clockwise by `rotCw` degrees)
- * back to the original unrotated `(origW, origH)` coordinate space.
- */
-export function unrotateBBoxFromUpright(
-  box: BBox,
-  origW: number,
-  origH: number,
-  rotCw: RotationDegrees,
-): BBox {
-  if (rotCw === 0) return box;
-  if (rotCw === 90) {
-    // Forward 90 CW: (ox, oy) -> (ux = origH - oy, uy = ox)
-    return {
-      x: Math.max(0, box.y),
-      y: Math.max(0, origH - (box.x + box.w)),
-      w: box.h,
-      h: box.w,
-    };
-  }
-  if (rotCw === 180) {
-    // Forward 180: (ox, oy) -> (ux = origW - ox, uy = origH - oy)
-    return {
-      x: Math.max(0, origW - (box.x + box.w)),
-      y: Math.max(0, origH - (box.y + box.h)),
-      w: box.w,
-      h: box.h,
-    };
-  }
-  // Forward 270 CW (90 CCW): (ox, oy) -> (ux = oy, uy = origW - ox)
-  return {
-    x: Math.max(0, origW - (box.y + box.h)),
-    y: Math.max(0, box.x),
-    w: box.h,
-    h: box.w,
-  };
+declare const UPRIGHT_BBOX: unique symbol;
+declare const RASTER_BBOX: unique symbol;
+export type UprightBBox = BBox & { readonly [UPRIGHT_BBOX]: true };
+export type RasterBBox = BBox & { readonly [RASTER_BBOX]: true };
+export const asUprightBBox = (box: BBox): UprightBBox => box as UprightBBox; // upright-space boundary brand
+export const asRasterBBox = (box: BBox): RasterBBox => box as RasterBBox; // raster-space boundary brand
+
+/** Maps an unrotated raster box `(origW, origH)` into upright coords after `rotCw` clockwise rotation. */
+export function rotateBBoxToUpright(box: RasterBBox, origW: number, origH: number, rotCw: RotationDegrees): UprightBBox {
+  if (rotCw === 0) return asUprightBBox(box);
+  if (rotCw === 90) return asUprightBBox({ x: Math.max(0, origH - (box.y + box.h)), y: Math.max(0, box.x), w: box.h, h: box.w });
+  if (rotCw === 180) return asUprightBBox({ x: Math.max(0, origW - (box.x + box.w)), y: Math.max(0, origH - (box.y + box.h)), w: box.w, h: box.h });
+  return asUprightBBox({ x: Math.max(0, box.y), y: Math.max(0, origW - (box.x + box.w)), w: box.h, h: box.w });
+}
+
+/** Maps an upright box (after `rotCw` clockwise rotation) back to unrotated `(origW, origH)` raster space. */
+export function unrotateBBoxFromUpright(box: UprightBBox, origW: number, origH: number, rotCw: RotationDegrees): RasterBBox {
+  if (rotCw === 0) return asRasterBBox(box);
+  if (rotCw === 90) return asRasterBBox({ x: Math.max(0, box.y), y: Math.max(0, origH - (box.x + box.w)), w: box.h, h: box.w });
+  if (rotCw === 180) return asRasterBBox({ x: Math.max(0, origW - (box.x + box.w)), y: Math.max(0, origH - (box.y + box.h)), w: box.w, h: box.h });
+  return asRasterBBox({ x: Math.max(0, origW - (box.y + box.h)), y: Math.max(0, box.x), w: box.h, h: box.w });
 }
 
 /** Oriented text-run basis in top-left viewport coordinates for exact 4-corner rotated word boxes (P1-1). */

@@ -812,11 +812,13 @@ function resolveAnchorValue(
       const compactDigits = confNorm.replace(/\D/g, '');
 
       if (rule.category === 'SSN') {
-        // P1-5: Any TIN/SSN shape under a recipient-side TIN anchor is redacted (including 2-7 EIN shape, masked, comb 9-digit, confusables).
+        // P1-5: Recipient-side TIN anchors accept 2-7 EIN shape too, but W-2 `employee_ssn` must never grab Box b Employer EIN.
+        const allowEinShape = rule.id !== 'employee_ssn';
         const isTinShape =
-          /(?:\d{3}[-.\s]\d{2}[-.\s]\d{4}|\d{2}-\d{7}|\b\d{9}\b|X{3}[-.\s]?X{2}|X{5,}\d{1,4})/i.test(norm) ||
-          /(?:\d{3}[-.\s]\d{2}[-.\s]\d{4}|\d{2}-\d{7})/.test(confNorm) ||
-          compactDigits.length === 9 ||
+          /(?:\d{3}[-.\s]\d{2}[-.\s]\d{4}|\b\d{9}\b|X{3}[-.\s]?X{2}|X{5,}\d{1,4})/i.test(norm) ||
+          /\d{3}[-.\s]\d{2}[-.\s]\d{4}/.test(confNorm) ||
+          (allowEinShape && (/\d{2}-\d{7}/.test(norm) || /\d{2}-\d{7}/.test(confNorm))) ||
+          (compactDigits.length === 9 && (allowEinShape || !/^\d{2}-\d{7}$/.test(norm.trim()))) ||
           (ocrUsed && /\b\d{2}[-.\s]\d{2}[-.\s]\d{4}\b/.test(confNorm));
         if (isTinShape) {
           addSpatialSpan(out, counter, anchor.page, 'SSN', c.tokens, 0.97, rule.id);

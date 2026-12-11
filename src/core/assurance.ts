@@ -209,6 +209,14 @@ export function computeAssurance(report: AssuranceInput | RedactionReport): Assu
       'review',
       'Post-burn output pixel OCR verification was skipped.',
     );
+  } else if ((audit.unverifiedPixelPages?.length ?? 0) > 0 || audit.verdict === 'unverified') {
+    addReason(
+      reasons,
+      'UNREAD_REGIONS',
+      'review',
+      'Post-burn output pixel OCR returned no readable tokens on one or more non-blank pages; verification is inconclusive.',
+      audit.unverifiedPixelPages,
+    );
   }
 
   if ((audit.pixelReburnCount ?? 0) > 0) {

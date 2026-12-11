@@ -211,15 +211,16 @@ export async function redactPdf(
 
   const prePropClean = enforceZeroCorruption(rawCandidates, allProtected, pageTokensByPage);
   const propagated = propagateDocumentWide(pages, prePropClean.accepted);
+  const postPropClean = enforceZeroCorruption([...propagated, ...(options.manualBoxes ?? [])], allProtected, pageTokensByPage);
 
-  const combined: RedactionSpan[] = [
-    ...prePropClean.accepted,
-    ...propagated,
-    ...(options.manualBoxes ?? []),
-  ];
-
-  const finalFiltered = enforceZeroCorruption(combined, allProtected, pageTokensByPage);
-  let finalSpans = deduplicateSpans(finalFiltered.accepted);
+  // Conservation across both protection passes: found === burned + rejected + unverified
+  const acc1 = prePropClean.accounting;
+  const acc2 = postPropClean.accounting;
+  if (acc1.found + acc2.found !== acc1.burned + acc2.burned + acc1.rejected + acc2.rejected + acc1.unverified + acc2.unverified) {
+    throw new Error('Redaction candidate conservation violated across protection passes.');
+  }
+  const rejectedProtectedCount = prePropClean.rejectedCount + postPropClean.rejectedCount;
+  let finalSpans = deduplicateSpans([...prePropClean.accepted, ...postPropClean.accepted]);
 
   let burned = await burnAndRebuildPdf(
     sourcePdfBytes,
@@ -236,10 +237,13 @@ export async function redactPdf(
   let pixelReburnCount = 0;
   let residualPixelFindings = 0;
   let pixelIssues: readonly string[] = [];
+  let unverifiedPixelPages: readonly number[] = [];
 
   if (shouldVerifyPixels && adapters.ocr !== undefined) {
     pixelVerificationRun = true;
     const firstClosure = await verifyOutputPixels(burned.burnedSurfaces, finalSpans, redactEin, adapters.ocr);
+    unverifiedPixelPages = firstClosure.unverifiedPages;
+    pixelIssues = firstClosure.issues;
     if (firstClosure.findings.length > 0) {
       // Automatically re-burn ONCE with the newly caught output-pixel spans, then verify again.
       pixelReburnCount = 1;
@@ -256,6 +260,7 @@ export async function redactPdf(
       const secondClosure = await verifyOutputPixels(burned.burnedSurfaces, finalSpans, redactEin, adapters.ocr);
       residualPixelFindings = secondClosure.findings.length;
       pixelIssues = secondClosure.issues;
+      unverifiedPixelPages = secondClosure.unverifiedPages;
     }
   }
 
@@ -273,6 +278,7 @@ export async function redactPdf(
       pixelVerificationRun,
       pixelReburnCount,
       pixelIssues,
+      unverifiedPixelPages,
     },
   );
 
@@ -302,7 +308,7 @@ export async function redactPdf(
     totalRedactions,
     imageOnlyUnscannedPages: ocrOutcome.imageOnlyUnscannedPages,
     nerStatus,
-    rejectedProtectedCount: finalFiltered.rejectedCount,
+    rejectedProtectedCount,
     coverage,
     selfAudit,
     hasXfa,
@@ -320,7 +326,7 @@ export async function redactPdf(
     totalRedactions,
     boxes: toPublicBoxes(finalSpans, pages),
     protectedTokenCount: allProtected.length,
-    rejectedProtectedCount: finalFiltered.rejectedCount,
+    rejectedProtectedCount,
     droppedHiddenTokenCount: burned.droppedHiddenTokenCount,
     coverage,
     selfAudit,

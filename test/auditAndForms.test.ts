@@ -392,7 +392,10 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const res = await redactPdf(pdfBytes, { pdf: pdfAdapter, canvas }, { enableNer: false, ocrMode: "never", redactEin: false });
 
     expect(res.report.countsByCategory.SSN).toBe(0);
-    expect(res.redactedText).toContain("123456789");
+    // AcroForm /V is detection-only (never echoed into rebuilt text);
+    // verify the unnamed 9-box comb EIN field at y≈158 was not redacted or barred.
+    expect(res.report.boxes.some((b) => b.bbox.y >= 150)).toBe(false);
+    expect(res.redactedText).not.toContain("123456789");
   });
 
   it('V4-01: garbled ToUnicode text layer uses OCR tokens as primary and retains SSN at identical bbox', async () => {

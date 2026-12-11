@@ -23,6 +23,8 @@ export {
   type BurnedPageSurface,
 } from './burn.ts';
 export {
+  asRasterBBox,
+  asUprightBBox,
   bboxExpand,
   bboxFromToken,
   bboxIntersects,
@@ -34,11 +36,14 @@ export {
   estimatePageSkewDegrees,
   groupTokensIntoLines,
   normalizeBBox,
+  rotateBBoxToUpright,
   splitRawTextItemsToWordTokens,
   unrotateBBoxFromUpright,
   type OrientedRunBasis,
+  type RasterBBox,
   type RawTextItem,
   type TextLine,
+  type UprightBBox,
 } from './geometry.ts';
 export {
   BAR_FILL_COLOR,
@@ -110,7 +115,9 @@ export {
   isFinancialInstitutionText,
   isTaxFormBoilerplate,
   isValidCusip,
+  isValidIsin,
   normalizePhrase,
+  type ProtectionFilterResult,
 } from './protect.ts';
 export {
   collectIssuerOwnedTokenIndices,
@@ -130,6 +137,7 @@ export {
   type AssuranceReason,
   type AssuranceReasonCode,
   type AssuranceVerdict,
+  type AuditVerdict,
   type BBox,
   type CanvasAdapter,
   type CanvasSurface,

@@ -41,6 +41,7 @@ function baseCounts(overrides: Partial<Record<RedactionCategory, number>> = {}):
 function cleanAudit(overrides: Partial<SelfAuditResult> = {}): SelfAuditResult {
   return {
     passed: true,
+    verdict: 'pass',
     leakedValueCount: 0,
     leakedBytesCount: 0,
     residualPatternCount: 0,

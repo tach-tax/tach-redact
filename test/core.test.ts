@@ -1,7 +1,14 @@
 import { bboxExpand, bboxUnion } from '../src/core/geometry.ts';
 import { describe, expect, it } from 'vitest';
 import { NodeOnnxNerAdapter, resolveModelPaths } from '../src/cli/onnxAdapter.ts';
-import { estimatePageSkewDegrees, splitRawTextItemsToWordTokens, unrotateBBoxFromUpright } from '../src/core/geometry.ts';
+import {
+  asRasterBBox,
+  asUprightBBox,
+  estimatePageSkewDegrees,
+  rotateBBoxToUpright,
+  splitRawTextItemsToWordTokens,
+  unrotateBBoxFromUpright,
+} from '../src/core/geometry.ts';
 import { detectNerSpans, titleCaseAllCapsLinePreserveLength } from '../src/core/ner.ts';
 import { detectPatternSpans, isValidAbaRouting } from '../src/core/patterns.ts';
 import { expandTiltedOcrNames, propagateDocumentWide, recoverNamesAboveStreetAddresses, recoverStreetAddressesBelowNames } from '../src/core/propagate.ts';
@@ -228,17 +235,24 @@ describe('spatial.ts + propagate.ts + geometry.ts (RC-1, RC-2, RC-3, RC-5)', () 
   it('maps rotated upright bboxes back to original page coordinates cleanly for 0/90/180/270 deg (RC-3)', () => {
     const origW = 612;
     const origH = 792;
-    const b0 = unrotateBBoxFromUpright({ x: 50, y: 100, w: 120, h: 14 }, origW, origH, 0);
+    const sample = asUprightBBox({ x: 50, y: 100, w: 120, h: 14 });
+    const b0 = unrotateBBoxFromUpright(sample, origW, origH, 0);
     expect(b0).toEqual({ x: 50, y: 100, w: 120, h: 14 });
 
-    const b180 = unrotateBBoxFromUpright({ x: 50, y: 100, w: 120, h: 14 }, origW, origH, 180);
+    const b180 = unrotateBBoxFromUpright(sample, origW, origH, 180);
     expect(b180).toEqual({ x: origW - 170, y: origH - 114, w: 120, h: 14 });
 
-    const b90 = unrotateBBoxFromUpright({ x: 50, y: 100, w: 120, h: 14 }, origW, origH, 90);
+    const b90 = unrotateBBoxFromUpright(sample, origW, origH, 90);
     expect(b90).toEqual({ x: 100, y: origH - 170, w: 14, h: 120 });
 
-    const b270 = unrotateBBoxFromUpright({ x: 50, y: 100, w: 120, h: 14 }, origW, origH, 270);
+    const b270 = unrotateBBoxFromUpright(sample, origW, origH, 270);
     expect(b270).toEqual({ x: origW - 114, y: 50, w: 14, h: 120 });
+
+    // Roundtrip: RasterBBox -> UprightBBox -> RasterBBox is exact identity for all 4 orientations.
+    const raw = asRasterBBox({ x: 42, y: 672, w: 90, h: 60 });
+    for (const deg of [0, 90, 180, 270] as const) {
+      expect(unrotateBBoxFromUpright(rotateBBoxToUpright(raw, origW, origH, deg), origW, origH, deg)).toEqual(raw);
+    }
   });
 });
 

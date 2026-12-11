@@ -1,4 +1,4 @@
-import { bboxFromToken, bboxIntersects } from './geometry.ts';
+import { asRasterBBox, bboxFromToken, bboxIntersects, rotateBBoxToUpright, type RasterBBox } from './geometry.ts';
 import {
   INK_SCAN_DPI,
   INK_SCAN_MAX_DIM_PX,
@@ -97,6 +97,70 @@ function boxInsideAnyRegion(box: BBox, regions: readonly BBox[], margin = 4): bo
       cy >= r.y - margin &&
       cy <= r.y + r.h + margin,
   );
+}
+
+function clusterHasOcrWord(cluster: BBox, ocrTokens: readonly PageToken[]): boolean {
+  return ocrTokens.some((t) => bboxIntersects(bboxFromToken(t), cluster, 4) && /[A-Za-z0-9]/.test(t.str));
+}
+
+function mergeVisibleAndOcrTokens(
+  existingTokens: readonly PageToken[],
+  ocrTokens: readonly PageToken[],
+  textWidgetRects: readonly BBox[],
+  ocrRegions?: readonly BBox[],
+): { readonly tokens: PageToken[]; readonly charCount: number } {
+  const keptText: { readonly tok: PageToken; readonly box: BBox; readonly norm: string }[] = [];
+  const keptAnnot: { readonly tok: PageToken; readonly box: BBox; readonly norm: string }[] = [];
+  for (const t of existingTokens) {
+    if (isUntrustedToken(t)) continue;
+    const entry = { tok: t, box: bboxFromToken(t), norm: normAlphaNum(t.str) };
+    if (t.provenance === 'annot') keptAnnot.push(entry);
+    else keptText.push(entry);
+  }
+  const replacedAnnot = new Set<number>();
+  const admittedOcr: PageToken[] = [];
+  for (const ot of ocrTokens) {
+    const oBox = bboxFromToken(ot);
+    if (ocrRegions !== undefined && !boxInsideAnyRegion(oBox, ocrRegions, 6)) continue;
+    const oNorm = normAlphaNum(ot.str);
+    const dupText = keptText.some((e) => {
+      if (ocrRegions === undefined) {
+        if (!(oBox.y < e.box.y + e.box.h + 3 && oBox.y + oBox.h + 3 > e.box.y)) return false;
+      }
+      if (bboxIntersects(oBox, e.box, 3)) {
+        if (oNorm.length === 0 || e.norm === oNorm) return true;
+        return oNorm.length >= 3 && e.norm.length >= 3 && (e.norm.includes(oNorm) || oNorm.includes(e.norm));
+      }
+      if (ocrRegions === undefined && oNorm.length > 0 && e.norm === oNorm) {
+        const xPad = Math.max(18, Math.min(36, oBox.w + 14));
+        return oBox.x < e.box.x + e.box.w + xPad && oBox.x + oBox.w + xPad > e.box.x;
+      }
+      return false;
+    });
+    if (dupText) continue;
+    const annotIdx = keptAnnot.findIndex((a) => bboxIntersects(oBox, a.box, 3) && a.norm === oNorm && oNorm.length > 0);
+    const matchedAnnot = annotIdx >= 0 ? keptAnnot[annotIdx]!.tok : undefined;
+    if (annotIdx >= 0) replacedAnnot.add(annotIdx);
+    const parentWidget =
+      matchedAnnot?.widgetRect ??
+      textWidgetRects.find((ar) => bboxIntersects(oBox, ar, 2) && ar.h <= Math.max(oBox.h * 2.8, 26));
+    admittedOcr.push({
+      ...ot,
+      ...(parentWidget !== undefined ? { widgetRect: parentWidget } : {}),
+      ...(matchedAnnot?.widgetCategory !== undefined ? { widgetCategory: matchedAnnot.widgetCategory } : {}),
+    });
+  }
+  const merged = [
+    ...keptText.map((e) => e.tok),
+    ...keptAnnot.filter((_, i) => !replacedAnnot.has(i)).map((e) => e.tok),
+    ...admittedOcr,
+  ];
+  let charCount = 0;
+  const tokens = merged.map((t, tokenIndex) => {
+    charCount += t.str.length;
+    return { ...t, tokenIndex };
+  });
+  return { tokens, charCount };
 }
 
 function normAlphaNum(s: string): string {
@@ -221,10 +285,10 @@ export async function enrichPagesWithOcr(
     // Step 1: Pixel-first unexplained-ink scan at 144 DPI (skip only if pdfBytes is empty stub)
     let inkGlyphClusters = trustedTextTokens.length > 0 ? Math.max(1, Math.ceil(trustedTextTokens.length / 4)) : 0;
     let explainedByText = inkGlyphClusters;
-    let unexplainedClusterBoxes: readonly BBox[] = [];
-    let inkOcrRegions: readonly BBox[] = [];
-    let barcodeBoxes: readonly BBox[] = [];
-    let handwritingRegions: readonly BBox[] = [];
+    let unexplainedClusterBoxes: readonly RasterBBox[] = [];
+    let inkOcrRegions: readonly RasterBBox[] = [];
+    let barcodeBoxes: readonly RasterBBox[] = [];
+    let handwritingRegions: readonly RasterBBox[] = [];
 
     let lumaUnavailable = false;
     if (pdfBytes.byteLength > 0) {
@@ -268,7 +332,7 @@ export async function enrichPagesWithOcr(
       ...(page.emptyAppearanceRects ?? []),
       ...(ocrMode !== 'never' ? (page.appearanceRects ?? []) : []),
     ];
-    const ocrRegions = mergeOcrRegions(rawRegionBoxes, page.width, page.height, 4, 10);
+    const ocrRegions = mergeOcrRegions(rawRegionBoxes, page.width, page.height, 4, 10).map(asRasterBBox);
 
     const hasPagePreSignal =
       page.rawCharCount < OCR_AUTO_MIN_CHARS ||
@@ -309,11 +373,8 @@ export async function enrichPagesWithOcr(
         ocrMeanConf: null,
         ...(handwritingRegions.length > 0 ? { unreadHandwritingRegions: handwritingRegions.length } : {}),
       };
-      enriched.push({
-        ...page,
-        ...(barcodeBoxes.length > 0 ? { barcodeBoxes } : {}),
-        coverage,
-      });
+      const uprightBarcodes0 = barcodeBoxes.map((bb) => rotateBBoxToUpright(bb, page.width, page.height, 0));
+      enriched.push({ ...page, ...(uprightBarcodes0.length > 0 ? { barcodeBoxes: uprightBarcodes0 } : {}), coverage });
       continue;
     }
 
@@ -332,11 +393,12 @@ export async function enrichPagesWithOcr(
         ocrMeanConf: null,
         ...(handwritingRegions.length > 0 ? { unreadHandwritingRegions: handwritingRegions.length } : {}),
       };
+      const uprightBarcodes0 = barcodeBoxes.map((bb) => rotateBBoxToUpright(bb, page.width, page.height, 0));
       enriched.push({
         ...page,
         isImageOnly: trustedTextTokens.length < 2,
         ocrUsed: false,
-        ...(barcodeBoxes.length > 0 ? { barcodeBoxes } : {}),
+        ...(uprightBarcodes0.length > 0 ? { barcodeBoxes: uprightBarcodes0 } : {}),
         coverage,
       });
       continue;
@@ -382,74 +444,23 @@ export async function enrichPagesWithOcr(
       );
 
       const allRegionWords: OcrWordBox[] = [];
-      let explainedByOcr = 0;
-      let unreadRegionCount = handwritingRegions.length;
-
       for (const rr of regionResults) {
-        if (rr.words.length > 0) {
-          explainedByOcr += 1;
-          for (const w of rr.words) allRegionWords.push(w);
-        } else {
-          // If this region came from an unexplained glyph cluster (not an empty widget box), mark unread
-          const regBox = ocrRegions[rr.regionIndex];
-          if (regBox !== undefined && unexplainedClusterBoxes.some((u) => bboxIntersects(u, regBox, 4))) {
-            unreadRegionCount += 1;
-          }
-        }
+        for (const w of rr.words) allRegionWords.push(w);
       }
 
       const ptScaleX = rendered.pageWidth / Math.max(1, rendered.surface.width);
       const ptScaleY = rendered.pageHeight / Math.max(1, rendered.surface.height);
       const converted = ocrWordsToPageTokens(allRegionWords, page.pageIndex, ptScaleX, ptScaleY);
+      const unreadClusters = unexplainedClusterBoxes.filter((uc) => !clusterHasOcrWord(uc, converted.tokens));
+      const explainedByOcr = Math.max(0, unexplainedClusterBoxes.length - unreadClusters.length);
+      const unreadRegionCount = unreadClusters.length + handwritingRegions.length;
 
-      // Keep all trusted text tokens and non-untrusted annot tokens; replace untrusted tokens with OCR;
-      // admit OCR tokens ONLY inside `ocrRegions`, deduplicating against matching /V annot tokens while
-      // keeping BOTH when /AP OCR disagrees with /V (P0-2).
-      const tokens: PageToken[] = [];
-      let tokenIndex = 0;
-      let charCount = 0;
-      const keptExisting: { readonly box: BBox; readonly norm: string; readonly provenance: string }[] = [];
-
-      for (const existing of page.tokens) {
-        if (isUntrustedToken(existing)) continue;
-        tokens.push({ ...existing, tokenIndex });
-        keptExisting.push({
-          box: bboxFromToken(existing),
-          norm: normAlphaNum(existing.str),
-          provenance: existing.provenance ?? 'text',
-        });
-        tokenIndex += 1;
-        charCount += existing.str.length;
-      }
-
-      for (const ot of converted.tokens) {
-        const oBox = bboxFromToken(ot);
-        if (!boxInsideAnyRegion(oBox, ocrRegions, 6)) continue;
-        const oNorm = normAlphaNum(ot.str);
-        const dup = keptExisting.some((e) => {
-          if (!bboxIntersects(oBox, e.box, 3)) return false;
-          if (oNorm.length === 0) return true;
-          if (e.norm === oNorm) return true;
-          // For trusted text-layer tokens, avoid duplicating overlapping substring fragments.
-          // For annot tokens, ONLY deduplicate when text matches (keeps both on /AP vs /V mismatch!).
-          if (e.provenance === 'text') {
-            return oNorm.length >= 3 && e.norm.length >= 3 && (e.norm.includes(oNorm) || oNorm.includes(e.norm));
-          }
-          return false;
-        });
-        if (dup) continue;
-        // If this OCR token sits inside a single-field Tx text widget rect, inherit that widgetRect so bars cover the full field
-        const parentWidget = (page.textWidgetRects ?? []).find(
-          (ar) => bboxIntersects(oBox, ar, 2) && ar.h <= Math.max(oBox.h * 2.8, 26),
-        );
-        tokens.push({
-          ...ot,
-          tokenIndex,
-          ...(parentWidget !== undefined ? { widgetRect: parentWidget } : {}),
-        });
-        tokenIndex += 1;
-        charCount += ot.str.length;
-      }
+      const { tokens, charCount } = mergeVisibleAndOcrTokens(
+        page.tokens,
+        converted.tokens,
+        page.textWidgetRects ?? [],
+        ocrRegions,
+      );
 
       const ocrMeanConf = converted.tokens.length > 0 ? converted.meanConf : null;
       const coverage: PageCoverage = {
@@ -464,6 +475,7 @@ export async function enrichPagesWithOcr(
       };
 
       ocrPages.push(page.pageIndex);
+      const toUpright0 = (b: RasterBBox) => rotateBBoxToUpright(b, rendered.pageWidth, rendered.pageHeight, 0);
       enriched.push({
         ...page,
         width: rendered.pageWidth,
@@ -473,8 +485,8 @@ export async function enrichPagesWithOcr(
         isImageOnly: false,
         ocrUsed: true,
         ocrRotationDeg: 0,
-        ocrRegions,
-        ...(barcodeBoxes.length > 0 ? { barcodeBoxes } : {}),
+        ocrRegions: ocrRegions.map(toUpright0),
+        ...(barcodeBoxes.length > 0 ? { barcodeBoxes: barcodeBoxes.map(toUpright0) } : {}),
         ...(ocrMeanConf !== null ? { ocrMeanConfidence: ocrMeanConf } : {}),
         coverage,
       });
@@ -497,65 +509,15 @@ export async function enrichPagesWithOcr(
       converted.tokens.length === 0 ||
       (converted.charCount < 10 && converted.meanConf < OCR_MIN_CONFIDENCE_LOW_WORDS);
 
-    const tokens: PageToken[] = [];
-    let tokenIndex = 0;
-    let charCount = 0;
     const majorityUntrusted =
       untrustedTokens.length > 0 && untrustedTokens.length / Math.max(1, page.tokens.length) >= 0.25;
-
-    if (rotDeg === 0 && page.tokens.length > 0 && !majorityUntrusted) {
-      const existingEntries: { readonly box: BBox; readonly norm: string; readonly provenance: string }[] = [];
-      for (const existing of page.tokens) {
-        if (isUntrustedToken(existing)) continue;
-        tokens.push({ ...existing, tokenIndex });
-        existingEntries.push({
-          box: bboxFromToken(existing),
-          norm: normAlphaNum(existing.str),
-          provenance: existing.provenance ?? 'text',
-        });
-        tokenIndex += 1;
-        charCount += existing.str.length;
-      }
-
-      for (const ot of converted.tokens) {
-        const oBox = bboxFromToken(ot);
-        const oNorm = normAlphaNum(ot.str);
-        const overlapsSameText = existingEntries.some((e) => {
-          const sameLineY = oBox.y < e.box.y + e.box.h + 3 && oBox.y + oBox.h + 3 > e.box.y;
-          if (!sameLineY) return false;
-          if (bboxIntersects(oBox, e.box, 3)) {
-            if (oNorm.length === 0) return true;
-            if (e.norm === oNorm) return true;
-            if (e.provenance === 'text') {
-              return oNorm.length >= 3 && e.norm.length >= 3 && (e.norm.includes(oNorm) || oNorm.includes(e.norm));
-            }
-            return false;
-          }
-          if (oNorm.length > 0 && e.norm === oNorm && e.provenance === 'text') {
-            const xPad = Math.max(18, Math.min(36, oBox.w + 14));
-            return oBox.x < e.box.x + e.box.w + xPad && oBox.x + oBox.w + xPad > e.box.x;
-          }
-          return false;
-        });
-        if (overlapsSameText) continue;
-        const parentWidget = (page.textWidgetRects ?? []).find(
-          (ar) => bboxIntersects(oBox, ar, 2) && ar.h <= Math.max(oBox.h * 2.8, 26),
-        );
-        tokens.push({
-          ...ot,
-          tokenIndex,
-          ...(parentWidget !== undefined ? { widgetRect: parentWidget } : {}),
-        });
-        tokenIndex += 1;
-        charCount += ot.str.length;
-      }
-    } else {
-      for (const ot of converted.tokens) {
-        tokens.push({ ...ot, tokenIndex });
-        tokenIndex += 1;
-        charCount += ot.str.length;
-      }
-    }
+    const { tokens, charCount } =
+      rotDeg === 0 && page.tokens.length > 0 && !majorityUntrusted
+        ? mergeVisibleAndOcrTokens(page.tokens, converted.tokens, page.textWidgetRects ?? [])
+        : {
+            tokens: converted.tokens.map((ot, tokenIndex) => ({ ...ot, tokenIndex })),
+            charCount: converted.charCount,
+          };
 
     if (ocrFailedOrBlank) {
       imageOnlyUnscannedPages.push(page.pageIndex);
@@ -564,8 +526,15 @@ export async function enrichPagesWithOcr(
       );
     }
 
+    // Map all raster-space ink regions once into upright coordinates before comparing against OCR tokens or storing on PageData.
+    const toUpright = (b: RasterBBox) => rotateBBoxToUpright(b, rendered.pageWidth, rendered.pageHeight, rotDeg);
+    const uprightBarcodes = barcodeBoxes.map(toUpright);
+    const uprightHandwriting = handwritingRegions.map(toUpright);
+    const uprightClusters = unexplainedClusterBoxes.map(toUpright);
+    const uprightOcrRegions = ocrRegions.map(toUpright);
+
     // Exclude any candidate barcode or handwriting box that full-page OCR actually read as text!
-    const filteredBarcodes = barcodeBoxes.filter((bb) => {
+    const filteredBarcodes = uprightBarcodes.filter((bb) => {
       const wordsInside = converted.tokens.filter((t) => {
         const cx = t.x + t.w * 0.5;
         const cy = t.y + t.h * 0.5;
@@ -573,7 +542,7 @@ export async function enrichPagesWithOcr(
       });
       return wordsInside.length < 2;
     });
-    const unreadHandwriting = handwritingRegions.filter((hr) => {
+    const unreadHandwriting = uprightHandwriting.filter((hr) => {
       const wordsInside = converted.tokens.filter((t) => {
         const cx = t.x + t.w * 0.5;
         const cy = t.y + t.h * 0.5;
@@ -582,14 +551,19 @@ export async function enrichPagesWithOcr(
       return wordsInside.length === 0;
     });
 
-    const explainedByOcr = ocrFailedOrBlank ? 0 : Math.max(unexplainedClusterBoxes.length, converted.tokens.length > 0 ? 1 : 0);
+    const unreadClusters = ocrFailedOrBlank
+      ? uprightClusters
+      : uprightClusters.filter((uc) => !clusterHasOcrWord(uc, converted.tokens));
+    const explainedByOcr = ocrFailedOrBlank
+      ? 0
+      : Math.max(uprightClusters.length - unreadClusters.length, converted.tokens.length > 0 ? 1 : 0);
     const coverage: PageCoverage = {
       pageIndex: page.pageIndex,
       basis: trustedTextTokens.length > 0 && !majorityUntrusted ? 'text+ocr' : 'ocr',
       glyphClusters: Math.max(inkGlyphClusters, explainedByText + explainedByOcr),
       explainedByText: majorityUntrusted ? 0 : explainedByText,
       explainedByOcr,
-      unexplained: (ocrFailedOrBlank ? Math.max(1, unexplainedClusterBoxes.length) : 0) + unreadHandwriting.length,
+      unexplained: (ocrFailedOrBlank ? Math.max(1, uprightClusters.length) : unreadClusters.length) + unreadHandwriting.length,
       ocrMeanConf: converted.tokens.length > 0 ? Math.round(converted.meanConf * 10) / 10 : 0,
       ...(unreadHandwriting.length > 0 ? { unreadHandwritingRegions: unreadHandwriting.length } : {}),
     };
@@ -604,7 +578,7 @@ export async function enrichPagesWithOcr(
       isImageOnly: isPureRasterScan,
       ocrUsed: true,
       ocrRotationDeg: rotDeg,
-      ...(ocrRegions.length > 0 ? { ocrRegions } : {}),
+      ...(uprightOcrRegions.length > 0 ? { ocrRegions: uprightOcrRegions } : {}),
       ...(filteredBarcodes.length > 0 ? { barcodeBoxes: filteredBarcodes } : {}),
       ocrMeanConfidence: converted.meanConf,
       coverage,

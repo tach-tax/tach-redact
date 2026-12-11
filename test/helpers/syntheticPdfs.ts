@@ -471,3 +471,94 @@ export async function createSyntheticGridLinesW2Pdf(): Promise<Uint8Array> {
 
   return doc.save();
 }
+
+/**
+ * Generates a realistic dense landscape 3-up miniature W-2 (ADP/Workday/Gusto style:
+ * Federal Filing Copy | State Filing Copy | City/Local Filing Copy side-by-side on 792x612)
+ * with 6pt-7pt text inside tight 0.5pt (1-2px) black box-grid hairline borders and synthetic 000 SSN.
+ */
+export async function createSyntheticThreeUpW2Pdf(): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([792, 612]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+
+  const copies = [
+    { x0: 18, title: 'Copy B - Federal Filing Copy' },
+    { x0: 274, title: 'Copy 2 - State Filing Copy' },
+    { x0: 530, title: 'Copy 2 - City/Local Filing Copy' },
+  ] as const;
+
+  const colW = 244;
+  const drawText = (text: string, x: number, yFromTop: number, size = 6.5, isBold = false): void => {
+    page.drawText(text, { x, y: 612 - yFromTop, size, font: isBold ? bold : font, color: rgb(0, 0, 0) });
+  };
+  const drawBox = (x: number, yFromTop: number, w: number, h: number): void => {
+    page.drawRectangle({
+      x,
+      y: 612 - yFromTop - h,
+      width: w,
+      height: h,
+      borderColor: rgb(0, 0, 0),
+      borderWidth: 0.5,
+    });
+  };
+
+  for (const copy of copies) {
+    const x = copy.x0;
+    drawBox(x, 24, colW, 310);
+    drawText(`Form W-2 Wage and Tax Statement 2025 (${copy.title})`, x + 4, 34, 6.5, true);
+
+    drawBox(x, 42, 114, 16);
+    drawText("a Employee's social security number", x + 2, 48, 5);
+    drawText('000-00-1234', x + 3, 56, 7, true);
+
+    drawBox(x + 114, 42, 130, 16);
+    drawText('1 Wages, tips, other comp.', x + 116, 48, 5);
+    drawText('$185,400.00', x + 118, 56, 7, true);
+
+    drawBox(x, 58, 114, 16);
+    drawText('b Employer ID number (EIN)', x + 2, 64, 5);
+    drawText('12-3456789', x + 3, 72, 6.5);
+
+    drawBox(x + 114, 58, 130, 16);
+    drawText('2 Federal income tax withheld', x + 116, 64, 5);
+    drawText('$38,210.50', x + 118, 72, 6.5);
+
+    drawBox(x, 74, colW, 34);
+    drawText("c Employer's name, address, and ZIP code", x + 2, 81, 5);
+    drawText('ACME CLOUD SYSTEMS INC', x + 3, 90, 6.5);
+    drawText('100 MARKET STREET', x + 3, 98, 6.5);
+    drawText('SAN FRANCISCO, CA 94105', x + 3, 105, 6.5);
+
+    drawBox(x, 108, 148, 15);
+    drawText("e Employee's name", x + 2, 114, 5);
+    drawText('ALEXANDER J VANCE', x + 3, 121, 6.5, true);
+
+    drawBox(x + 148, 108, 96, 15);
+    drawText('12a Code D', x + 150, 114, 5);
+    drawText('$23,000.00', x + 150, 121, 6.5);
+
+    drawBox(x, 123, 148, 24);
+    drawText('742 EVERGREEN TERRACE', x + 3, 132, 6.5);
+    drawText('SAN FRANCISCO, CA 94105', x + 3, 142, 6.5);
+
+    drawBox(x + 148, 123, 96, 24);
+    drawText('14 Other', x + 150, 130, 5);
+    drawText('CASDI $1,601.60', x + 150, 140, 6.5);
+
+    drawBox(x, 147, 56, 16);
+    drawText('15 State', x + 2, 153, 5);
+    drawText('CA', x + 3, 161, 6.5, true);
+
+    drawBox(x + 56, 147, 92, 16);
+    drawText('16 State wages', x + 58, 153, 5);
+    drawText('$185,400.00', x + 58, 161, 6.5);
+
+    drawBox(x + 148, 147, 96, 16);
+    drawText('17 State tax', x + 150, 153, 5);
+    drawText('$14,890.00', x + 150, 161, 6.5);
+  }
+
+  return doc.save();
+}

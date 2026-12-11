@@ -1,3 +1,4 @@
+import { asRasterBBox, type RasterBBox } from './geometry.ts';
 import type { BBox, LumaImage } from './types.ts';
 
 /** Unified bar colors and pixel ink thresholds shared by Node CLI and Browser Web Worker (P1-9). */
@@ -22,10 +23,10 @@ export interface InkComponent {
 export interface InkAnalysisResult {
   readonly glyphClusters: number;
   readonly explainedByText: number;
-  readonly unexplainedClusters: readonly BBox[];
-  readonly ocrRegions: readonly BBox[];
-  readonly barcodeBoxes: readonly BBox[];
-  readonly handwritingRegions: readonly BBox[];
+  readonly unexplainedClusters: readonly RasterBBox[];
+  readonly ocrRegions: readonly RasterBBox[];
+  readonly barcodeBoxes: readonly RasterBBox[];
+  readonly handwritingRegions: readonly RasterBBox[];
 }
 
 /**
@@ -816,10 +817,10 @@ export function findUnexplainedGlyphClusters(
   return {
     glyphClusters,
     explainedByText,
-    unexplainedClusters,
-    ocrRegions,
-    barcodeBoxes,
-    handwritingRegions,
+    unexplainedClusters: unexplainedClusters.map(asRasterBBox),
+    ocrRegions: ocrRegions.map(asRasterBBox),
+    barcodeBoxes: barcodeBoxes.map(asRasterBBox),
+    handwritingRegions: handwritingRegions.map(asRasterBBox),
   };
 }
 
@@ -935,19 +936,72 @@ export function snapBarToInkGaps(
   };
 }
 
+/** True if component `c` consists (>= 85%) of straight 1-2px H/V box-grid hairline borders (incl. L/T corners). */
+function isHairlineBorderComponent(
+  mask: Uint8Array, width: number, height: number, c: InkComponent, barH: number, scaleX: number, scaleY: number,
+): boolean {
+  const minRun = Math.max(10, Math.round(4 * Math.min(scaleX, scaleY)));
+  if (c.height <= 2 && c.width >= Math.max(minRun, c.height * 3)) return true;
+  if (c.width <= 2 && c.height >= Math.max(minRun, c.width * 4) && c.height > barH * 1.05) return true;
+  if (c.width < minRun && c.height < minRun) return false;
+  const { width: rw, height: rh, minX, minY } = c;
+  const onRule = new Uint8Array(rw * rh);
+  const thickAt = (gx: number, gy: number, horiz: boolean): number => {
+    let t = 1;
+    for (const dir of [-1, 1] as const) {
+      for (let d = 1; d <= 2; d += 1) {
+        const nx = horiz ? gx : gx + dir * d;
+        const ny = horiz ? gy + dir * d : gy;
+        if (nx < 0 || nx >= width || ny < 0 || ny >= height || mask[ny * width + nx] === 0) break;
+        t += 1;
+      }
+    }
+    return t;
+  };
+  for (let ly = 0; ly < rh; ly += 1) {
+    for (let lx = 0; lx < rw; ) {
+      if (mask[(minY + ly) * width + minX + lx] === 0) { lx += 1; continue; }
+      const s = lx;
+      while (lx < rw && mask[(minY + ly) * width + minX + lx] === 1) lx += 1;
+      if (lx - s < minRun) continue;
+      let thin = 0;
+      for (let x = s; x < lx; x += 1) if (thickAt(minX + x, minY + ly, true) <= 2) thin += 1;
+      if (thin / (lx - s) >= 0.7) onRule.fill(1, ly * rw + s, ly * rw + lx);
+    }
+  }
+  for (let lx = 0; lx < rw; lx += 1) {
+    for (let ly = 0; ly < rh; ) {
+      if (mask[(minY + ly) * width + minX + lx] === 0) { ly += 1; continue; }
+      const s = ly;
+      while (ly < rh && mask[(minY + ly) * width + minX + lx] === 1) ly += 1;
+      if (ly - s < minRun) continue;
+      let thin = 0;
+      for (let y = s; y < ly; y += 1) if (thickAt(minX + lx, minY + y, false) <= 2) thin += 1;
+      if (thin / (ly - s) >= 0.7) for (let y = s; y < ly; y += 1) onRule[y * rw + lx] = 1;
+    }
+  }
+  let inkPx = 0, rulePx = 0;
+  for (let ly = 0; ly < rh; ly += 1) {
+    for (let lx = 0; lx < rw; lx += 1) {
+      if (mask[(minY + ly) * width + minX + lx] === 1) { inkPx += 1; if (onRule[ly * rw + lx] === 1) rulePx += 1; }
+    }
+  }
+  return inkPx > 0 && rulePx / inkPx >= 0.85;
+}
+
 /**
  * Checks whether any non-rule ink component on the pre-burn rule-free mask straddles a redaction bar's edge
  * (i.e. intersects the bar AND extends outside it by > 1 px) (P1-1).
- * Returns the straddling component boxes in PDF points so burn can extend once and re-check.
+ * Ignores straight 1-2px box-grid hairline borders so dense 3-up/4-up forms do not false-block.
  */
 export function componentsStraddling(
   preBurnRuleFreeMask: Uint8Array,
   width: number,
   height: number,
-  barPt: BBox,
+  barPt: RasterBBox,
   scaleX: number,
   scaleY: number,
-): BBox[] {
+): RasterBBox[] {
   const bx0 = Math.max(0, Math.floor(barPt.x * scaleX));
   const by0 = Math.max(0, Math.floor(barPt.y * scaleY));
   const bx1 = Math.min(width, Math.ceil((barPt.x + barPt.w) * scaleX));
@@ -962,17 +1016,18 @@ export function componentsStraddling(
   const roiY1 = Math.min(height, by1 + padY);
 
   const comps = findConnectedComponents(preBurnRuleFreeMask, width, height, roiX0, roiY0, roiX1, roiY1);
-  const straddling: BBox[] = [];
+  const straddling: RasterBBox[] = [];
   const edgeTol = Math.max(1, Math.round(0.5 * Math.min(scaleX, scaleY)));
 
   for (const c of comps) {
-    // Ignore tiny speckles and large non-glyph border artifacts
+    // Ignore tiny speckles, large non-glyph border artifacts, and straight 1-2px box-grid hairlines
     if (c.area < 4) continue;
     const wPt = c.width / scaleX;
     const hPt = c.height / scaleY;
     if (wPt > 45 || hPt > 45) continue;
     if (wPt > 4 * hPt && c.fillRatio > 0.85) continue;
     if (hPt > 4 * wPt && c.fillRatio > 0.85) continue;
+    if (isHairlineBorderComponent(preBurnRuleFreeMask, width, height, c, by1 - by0, scaleX, scaleY)) continue;
 
     // Must actually overlap the bar interior along the bar's reading axis (not a 1px vertical graze
     // from an adjacent label line above or City/State/ZIP line below!)
@@ -992,12 +1047,14 @@ export function componentsStraddling(
       : c.minY < by0 - edgeTol || c.maxY >= by1 + edgeTol;
     if (!extendsOutside) continue;
 
-    straddling.push({
-      x: c.minX / scaleX,
-      y: c.minY / scaleY,
-      w: c.width / scaleX,
-      h: c.height / scaleY,
-    });
+    straddling.push(
+      asRasterBBox({
+        x: c.minX / scaleX,
+        y: c.minY / scaleY,
+        w: c.width / scaleX,
+        h: c.height / scaleY,
+      }),
+    );
   }
 
   return straddling;
