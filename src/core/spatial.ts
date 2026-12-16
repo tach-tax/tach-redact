@@ -738,16 +738,16 @@ export function looksLikePersonName(text: string, isRecipientAnchored = false, a
 }
 
 function isValidSingleWordName(text: string, isRecipientAnchored: boolean): boolean {
-  const cleaned = text.trim().replace(/^[,.:;]+|[,.:;]+$/g, '');
+  const raw = text.trim();
+  // A field label ending in ':' or '#' (e.g. "SSN:", "DOB:", "Name:") is never a person's name.
+  if (/[:#]$/.test(raw)) return false;
+  const cleaned = raw.replace(/^[,.:;]+|[,.:;]+$/g, '');
   if (!/^[\p{L}][\p{L}'-]{1,35}$/u.test(cleaned)) return false;
   if (isCorporateEntityText(cleaned, true)) return false;
   if (!isRecipientAnchored && isTaxFormBoilerplate(cleaned)) return false;
-  // Even when recipient-anchored, reject pure form-label words (including OCR-joined "Lastname"/"Firstname")
-  if (
-    /^(?:first|last|name|firstname|lastname|middle|middleinitial|initial|none|n\/a|see|instructions|box|line|page|form|total|spouse|dependent|taxpayer|employee|recipient|social|security|number|address|street|city|state|zip|wages|refund|income|occupation|signature)$/i.test(
-      cleaned,
-    )
-  ) {
+  // Reject ONLY unmistakable non-surname form artifacts (OCR-joined headings & tax ID acronyms),
+  // NEVER real surnames like Street, Page, State, City, Box, Line, First, Last, See, or Total!
+  if (/^(?:firstname|lastname|middleinitial|name|initial|none|n\/a|instructions|ssn|itin|tin|ein|dob)$/i.test(cleaned)) {
     return false;
   }
   return true;

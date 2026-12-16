@@ -7,7 +7,7 @@ import {
   decodePDFRawStream,
 } from 'pdf-lib';
 import type { BurnedPageSurface } from './burn.ts';
-import { bboxFromToken, groupTokensIntoLines } from './geometry.ts';
+import { bboxFromToken, bboxOverlapArea, groupTokensIntoLines } from './geometry.ts';
 import { sanitizeOcrWords } from './ocrText.ts';
 import { detectPatternSpans, normalizeForPatternDetection } from './patterns.ts';
 import { isTaxFormBoilerplate, isValidCusip, isValidIsin } from './protect.ts';
@@ -439,11 +439,55 @@ export async function verifyOutputPixels(
       const y = Math.max(0, w.y0 * scaleToPtY);
       const width = Math.max(2, (w.x1 - w.x0) * scaleToPtX);
       const height = Math.max(6, (w.y1 - w.y0) * scaleToPtY);
+      const tokBox = { x, y, w: width, h: height };
+      const tokArea = Math.max(1, width * height);
       const cx = x + width * 0.5;
       const cy = y + height * 0.5;
+      // Require substantial bounding-box containment inside opacity-verified burned bar(s)
+      // (>= 80% area, OR >= 75% horizontal width overlap with center inside a bar and >= 55% vertical
+      // overlap, accounting for Tesseract PSM 11 vertical box slack around solid black bars) so a
+      // protruding token (e.g. a 60pt name centered on a 10pt bar edge) is NEVER suppressed.
+      let coveredArea = 0;
+      const hIntervals: [number, number][] = [];
+      let maxVFrac = 0;
+      let centerInBar = false;
+      if (pageBars !== undefined) {
+        for (const b of pageBars) {
+          const inter = bboxOverlapArea(tokBox, b);
+          if (inter <= 0) continue;
+          coveredArea += inter;
+          const vOv = Math.min(y + height, b.y + b.h) - Math.max(y, b.y);
+          if (vOv > 0) {
+            const vFrac = Math.max(vOv / Math.max(1, height), vOv / Math.max(1, b.h));
+            if (vFrac > maxVFrac) maxVFrac = vFrac;
+            if (vOv / Math.max(1, Math.min(height, b.h)) >= 0.5) {
+              hIntervals.push([Math.max(x, b.x), Math.min(x + width, b.x + b.w)]);
+            }
+          }
+          if (cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h) {
+            centerInBar = true;
+          }
+        }
+      }
+      let coveredW = 0;
+      if (hIntervals.length > 0) {
+        hIntervals.sort((a, b) => a[0] - b[0]);
+        let curS = hIntervals[0]![0];
+        let curE = hIntervals[0]![1];
+        for (let hi = 1; hi < hIntervals.length; hi += 1) {
+          const [s, e] = hIntervals[hi]!;
+          if (s <= curE) curE = Math.max(curE, e);
+          else {
+            coveredW += curE - curS;
+            curS = s;
+            curE = e;
+          }
+        }
+        coveredW += curE - curS;
+      }
       const insideBurnedBar =
         pageBars !== undefined &&
-        pageBars.some((b) => cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h);
+        (coveredArea / tokArea >= 0.80 || (centerInBar && coveredW / Math.max(1, width) >= 0.75 && maxVFrac >= 0.55));
       if (isOcrBarTagArtifact(trimmed, insideBurnedBar)) continue;
       tokens.push({
         str: trimmed,

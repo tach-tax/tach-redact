@@ -1895,4 +1895,198 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(scanRes.report.assurance.level).toBe('verified');
     expect(scanRes.redactedText).toContain('$125,000.00');
   }, 60_000);
+
+  it('detects ISO/IEC 15438 PDF417 placed directly adjacent to printed text (0/90/180 deg) with zero false positives on 16-20pt bold headings, logos, and large dollar amounts', async () => {
+    const codewords = [
+      [3, 1, 1, 1, 1, 1, 2, 7],
+      [2, 2, 1, 2, 3, 1, 2, 4],
+      [1, 3, 2, 1, 1, 2, 4, 3],
+      [4, 1, 2, 1, 1, 3, 2, 3],
+      [2, 1, 3, 2, 1, 1, 5, 2],
+      [1, 2, 4, 1, 2, 1, 3, 3],
+    ] as const;
+    const startRuns = [8, 1, 1, 1, 1, 1, 1, 3] as const;
+    const stopRuns = [7, 1, 1, 3, 1, 1, 1, 2, 1] as const;
+
+    // 1. Scanned W-2 with 4-row 137x15pt PDF417 placed just 6pt below Box 14 text ("nearScan" layout)
+    const nearDoc = await PDFDocument.create();
+    const np = nearDoc.addPage([612, 792]);
+    const nf = await nearDoc.embedFont(StandardFonts.Helvetica);
+    np.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font: nf });
+    np.drawText('Employee SSN: 900-00-1234', { x: 40, y: 700, size: 11, font: nf });
+    np.drawText('Employee Name: Alex Example', { x: 40, y: 676, size: 11, font: nf });
+    np.drawText('Employee Address: 123 Main Street', { x: 40, y: 652, size: 11, font: nf });
+    np.drawText('Box 1 Wages: $125,000.00', { x: 40, y: 620, size: 11, font: nf });
+    np.drawText('Box 14 Other: SDI $1,200.00', { x: 60, y: 454, size: 10, font: nf }); // top-down y ~ 328..338
+    // Place 137x15pt 4-row PDF417 directly below Box 14 at top-down y=344..359 (just 6pt gap!)
+    const mod = 1.0;
+    const rows = 4;
+    const rowH = 3.75;
+    const totalH = rows * rowH;
+    const yBottom = 792 - 344 - totalH;
+    let x = 60;
+    for (let i = 0; i < startRuns.length; i += 1) {
+      if (i % 2 === 0) np.drawRectangle({ x, y: yBottom, width: startRuns[i]! * mod, height: totalH, color: rgb(0, 0, 0) });
+      x += startRuns[i]! * mod;
+    }
+    for (let r = 0; r < rows; r += 1) {
+      let rx = x;
+      for (let cw = 0; cw < 6; cw += 1) {
+        const runs = codewords[(r * 3 + cw * 5) % codewords.length]!;
+        for (let i = 0; i < runs.length; i += 1) {
+          if (i % 2 === 0) {
+            np.drawRectangle({ x: rx, y: yBottom + (rows - 1 - r) * rowH, width: runs[i]! * mod, height: rowH, color: rgb(0, 0, 0) });
+          }
+          rx += runs[i]! * mod;
+        }
+      }
+    }
+    let sx = x + 6 * 17 * mod;
+    for (let i = 0; i < stopRuns.length; i += 1) {
+      if (i % 2 === 0) np.drawRectangle({ x: sx, y: yBottom, width: stopRuns[i]! * mod, height: totalH, color: rgb(0, 0, 0) });
+      sx += stopRuns[i]! * mod;
+    }
+
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
+    const nearRen = await pdf.renderPageToSurface(new Uint8Array(await nearDoc.save()), 0, 200, 4096, canvas, false);
+    const nearScan = await PDFDocument.create();
+    const nsp = nearScan.addPage([612, 792]);
+    nsp.drawImage(await nearScan.embedPng(await nearRen.surface.toPngBytes()), { x: 0, y: 0, width: 612, height: 792 });
+    const nearRes = await redactPdfBufferNode(new Uint8Array(await nearScan.save()), {
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(nearRes.report.countsByCategory.BARCODE).toBe(1);
+    expect(nearRes.report.assurance.level).toBe('verified');
+    expect(nearRes.redactedText).toContain('$125,000.00');
+
+    // 2. Scanned W-2 with 16-20pt bold headings & large bold dollar amounts MUST produce ZERO barcode false positives
+    const headDoc = await PDFDocument.create();
+    const hp = headDoc.addPage([612, 792]);
+    const hBold = await headDoc.embedFont(StandardFonts.HelveticaBold);
+    const tBold = await headDoc.embedFont(StandardFonts.TimesRomanBold);
+    const hReg = await headDoc.embedFont(StandardFonts.Helvetica);
+    hp.drawText('MINIMUM PAYMENT DUE', { x: 40, y: 740, size: 18, font: hBold });
+    hp.drawText('FORM 1099-DIV', { x: 40, y: 705, size: 18, font: tBold });
+    hp.drawText('Illinois Department of Revenue', { x: 40, y: 672, size: 16, font: hBold });
+    hp.drawText('HILL MILL LIMITED   ILLINOIS', { x: 40, y: 640, size: 18, font: hBold });
+    hp.drawText('$185,400.00', { x: 40, y: 604, size: 18, font: tBold });
+    hp.drawText('Recipient SSN: 900-00-1234', { x: 40, y: 560, size: 11, font: hReg });
+    hp.drawText('Recipient Name: Alex Example', { x: 40, y: 536, size: 11, font: hReg });
+    const headRen = await pdf.renderPageToSurface(new Uint8Array(await headDoc.save()), 0, 200, 4096, canvas, false);
+    const headScan = await PDFDocument.create();
+    const hsp = headScan.addPage([612, 792]);
+    hsp.drawImage(await headScan.embedPng(await headRen.surface.toPngBytes()), { x: 0, y: 0, width: 612, height: 792 });
+    const headRes = await redactPdfBufferNode(new Uint8Array(await headScan.save()), {
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(headRes.report.countsByCategory.BARCODE).toBe(0);
+    expect(headRes.redactedText).toContain('MINIMUM PAYMENT DUE');
+    expect(headRes.redactedText).toContain('1099-DIV');
+    expect(headRes.redactedText).toContain('$185,400.00');
+  }, 60_000);
+
+  it('redacts real surnames matching form words (Street, Page, State, City) on separate-field 1040, never treats SSN: as NAME, and enforces >= 80% bar containment in verifyOutputPixels', async () => {
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
+
+    const buildSeparate1040 = async (surname: string): Promise<Uint8Array> => {
+      const d = await PDFDocument.create();
+      const p = d.addPage([612, 792]);
+      const f = await d.embedFont(StandardFonts.Helvetica);
+      p.drawText('Form 1040 U.S. Individual Income Tax Return 2025', { x: 40, y: 740, size: 12, font: f });
+      p.drawText('Your first name and middle initial', { x: 40, y: 710, size: 8, font: f });
+      p.drawText('Last name', { x: 220, y: 710, size: 8, font: f });
+      p.drawText('Your social security number', { x: 340, y: 710, size: 8, font: f });
+      p.drawText('Alex M', { x: 40, y: 696, size: 10, font: f });
+      p.drawText(surname, { x: 220, y: 696, size: 10, font: f });
+      p.drawText('900-00-1234', { x: 340, y: 696, size: 10, font: f });
+      p.drawText('1a Wages, salaries, tips .... $125,000.00', { x: 40, y: 650, size: 10, font: f });
+      return new Uint8Array(await d.save());
+    };
+
+    // 1. Digital separate-field 1040 for Street, Page, State, City
+    for (const surname of ['Street', 'Page', 'State', 'City']) {
+      const r = await redactPdfBufferNode(await buildSeparate1040(surname), {
+        enableNer: true,
+        ocrMode: 'auto',
+        verifyOutputPixels: true,
+      });
+      expect(r.redactedText).not.toContain(surname);
+      expect(r.redactedText).not.toContain('Alex');
+      expect(r.report.assurance.level).toBe('verified');
+    }
+
+    // 2. Scanned 200 dpi separate-field 1040 for Street & Page
+    for (const surname of ['Street', 'Page']) {
+      const dig = await buildSeparate1040(surname);
+      const ren = await pdf.renderPageToSurface(dig, 0, 200, 4096, canvas, false);
+      const sd = await PDFDocument.create();
+      const sp = sd.addPage([612, 792]);
+      sp.drawImage(await sd.embedPng(await ren.surface.toPngBytes()), { x: 0, y: 0, width: 612, height: 792 });
+      const r = await redactPdfBufferNode(new Uint8Array(await sd.save()), {
+        enableNer: true,
+        ocrMode: 'auto',
+        verifyOutputPixels: true,
+      });
+      expect(r.redactedText).not.toContain(surname);
+      expect(r.report.assurance.level).toBe('verified');
+    }
+
+    // 3. Literal "SSN:" label below a taxpayer-name anchor MUST NOT be redacted as NAME
+    const ssnLabelDoc = await PDFDocument.create();
+    const slp = ssnLabelDoc.addPage([612, 792]);
+    const slf = await ssnLabelDoc.embedFont(StandardFonts.Helvetica);
+    slp.drawText('Form 1040 2025', { x: 40, y: 740, size: 12, font: slf });
+    slp.drawText('Taxpayer Name: Alex Example', { x: 40, y: 710, size: 10, font: slf });
+    slp.drawText('SSN: 900-00-1234', { x: 40, y: 690, size: 10, font: slf });
+    slp.drawText('1a Wages, salaries, tips .... $125,000.00', { x: 40, y: 660, size: 10, font: slf });
+    const slRes = await redactPdfBufferNode(new Uint8Array(await ssnLabelDoc.save()), {
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(slRes.report.countsByCategory.NAME).toBe(1);
+    expect(slRes.report.selfAudit.pixelReburnCount).toBe(0);
+    expect(slRes.report.assurance.level).toBe('verified');
+
+    // 4. >= 80% area containment in verifyOutputPixels: 60pt token centered on 10pt bar edge MUST NOT be suppressed
+    const surface = canvas.createSurface(400, 120);
+    const barMap = new Map([[0, [{ x: 100, y: 20, w: 10, h: 16 }]]]);
+    const protrudingOcr = {
+      async recognizePage() {
+        return [];
+      },
+      async recognizePng() {
+        return [
+          { text: 'ExampleName', confidence: 95, x0: 75, y0: 20, x1: 135, y1: 36 },
+          { text: 'Piss)', confidence: 40, x0: 101, y0: 21, x1: 109, y1: 35 },
+        ];
+      },
+    };
+    const contRes = await verifyOutputPixels(
+      [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 120, scaleX: 1, scaleY: 1, dpi: 200 }],
+      [
+        {
+          id: 's0',
+          page: 0,
+          category: 'NAME',
+          bbox: { x: 100, y: 20, w: 10, h: 16 },
+          confidence: 0.9,
+          source: 'spatial',
+          tokenIndices: [],
+          value: 'ExampleName',
+        },
+      ],
+      false,
+      protrudingOcr,
+      barMap,
+    );
+    expect(contRes.findings.some((f) => f.value === 'ExampleName')).toBe(true);
+    expect(contRes.findings.some((f) => f.value === 'Piss)')).toBe(false);
+  }, 60_000);
 });

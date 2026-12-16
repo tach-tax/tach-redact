@@ -1,4 +1,5 @@
-import { asRasterBBox, type RasterBBox } from './geometry.ts';
+import { asRasterBBox, bboxOverlapArea, type RasterBBox } from './geometry.ts';
+import { detectPdf417ByStartStopPatterns } from './pdf417Detect.ts';
 import type { BBox, LumaImage } from './types.ts';
 
 /** Unified bar colors and pixel ink thresholds shared by Node CLI and Browser Web Worker. */
@@ -868,8 +869,9 @@ export function detectBarcodeRegions(
     const bh = y1 - y0;
     const wPt = bw / scaleX;
     const hPt = bh / scaleY;
-    // Allow compact QR (>= 24x24pt), wide PDF417 (>= 40x12pt), or vertical PDF417 (>= 12x40pt)
-    if (!((wPt >= 24 && hPt >= 24) || (wPt >= 40 && hPt >= 12) || (hPt >= 40 && wPt >= 12))) continue;
+    // Allow compact QR (>= 24x24pt) or large wide 2D module grids (>= 40x28pt; genuine PDF417 symbols
+    // of all heights/orientations are detected structurally by detectPdf417ByStartStopPatterns).
+    if (!((wPt >= 24 && hPt >= 24) || (wPt >= 40 && hPt >= 28))) continue;
     // Cap huge full-page scans from being misclassified as one giant barcode
     if (wPt > 420 && hPt > 420) continue;
 
@@ -895,16 +897,15 @@ export function detectBarcodeRegions(
     const th = tMaxY - tMinY + 1;
     const twPt = tw / scaleX;
     const thPt = th / scaleY;
-    if (!((twPt >= 24 && thPt >= 24) || (twPt >= 40 && thPt >= 12) || (thPt >= 40 && twPt >= 12))) continue;
+    if (!((twPt >= 24 && thPt >= 24) || (twPt >= 40 && thPt >= 28))) continue;
 
     const fillRatio = inkTotal / Math.max(1, tw * th);
     if (fillRatio < 0.25 || fillRatio > 0.78) continue;
 
-    const minRowTrans = twPt < 18 ? 2 : twPt < thPt ? Math.max(3, Math.min(5, Math.floor(twPt / 14))) : Math.max(4, Math.min(6, Math.floor(twPt / 14)));
-    const minColTrans = thPt < 18 ? 2 : thPt < twPt ? Math.max(3, Math.min(5, Math.floor(thPt / 14))) : Math.max(4, Math.min(6, Math.floor(thPt / 14)));
+    const minRowTrans = Math.max(4, Math.min(6, Math.floor(twPt / 14)));
+    const minColTrans = Math.max(3, Math.min(5, Math.floor(thPt / 14)));
     let totalHTrans = 0;
     let rowsWithHighHTrans = 0;
-    let rowsWith2HTrans = 0;
     let emptyRows = 0;
     for (let py = tMinY; py <= tMaxY; py += 1) {
       const row = py * width;
@@ -920,12 +921,10 @@ export function detectBarcodeRegions(
       if (rowInk === 0) emptyRows += 1;
       totalHTrans += trans;
       if (trans >= minRowTrans) rowsWithHighHTrans += 1;
-      if (trans >= 2) rowsWith2HTrans += 1;
     }
 
     let totalVTrans = 0;
     let colsWithHighVTrans = 0;
-    let colsWith2VTrans = 0;
     let emptyCols = 0;
     for (let px = tMinX; px <= tMaxX; px += 1) {
       let prev = unexplainedMask[tMinY * width + px] ?? 0;
@@ -940,7 +939,6 @@ export function detectBarcodeRegions(
       if (colInk === 0) emptyCols += 1;
       totalVTrans += trans;
       if (trans >= minColTrans) colsWithHighVTrans += 1;
-      if (trans >= 2) colsWith2VTrans += 1;
     }
 
     const aspect = twPt / Math.max(1, thPt);
@@ -950,55 +948,6 @@ export function detectBarcodeRegions(
     const meanVTransPerIn = (totalVTrans / Math.max(1, tw)) / (thPt / 72);
     const highHRowFrac = rowsWithHighHTrans / Math.max(1, th);
     const highVColFrac = colsWithHighVTrans / Math.max(1, tw);
-    const highH2RowFrac = rowsWith2HTrans / Math.max(1, th);
-    const highV2ColFrac = colsWith2VTrans / Math.max(1, tw);
-
-    // Check for PDF417 solid full-height start/stop bars (>= 85% ink across symbol height near left/right edge
-    // in rawUnexplainedMask ?? unexplainedMask) to separate genuine 3-6 row PDF417 strips from prose/headlines.
-    const barCheckMask = rawUnexplainedMask ?? unexplainedMask;
-    const hasVerticalStartStopBars = (() => {
-      if (!(aspect > 1.35 && twPt >= 40 && thPt >= 12)) return false;
-      const edgePx = Math.max(4, Math.round(tw * 0.25));
-      const padOutPx = Math.ceil(12 * scaleX);
-      let solidCols = 0;
-      const scanRange = (sx0: number, sx1: number) => {
-        for (let px = sx0; px <= sx1; px += 1) {
-          let ink = 0;
-          for (let py = tMinY; py <= tMaxY; py += 1) {
-            if (barCheckMask[py * width + px] === 1) ink += 1;
-          }
-          if (ink / Math.max(1, th) >= 0.85) {
-            solidCols += 1;
-            if (solidCols >= 2) return;
-          }
-        }
-      };
-      scanRange(Math.max(0, tMinX - padOutPx), Math.min(tMaxX, tMinX + edgePx));
-      if (solidCols < 2) scanRange(Math.max(tMinX, tMaxX - edgePx), Math.min(width - 1, tMaxX + padOutPx));
-      return solidCols >= 2;
-    })();
-    const hasHorizontalStartStopBars = (() => {
-      if (!(aspect < 0.74 && thPt >= 40 && twPt >= 12)) return false;
-      const edgePx = Math.max(4, Math.round(th * 0.25));
-      const padOutPx = Math.ceil(12 * scaleY);
-      let solidRows = 0;
-      const scanRange = (sy0: number, sy1: number) => {
-        for (let py = sy0; py <= sy1; py += 1) {
-          const row = py * width;
-          let ink = 0;
-          for (let px = tMinX; px <= tMaxX; px += 1) {
-            if (barCheckMask[row + px] === 1) ink += 1;
-          }
-          if (ink / Math.max(1, tw) >= 0.85) {
-            solidRows += 1;
-            if (solidRows >= 2) return;
-          }
-        }
-      };
-      scanRange(Math.max(0, tMinY - padOutPx), Math.min(tMaxY, tMinY + edgePx));
-      if (solidRows < 2) scanRange(Math.max(tMinY, tMaxY - edgePx), Math.min(height - 1, tMaxY + padOutPx));
-      return solidRows >= 2;
-    })();
 
     // Square 2D matrix (QR / DataMatrix / Aztec): works from 24pt compact up to 90pt+ Version-1 QR
     const isQrOrMatrix =
@@ -1013,195 +962,46 @@ export function detectBarcodeRegions(
       highHRowFrac >= 0.65 &&
       highVColFrac >= 0.60;
 
-    // Stacked 2D barcode (PDF417 & wide 2D module grids):
-    //  - Standard tall PDF417 (>= 16pt): >= 16 H-trans/in, >= 3.5 V-trans/in, highVColFrac >= 0.30.
-    //  - Short/compact 3-6 row PDF417 strip (12-28pt, X = 0.6-1.5pt): >= 20 H-trans/in, fill >= 0.42,
-    //    emptyRowFrac <= 0.06, highHRowFrac >= 0.90, >= 1.8 V-trans/in, highV2ColFrac >= 0.12, AND solid
-    //    full-height PDF417 start/stop bar columns (eliminating text/headline/table false positives).
-    const isPdf417StandardH =
+    // Large non-PDF417 rectangular 2D module grid (e.g. >= 28pt tall rectangular DataMatrix / 2D grids):
+    // strictly taller than 12-24pt bold headings and requires high vertical modulation so bold text/amounts never match.
+    const isWide2DModuleGrid =
       aspect > 1.35 &&
       twPt >= 40 &&
-      thPt >= 16 &&
-      fillRatio >= 0.30 &&
-      fillRatio <= 0.78 &&
-      emptyRowFrac <= 0.12 &&
-      emptyColFrac <= 0.28 &&
-      meanHTransPerIn >= 16 &&
-      meanVTransPerIn >= 3.5 &&
-      highHRowFrac >= 0.65 &&
-      highVColFrac >= 0.30;
-    const isPdf417ShortH =
-      aspect > 1.35 &&
-      twPt >= 40 &&
-      thPt >= 12 &&
-      fillRatio >= 0.42 &&
-      fillRatio <= 0.78 &&
-      emptyRowFrac <= 0.06 &&
-      emptyColFrac <= 0.28 &&
-      meanHTransPerIn >= 20 &&
-      meanVTransPerIn >= 1.8 &&
-      highHRowFrac >= 0.90 &&
-      highV2ColFrac >= 0.08 &&
-      hasVerticalStartStopBars;
-    const isPdf417Stacked = isPdf417StandardH || isPdf417ShortH;
+      thPt >= 28 &&
+      fillRatio >= 0.34 &&
+      fillRatio <= 0.76 &&
+      emptyRowFrac <= 0.08 &&
+      emptyColFrac <= 0.14 &&
+      meanHTransPerIn >= 18 &&
+      meanVTransPerIn >= 6 &&
+      highHRowFrac >= 0.80 &&
+      highVColFrac >= 0.60;
 
-    // 90-degree rotated (vertical) PDF417 symbol: exact transpose of isPdf417Stacked.
-    const isPdf417StandardV =
-      aspect < 0.74 &&
-      thPt >= 40 &&
-      twPt >= 16 &&
-      fillRatio >= 0.30 &&
-      fillRatio <= 0.78 &&
-      emptyColFrac <= 0.12 &&
-      emptyRowFrac <= 0.28 &&
-      meanVTransPerIn >= 16 &&
-      meanHTransPerIn >= 3.5 &&
-      highVColFrac >= 0.65 &&
-      highHRowFrac >= 0.30;
-    const isPdf417ShortV =
-      aspect < 0.74 &&
-      thPt >= 40 &&
-      twPt >= 12 &&
-      fillRatio >= 0.42 &&
-      fillRatio <= 0.78 &&
-      emptyColFrac <= 0.06 &&
-      emptyRowFrac <= 0.28 &&
-      meanVTransPerIn >= 20 &&
-      meanHTransPerIn >= 1.8 &&
-      highVColFrac >= 0.90 &&
-      highH2RowFrac >= 0.08 &&
-      hasHorizontalStartStopBars;
-    const isPdf417Vertical = isPdf417StandardV || isPdf417ShortV;
-
-    if (isQrOrMatrix || isPdf417Stacked || isPdf417Vertical) {
-      let bx = tMinX / scaleX;
-      let by = tMinY / scaleY;
-      let bxEnd = (tMaxX + 1) / scaleX;
-      let byEnd = (tMaxY + 1) / scaleY;
-      const bwPt = tw / scaleX;
-      const bhPt = th / scaleY;
-      // For PDF417, absorb adjacent start/stop vertical bars BOTH from detached coarse components AND from
-      // rawUnexplainedMask (which retains the 1-module stop bars that removeGridRules strips!).
-      if (isPdf417Stacked) {
-        for (const other of coarseComps) {
-          if (other === c) continue;
-          const ox0 = (other.minX * cellPx) / scaleX;
-          const oy0 = (other.minY * cellPx) / scaleY;
-          const ox1 = Math.min(width, (other.maxX + 1) * cellPx) / scaleX;
-          const oy1 = Math.min(height, (other.maxY + 1) * cellPx) / scaleY;
-          const ow = ox1 - ox0;
-          const oh = oy1 - oy0;
-          if (ow > 24 || Math.abs(oy0 - by) > 8 || Math.abs(oh - bhPt) > Math.max(8, bhPt * 0.25)) continue;
-          if (ox1 <= bx + 4 && bx - ox1 <= 18) bx = Math.min(bx, ox0);
-          if (ox0 >= bxEnd - 4 && ox0 - bxEnd <= 18) bxEnd = Math.max(bxEnd, ox1);
-        }
-        if (rawUnexplainedMask !== undefined) {
-          const maxScanPx = Math.ceil(28 * scaleX);
-          const maxGapPx = Math.ceil(Math.max(5.5, bhPt * 0.22) * scaleX);
-          const padY = Math.max(4, Math.round(4 * scaleY));
-          const isStartStopCol = (px: number): boolean => {
-            let inInk = 0;
-            for (let py = tMinY; py <= tMaxY; py += 1) {
-              if (rawUnexplainedMask[py * width + px] === 1) inInk += 1;
-            }
-            if (inInk / Math.max(1, th) < 0.72) return false;
-            // Ensure this vertical bar terminates at the barcode height (not a taller table grid border)
-            const aboveStart = Math.max(0, tMinY - padY);
-            const aboveEnd = Math.max(0, tMinY - 2);
-            let aboveInk = 0;
-            for (let py = aboveStart; py < aboveEnd; py += 1) {
-              if (rawUnexplainedMask[py * width + px] === 1) aboveInk += 1;
-            }
-            if (aboveEnd > aboveStart && aboveInk / (aboveEnd - aboveStart) >= 0.50) return false;
-            const belowStart = Math.min(height, tMaxY + 2);
-            const belowEnd = Math.min(height, tMaxY + padY);
-            let belowInk = 0;
-            for (let py = belowStart; py < belowEnd; py += 1) {
-              if (rawUnexplainedMask[py * width + px] === 1) belowInk += 1;
-            }
-            if (belowEnd > belowStart && belowInk / (belowEnd - belowStart) >= 0.50) return false;
-            return true;
-          };
-          const startLeft = Math.max(0, Math.floor(bx * scaleX) - 1);
-          let gap = 0;
-          for (let px = startLeft; px >= Math.max(0, startLeft - maxScanPx); px -= 1) {
-            if (isStartStopCol(px)) {
-              bx = Math.min(bx, px / scaleX);
-              gap = 0;
-            } else {
-              gap += 1;
-              if (gap > maxGapPx) break;
-            }
-          }
-          const startRight = Math.min(width - 1, Math.ceil(bxEnd * scaleX));
-          gap = 0;
-          for (let px = startRight; px <= Math.min(width - 1, startRight + maxScanPx); px += 1) {
-            if (isStartStopCol(px)) {
-              bxEnd = Math.max(bxEnd, (px + 1) / scaleX);
-              gap = 0;
-            } else {
-              gap += 1;
-              if (gap > maxGapPx) break;
-            }
-          }
-        }
-      } else if (isPdf417Vertical && rawUnexplainedMask !== undefined) {
-        const maxScanPx = Math.ceil(28 * scaleY);
-        const maxGapPx = Math.ceil(Math.max(5.5, bwPt * 0.22) * scaleY);
-        const padX = Math.max(4, Math.round(4 * scaleX));
-        const isStartStopRow = (py: number): boolean => {
-          let inInk = 0;
-          const row = py * width;
-          for (let px = tMinX; px <= tMaxX; px += 1) {
-            if (rawUnexplainedMask[row + px] === 1) inInk += 1;
-          }
-          if (inInk / Math.max(1, tw) < 0.72) return false;
-          const leftStart = Math.max(0, tMinX - padX);
-          const leftEnd = Math.max(0, tMinX - 2);
-          let leftInk = 0;
-          for (let px = leftStart; px < leftEnd; px += 1) {
-            if (rawUnexplainedMask[row + px] === 1) leftInk += 1;
-          }
-          if (leftEnd > leftStart && leftInk / (leftEnd - leftStart) >= 0.50) return false;
-          const rightStart = Math.min(width, tMaxX + 2);
-          const rightEnd = Math.min(width, tMaxX + padX);
-          let rightInk = 0;
-          for (let px = rightStart; px < rightEnd; px += 1) {
-            if (rawUnexplainedMask[row + px] === 1) rightInk += 1;
-          }
-          if (rightEnd > rightStart && rightInk / (rightEnd - rightStart) >= 0.50) return false;
-          return true;
-        };
-        const startTop = Math.max(0, Math.floor(by * scaleY) - 1);
-        let gap = 0;
-        for (let py = startTop; py >= Math.max(0, startTop - maxScanPx); py -= 1) {
-          if (isStartStopRow(py)) {
-            by = Math.min(by, py / scaleY);
-            gap = 0;
-          } else {
-            gap += 1;
-            if (gap > maxGapPx) break;
-          }
-        }
-        const startBot = Math.min(height - 1, Math.ceil(byEnd * scaleY));
-        gap = 0;
-        for (let py = startBot; py <= Math.min(height - 1, startBot + maxScanPx); py += 1) {
-          if (isStartStopRow(py)) {
-            byEnd = Math.max(byEnd, (py + 1) / scaleY);
-            gap = 0;
-          } else {
-            gap += 1;
-            if (gap > maxGapPx) break;
-          }
-        }
-      }
+    if (isQrOrMatrix || isWide2DModuleGrid) {
       barcodes.push({
-        x: bx,
-        y: by,
-        w: bxEnd - bx,
-        h: byEnd - by,
+        x: tMinX / scaleX,
+        y: tMinY / scaleY,
+        w: tw / scaleX,
+        h: th / scaleY,
       });
     }
+  }
+
+  // Also detect ISO/IEC 15438 PDF417 start/stop patterns directly on rawUnexplainedMask ?? unexplainedMask
+  // so callers invoking detectBarcodeRegions directly in unit tests also receive structural PDF417 hits.
+  const pdf417Direct = detectPdf417ByStartStopPatterns(
+    rawUnexplainedMask ?? unexplainedMask,
+    width,
+    height,
+    scaleX,
+    scaleY,
+  );
+  for (const pBox of pdf417Direct) {
+    const dup = barcodes.some((b) => {
+      const inter = bboxOverlapArea(pBox, b);
+      return inter > 0 && inter / Math.max(1, Math.min(pBox.w * pBox.h, b.w * b.h)) >= 0.4;
+    });
+    if (!dup) barcodes.push(pBox);
   }
 
   return barcodes;
@@ -1209,11 +1009,10 @@ export function detectBarcodeRegions(
 
 /**
  * Pixel-first unexplained-ink detector:
- *  1. Build ink mask (luma <= 200) and strip H/V grid rules (>= 18pt long, <= 2pt thick)
- *  2. Subtract explained boxes (trusted text-layer tokens dilated by 2 pt)
- *  3. Find glyph-like connected components & cluster by baseline (>= 3 glyphs, non-solid)
- *  4. Repeat on inverted mask inside large dark solid components (reverse-video text)
- *  5. Classify dense 2D module grids as barcodes and large cursive blobs as handwriting regions
+ *  1. Build ink mask (luma <= 200) and detect structural PDF417 symbols directly on rawMask
+ *  2. Detect 1D/IMb barcodes on rawUnexplainedMask before grid-rule stripping
+ *  3. Strip H/V grid rules (>= 18pt long, <= 2pt thick) and subtract explained text & detected barcodes
+ *  4. Classify QR / large 2D module grids, then cluster unexplained glyphs & handwriting regions
  */
 export function findUnexplainedGlyphClusters(
   luma: LumaImage,
@@ -1227,6 +1026,10 @@ export function findUnexplainedGlyphClusters(
   const dilateX = Math.max(2, Math.ceil(2 * scaleX));
   const dilateY = Math.max(2, Math.ceil(2 * scaleY));
 
+  // Step 1: Detect ISO/IEC 15438 PDF417 start/stop symbols directly on rawMask BEFORE explained-text
+  // subtraction or coarse-CC clustering so adjacent printed text can NEVER merge with or clip a PDF417!
+  const pdf417Boxes = detectPdf417ByStartStopPatterns(rawMask, luma.width, luma.height, scaleX, scaleY);
+
   // Detect 1D vertical-bar barcodes BEFORE removeGridRules strips parallel vertical lines.
   const rawUnexplainedMask = new Uint8Array(rawMask);
   for (const box of explainedBoxesPt) {
@@ -1237,6 +1040,15 @@ export function findUnexplainedGlyphClusters(
     for (let y = y0; y < y1; y += 1) {
       const row = y * luma.width;
       rawUnexplainedMask.fill(0, row + x0, row + x1);
+    }
+  }
+  for (const pb of pdf417Boxes) {
+    const x0 = Math.max(0, Math.floor(pb.x * scaleX) - 1);
+    const y0 = Math.max(0, Math.floor(pb.y * scaleY) - 1);
+    const x1 = Math.min(luma.width, Math.ceil((pb.x + pb.w) * scaleX) + 1);
+    const y1 = Math.min(luma.height, Math.ceil((pb.y + pb.h) * scaleY) + 1);
+    for (let y = y0; y < y1; y += 1) {
+      rawUnexplainedMask.fill(0, y * luma.width + x0, y * luma.width + x1);
     }
   }
   const barcode1DBoxes = detect1DBarcodeRegions(rawUnexplainedMask, luma.width, luma.height, scaleX, scaleY);
@@ -1255,8 +1067,8 @@ export function findUnexplainedGlyphClusters(
       unexplainedMask.fill(0, row + x0, row + x1);
     }
   }
-  // Exclude 1D barcode pixels from 2D barcode & glyph searches
-  for (const bb of barcode1DBoxes) {
+  // Exclude PDF417 & 1D barcode pixels from QR/2D & glyph searches
+  for (const bb of [...pdf417Boxes, ...barcode1DBoxes]) {
     const x0 = Math.max(0, Math.floor(bb.x * scaleX) - 1);
     const y0 = Math.max(0, Math.floor(bb.y * scaleY) - 1);
     const x1 = Math.min(luma.width, Math.ceil((bb.x + bb.w) * scaleX) + 1);
@@ -1266,8 +1078,7 @@ export function findUnexplainedGlyphClusters(
     }
   }
 
-  // Detect 2D barcodes on unexplained mask first, passing rawUnexplainedMask so PDF417 start/stop bars
-  // stripped by removeGridRules are absorbed cleanly, then exclude barcode pixels from glyph clustering.
+  // Detect QR & large 2D module grids on unexplained mask, then exclude from glyph clustering.
   const barcode2DBoxes = detectBarcodeRegions(
     unexplainedMask,
     luma.width,
@@ -1276,7 +1087,7 @@ export function findUnexplainedGlyphClusters(
     scaleY,
     rawUnexplainedMask,
   );
-  const barcodeBoxes = [...barcode1DBoxes, ...barcode2DBoxes];
+  const barcodeBoxes = [...pdf417Boxes, ...barcode1DBoxes, ...barcode2DBoxes];
   const glyphSearchMask = new Uint8Array(unexplainedMask);
   for (const bb of barcode2DBoxes) {
     const x0 = Math.max(0, Math.floor(bb.x * scaleX) - 1);

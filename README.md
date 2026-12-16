@@ -18,8 +18,8 @@ Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/S
 
 ## Honest Scope & Limits
 
-- **Supported identifiers:** SSN, ITIN, masked SSN, names (taxpayer, spouse, dependent, recipient, preparer), street addresses & ZIP+4 suffixes, label-anchored DOB, label-anchored account/routing/checking/savings/customer numbers, label-anchored driver's license / passport / state ID numbers, emails, phone numbers, common 1D / USPS IMb / 2D barcodes (QR, standard and compact stacked PDF417) on digital and scanned pages, and opt-in EINs.
-- **Not reliably covered automatically:** Unlabeled arbitrary ID numbers, handwritten notes or signatures, low-resolution/heavily degraded scans, very small (`< 12 pt`), unusually sparse/low-row, or non-standard barcodes (e.g., Aztec/MaxiCode/DataBar), and unusual or densely customized multi-form layouts that diverge from standard IRS form structure.
+- **Supported identifiers:** SSN, ITIN, masked SSN, names (taxpayer, spouse, dependent, recipient, preparer), street addresses & ZIP+4 suffixes, label-anchored DOB, label-anchored account/routing/checking/savings/customer numbers, label-anchored driver's license / passport / state ID numbers, emails, phone numbers, common 1D / USPS IMb / 2D barcodes (QR, and horizontal/vertical ISO/IEC 15438 PDF417 detected via start/stop bar patterns) on digital and scanned pages, and opt-in EINs.
+- **Not reliably covered automatically:** Unlabeled arbitrary ID numbers, handwritten notes or signatures, low-resolution/heavily degraded scans, severely distorted or non-standard barcodes (e.g., Aztec/MaxiCode/DataBar or damaged PDF417 missing both start/stop guards), and unusual or densely customized multi-form layouts that diverge from standard IRS form structure.
 - **Inspect every redacted page before sharing.** Even when all automated checks pass (`verified` / `CHECKS PASSED`), visual inspection remains essential.
 
 ## Quick Start (CLI)
