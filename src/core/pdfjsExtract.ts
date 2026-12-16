@@ -1,3 +1,4 @@
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFStream } from 'pdf-lib';
 import {
   analyzeOperatorListVisibility,
   computeRasterImageCoverage,
@@ -11,7 +12,7 @@ import {
   type OrientedRunBasis,
   type RawTextItem,
 } from './geometry.ts';
-import type { PageData } from './types.ts';
+import type { PageData, PageToken } from './types.ts';
 
 export interface PdfJsObjsLike {
   has(name: string): boolean;
@@ -109,7 +110,8 @@ export function computeTextRunGeometry(
   const ascScale = Math.hypot(c, d);
   const fontSize = ascScale || advScale || Math.max(itemHeight, 8);
   const h = Math.max(fontSize, itemHeight, 6);
-  const advance = Math.max(itemWidth, fontSize * 0.42 * Math.max(strLen, 1), 2);
+  // Trust pdf.js font-metric advance width whenever positive; only estimate from strLen if font width is missing (<= 0.5).
+  const advance = itemWidth > 0.5 ? itemWidth : Math.max(fontSize * 0.42 * Math.max(strLen, 1), 2);
 
   const ux = advScale > 1e-6 ? a / advScale : 1;
   const uy = advScale > 1e-6 ? b / advScale : 0;
@@ -149,6 +151,77 @@ export function computeTextRunGeometry(
   };
 }
 
+interface WasmCodecRequirement {
+  readonly jpx: boolean;
+  readonly jbig2: boolean;
+}
+
+/**
+ * Inspects each page's XObject resources via pdf-lib to detect JPXDecode (JPEG2000) and JBIG2Decode
+ * image streams (including nested Form XObjects), so missing WASM decoders fail closed instead of
+ * silently dropping scanned images on mixed text+image pages.
+ */
+async function detectWasmCodecPages(pdfBytes: Uint8Array): Promise<readonly WasmCodecRequirement[]> {
+  try {
+    const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true, updateMetadata: false });
+    const pages = doc.getPages();
+    const out: WasmCodecRequirement[] = [];
+    const ctx = doc.context;
+
+    const inspectDict = (
+      resDict: PDFDict | undefined,
+      seen: Set<unknown>,
+      acc: { jpx: boolean; jbig2: boolean },
+    ): void => {
+      if (resDict === undefined || seen.has(resDict)) return;
+      seen.add(resDict);
+      const xobjs = ctx.lookupMaybe(resDict.get(PDFName.of('XObject')), PDFDict);
+      if (xobjs === undefined) return;
+      for (const [, ref] of xobjs.entries()) {
+        const obj = ctx.lookup(ref);
+        if (!(obj instanceof PDFStream) || seen.has(obj)) continue;
+        seen.add(obj);
+        const dict = obj.dict;
+        const subtype = dict.get(PDFName.of('Subtype'));
+        if (subtype instanceof PDFName && subtype.decodeText() === 'Form') {
+          const formRes = ctx.lookupMaybe(dict.get(PDFName.of('Resources')), PDFDict);
+          inspectDict(formRes, seen, acc);
+          continue;
+        }
+        const filterObj = ctx.lookup(dict.get(PDFName.of('Filter')));
+        const filters: string[] = [];
+        if (filterObj instanceof PDFName) {
+          filters.push(filterObj.decodeText());
+        } else if (filterObj instanceof PDFArray) {
+          for (let fi = 0; fi < filterObj.size(); fi += 1) {
+            const f = ctx.lookup(filterObj.get(fi));
+            if (f instanceof PDFName) filters.push(f.decodeText());
+          }
+        }
+        for (const f of filters) {
+          if (f === 'JPXDecode') acc.jpx = true;
+          if (f === 'JBIG2Decode') acc.jbig2 = true;
+        }
+      }
+    };
+
+    for (const p of pages) {
+      const acc = { jpx: false, jbig2: false };
+      const res = ctx.lookupMaybe(p.node.get(PDFName.of('Resources')), PDFDict);
+      inspectDict(res, new Set<unknown>(), acc);
+      out.push(acc);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export interface PdfJsExtractExtraOptions {
+  /** Filenames of available WASM decoders (e.g. openjpeg.wasm, jbig2.wasm). Undefined means filesystem/URL wasmUrl handles all decoders. */
+  readonly availableWasmDecoders?: ReadonlySet<string> | null;
+}
+
 /**
  * Single shared pdf.js extraction implementation for BOTH Node CLI and Browser Web Worker.
  * Eliminates browser/CLI extraction drift while attaching provenance, per-token untrusted flags,
@@ -158,7 +231,10 @@ export async function extractPagesWithPdfjs(
   pdfjs: PdfJsModuleLike,
   pdfBytes: Uint8Array,
   docOptions: Record<string, unknown> = {},
+  extra: PdfJsExtractExtraOptions = {},
 ): Promise<readonly PageData[]> {
+  const codecReqs = await detectWasmCodecPages(pdfBytes);
+  const hasWasmUrl = typeof docOptions['wasmUrl'] === 'string' && docOptions['wasmUrl'].length > 0;
   const dataCopy = new Uint8Array(pdfBytes);
   const loadingTask = pdfjs.getDocument({
     data: dataCopy,
@@ -185,16 +261,29 @@ export async function extractPagesWithPdfjs(
         viewport.transform,
       );
 
-      // Check whether any painted image XObject failed to decode in pdf.js (worker sends null on decode failure).
+      // Check whether any painted image XObject failed to decode in pdf.js (worker sends null on decode failure)
+      // or requires a WASM codec (JPXDecode / JBIG2Decode) that is not provisioned in this runtime.
       let hasImageDecodeError = false;
-      for (const objId of visAnalysis.imageObjIds) {
-        if (page.objs !== undefined && page.objs.has(objId) && page.objs.get(objId) === null) {
+      const req = codecReqs[pageNum - 1];
+      if (req !== undefined) {
+        if (extra.availableWasmDecoders !== undefined) {
+          const avail = extra.availableWasmDecoders;
+          if (req.jpx && (avail === null || !avail.has('openjpeg.wasm'))) hasImageDecodeError = true;
+          if (req.jbig2 && (avail === null || !avail.has('jbig2.wasm'))) hasImageDecodeError = true;
+        } else if (!hasWasmUrl && (req.jpx || req.jbig2)) {
           hasImageDecodeError = true;
-          break;
         }
-        if (page.commonObjs !== undefined && page.commonObjs.has(objId) && page.commonObjs.get(objId) === null) {
-          hasImageDecodeError = true;
-          break;
+      }
+      if (!hasImageDecodeError) {
+        for (const objId of visAnalysis.imageObjIds) {
+          if (page.objs !== undefined && page.objs.has(objId) && page.objs.get(objId) === null) {
+            hasImageDecodeError = true;
+            break;
+          }
+          if (page.commonObjs !== undefined && page.commonObjs.has(objId) && page.commonObjs.get(objId) === null) {
+            hasImageDecodeError = true;
+            break;
+          }
         }
       }
 
@@ -212,40 +301,48 @@ export async function extractPagesWithPdfjs(
         const geom = computeTextRunGeometry(tx, item.width * vpScale, item.height * vpScale, item.str.length);
         const untrusted = hasUntrustedChars(item.str);
 
-        // Match this textContent item to its corresponding operator-list paint record (in paint order)
+        // Match this textContent item to its corresponding operator-list paint record (in paint order).
+        // Handles single-item Tj, gapped TJ arrays (multiple items from 1 showText op), and Tc-spaced runs.
         let invisibleText = false;
-        let occludedByLaterPaint = false;
         let matchedOpIndex = -1;
         const normItem = trimmed.replace(/\s+/g, '');
-        for (let ci = textOpCursor; ci < Math.min(visAnalysis.textOps.length, textOpCursor + 24); ci += 1) {
+        const searchStart = Math.max(0, textOpCursor - 2);
+        const searchEnd = Math.min(visAnalysis.textOps.length, textOpCursor + 32);
+
+        for (let ci = searchStart; ci < searchEnd; ci += 1) {
           const opRec = visAnalysis.textOps[ci]!;
           const normOp = opRec.text.replace(/\s+/g, '');
+          const sameBaseline = Math.abs(opRec.originY - geom.runBasis.originY) <= Math.max(12, geom.h + 6);
           const posClose =
-            Math.abs(opRec.originX - geom.runBasis.originX) <= Math.max(24, geom.w + 12) &&
-            Math.abs(opRec.originY - geom.runBasis.originY) <= Math.max(18, geom.h + 12);
+            sameBaseline &&
+            (Math.abs(opRec.originX - geom.runBasis.originX) <= Math.max(24, geom.w + 16) ||
+              opRec.originX <= geom.runBasis.originX + 16);
           const textMatches =
             normOp === normItem ||
             (normOp.length >= 2 && normItem.includes(normOp)) ||
-            (normItem.length >= 2 && normOp.includes(normItem));
+            (normItem.length >= 1 && normOp.includes(normItem));
           if (textMatches && posClose) {
             invisibleText = opRec.invisible;
             matchedOpIndex = opRec.opIndex;
-            textOpCursor = ci + 1;
+            // Only advance cursor past this op when the item consumed the whole op; keep cursor on op
+            // when a single TJ/Tc op emits multiple textContent items.
+            textOpCursor = normOp === normItem ? ci + 1 : ci;
             break;
           }
         }
 
-        // If a later opaque raster image covers >= 40% of this text item's box, it is occluded in pixels.
-        if (matchedOpIndex >= 0 && visAnalysis.opaqueImagePaints.length > 0) {
-          const itemBox = { x: geom.x, y: geom.y, w: geom.w, h: geom.h };
-          const itemArea = Math.max(1, itemBox.w * itemBox.h);
-          for (const imgPaint of visAnalysis.opaqueImagePaints) {
-            if (imgPaint.opIndex > matchedOpIndex) {
-              const cov = bboxOverlapArea(itemBox, imgPaint.bbox) / itemArea;
-              if (cov >= 0.4) {
-                occludedByLaterPaint = true;
-                break;
-              }
+        // Baseline fallback: if pdf.js split a spaced/TJ op across items whose glyph subset didn't
+        // substring-match cleanly, associate with the nearest preceding textOp on the exact same baseline.
+        if (matchedOpIndex < 0) {
+          let bestDist = Number.POSITIVE_INFINITY;
+          for (let ci = 0; ci < visAnalysis.textOps.length; ci += 1) {
+            const opRec = visAnalysis.textOps[ci]!;
+            if (Math.abs(opRec.originY - geom.runBasis.originY) > Math.max(8, geom.h + 2)) continue;
+            const dx = geom.runBasis.originX - opRec.originX;
+            if (dx >= -16 && dx < bestDist) {
+              bestDist = dx;
+              matchedOpIndex = opRec.opIndex;
+              invisibleText = opRec.invisible;
             }
           }
         }
@@ -260,7 +357,7 @@ export async function extractPagesWithPdfjs(
           provenance: 'text',
           ...(untrusted ? { untrusted: true } : {}),
           ...(invisibleText ? { invisibleText: true } : {}),
-          ...(occludedByLaterPaint ? { occludedByLaterPaint: true } : {}),
+          ...(matchedOpIndex >= 0 ? { paintOpIndex: matchedOpIndex } : {}),
           ...(geom.angleDeg !== 0 ? { angleDeg: geom.angleDeg } : {}),
           runBasis: geom.runBasis,
         });
@@ -281,7 +378,40 @@ export async function extractPagesWithPdfjs(
         viewport.height,
       );
 
-      const tokens = splitRawTextItemsToWordTokens(rawItems, pageNum - 1);
+      // Evaluate occlusion PER INDIVIDUAL WORD TOKEN (not whole line item!) against every later
+      // opaque raster image or filled path rectangle in exact PDF paint order.
+      const rawTokens = splitRawTextItemsToWordTokens(rawItems, pageNum - 1);
+      const tokens: PageToken[] =
+        visAnalysis.opaqueCovers.length === 0
+          ? rawTokens
+          : rawTokens.map((tok) => {
+              if (tok.provenance !== 'text' || tok.occludedByLaterPaint === true) return tok;
+              if (tok.paintOpIndex === undefined || tok.paintOpIndex < 0) return tok;
+              const tokArea = Math.max(1, tok.w * tok.h);
+              const cx = tok.x + tok.w * 0.5;
+              const cy = tok.y + tok.h * 0.5;
+              for (const cover of visAnalysis.opaqueCovers) {
+                if (cover.opIndex <= tok.paintOpIndex) continue;
+                const cov = bboxOverlapArea(tok, cover.bbox) / tokArea;
+                if (cover.kind === 'rect') {
+                  // Filled vector rectangles (e.g. white-out boxes) genuinely occlude text when they cover >= 65%
+                  // of the token box, avoiding false occlusion when a shaded table band grazes the bottom edge of a line.
+                  if (cov >= 0.65) {
+                    return { ...tok, occludedByLaterPaint: true };
+                  }
+                } else {
+                  const centerInside =
+                    cx >= cover.bbox.x &&
+                    cx <= cover.bbox.x + cover.bbox.w &&
+                    cy >= cover.bbox.y &&
+                    cy <= cover.bbox.y + cover.bbox.h;
+                  if (cov >= 0.25 || centerInside) {
+                    return { ...tok, occludedByLaterPaint: true };
+                  }
+                }
+              }
+              return tok;
+            });
       const trustedTextBoxes = tokens.filter(
         (t) =>
           t.provenance === 'text' &&

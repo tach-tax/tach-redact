@@ -99,8 +99,10 @@ export interface PageToken {
   readonly isSubSpanSplit?: boolean;
   /** True when the PDF operator list drew this text with Tr=3/7 or fill/stroke alpha 0. */
   readonly invisibleText?: boolean;
-  /** True when a later opaque raster image painted over this text in operator order. */
+  /** True when a later opaque raster image or filled path painted over this text in operator order. */
   readonly occludedByLaterPaint?: boolean;
+  /** Operator-list index where this text run was painted (used for per-token occlusion). */
+  readonly paintOpIndex?: number;
 }
 
 export interface PageCoverage {
@@ -208,11 +210,22 @@ export interface AssuranceVerdict {
 
 export type AuditVerdict = 'pass' | 'fail' | 'unverified';
 
+export interface ExpectedPersonRow {
+  readonly role: 'taxpayer' | 'spouse' | 'dependent';
+  readonly yMin: number;
+  readonly yMax: number;
+  readonly requireTin: boolean;
+}
+
 export interface PageFormInstance {
   readonly pageIndex: number;
   readonly formTypes: readonly string[];
   readonly isContinuation?: boolean;
+  readonly yMin?: number;
+  readonly yMax?: number;
   readonly minTins?: number;
+  readonly minNames?: number;
+  readonly expectedPersonRows?: readonly ExpectedPersonRow[];
 }
 
 export interface SelfAuditResult {
@@ -309,7 +322,15 @@ export interface PdfExtractorAdapter {
     maxDimensionPx: number,
     canvasAdapter: CanvasAdapter,
     preferNativeRaster?: boolean,
-  ): Promise<{ readonly surface: CanvasSurface; readonly scale: number; readonly scaleX?: number; readonly scaleY?: number; readonly pageWidth: number; readonly pageHeight: number }>;
+  ): Promise<{
+    readonly surface: CanvasSurface;
+    readonly scale: number;
+    readonly scaleX?: number;
+    readonly scaleY?: number;
+    readonly pageWidth: number;
+    readonly pageHeight: number;
+    readonly imageDecodeFailed?: boolean;
+  }>;
 }
 
 export interface OcrWordBox {

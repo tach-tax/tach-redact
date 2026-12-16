@@ -109,10 +109,37 @@ export function toWinAnsiSafe(input: string): string {
   return out;
 }
 
+/**
+ * Verifies a redaction bar is genuinely opaque dark ink while accounting for its centered white tag label:
+ * checks both overall bar ink (>= 0.50) AND the top/bottom solid border strips outside the white label (>= 0.85).
+ */
+export function isOpaqueRedactionBar(
+  surface: CanvasSurface,
+  px: number,
+  py: number,
+  pw: number,
+  ph: number,
+): boolean {
+  const x = Math.floor(px);
+  const y = Math.floor(py);
+  const w = Math.max(2, Math.ceil(pw));
+  const h = Math.max(2, Math.ceil(ph));
+  const totalInk = surface.sampleInkRatio(x, y, w, h);
+  if (h < 10 || w < 26) {
+    // Narrow/short bars omit the centered white tag text, so the bar itself must be solid dark ink.
+    return totalInk >= 0.78;
+  }
+  if (totalInk < 0.50) return false;
+  const bandH = Math.max(2, Math.floor(h * 0.22));
+  const topInk = surface.sampleInkRatio(x, y, w, bandH);
+  const botInk = surface.sampleInkRatio(x, y + h - bandH, w, bandH);
+  return topInk >= 0.82 && botInk >= 0.82;
+}
+
 function drawRasterBar(surface: CanvasSurface, bar: RasterBBox, scaleX: number, scaleY: number, label: string): boolean {
   const [px, py, pw, ph] = [bar.x * scaleX, bar.y * scaleY, Math.max(2, bar.w * scaleX), Math.max(2, bar.h * scaleY)];
   surface.drawRedactionBar(px, py, pw, ph, label);
-  return surface.sampleInkRatio(Math.floor(px), Math.floor(py), Math.ceil(pw), Math.ceil(ph)) >= 0.55;
+  return isOpaqueRedactionBar(surface, px, py, pw, ph);
 }
 
 function clampBoxAwayFromProtected<T extends BBox>(
@@ -343,6 +370,7 @@ export interface BurnOutput {
   readonly barStraddleClean: boolean;
   readonly burnedSurfaces: readonly BurnedPageSurface[];
   readonly burnedBarsByPage: ReadonlyMap<number, readonly RasterBBox[]>;
+  readonly imageDecodeFailedPages: readonly number[];
 }
 
 /**
@@ -388,6 +416,7 @@ export async function burnAndRebuildPdf(
   let barStraddleClean = true;
   const burnedSurfaces: BurnedPageSurface[] = [];
   const burnedBarsByPage = new Map<number, RasterBBox[]>();
+  const imageDecodeFailedPages: number[] = [];
 
   for (const page of pages) {
     const pageRedactions = redactions.filter((r) => r.page === page.pageIndex);
@@ -410,6 +439,9 @@ export async function burnAndRebuildPdf(
       canvasAdapter,
       false,
     );
+    if (rendered.imageDecodeFailed === true) {
+      imageDecodeFailedPages.push(page.pageIndex);
+    }
     const { surface, scale, pageWidth, pageHeight } = rendered;
     const scaleX = rendered.scaleX ?? scale;
     const scaleY = rendered.scaleY ?? scale;
@@ -523,12 +555,18 @@ export async function burnAndRebuildPdf(
       }
     }
 
-    // Keep 'annot' (/V) tokens detection-only; drop invisible (Tr=3/alpha=0) and image-occluded text tokens
+    // Keep 'annot' (/V) tokens detection-only; drop invisible (Tr=3/alpha=0) and image/rect-occluded text tokens
     // unconditionally so hidden text never leaks into the rebuilt PDF text layer or --text-out.
     const survivingTokens: PageToken[] = [];
     const intentionallyOverriddenProtectedTokens = new Set<number>();
     for (const { span } of paddedBars) {
-      if (span.category === 'DOB' || span.category === 'ACCOUNT_NUMBER' || span.category === 'STREET_ADDRESS' || span.anchorLabel === 'anchored_ssn') {
+      if (
+        span.category === 'DOB' ||
+        span.category === 'NAME' ||
+        span.category === 'ACCOUNT_NUMBER' ||
+        span.category === 'STREET_ADDRESS' ||
+        span.anchorLabel === 'anchored_ssn'
+      ) {
         for (const idx of span.tokenIndices) {
           if (protectedTokenIndexSet.has(idx)) intentionallyOverriddenProtectedTokens.add(idx);
         }
@@ -670,5 +708,6 @@ export async function burnAndRebuildPdf(
     barStraddleClean,
     burnedSurfaces,
     burnedBarsByPage,
+    imageDecodeFailedPages,
   };
 }

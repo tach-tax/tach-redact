@@ -161,9 +161,9 @@ describe('Headless tach-redact CLI', () => {
     expect(txtContent).toContain('$185,400.00');
     expect(txtContent).not.toContain('900-00-1234');
 
-    // With `--accept-review`, review results exit 0.
+    // With `--accept-review`, review results exit 0 (`--force` required to replace existing output).
     const acceptedCode = await runCli(
-      [w2Path, '--out', outPdf, '--ocr', 'never', '--accept-review'],
+      [w2Path, '--out', outPdf, '--ocr', 'never', '--accept-review', '--force'],
       { writeOut: () => {}, writeErr: () => {} },
     );
     expect(acceptedCode).toBe(0);

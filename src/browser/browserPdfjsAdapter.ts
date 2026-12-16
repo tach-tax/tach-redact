@@ -111,8 +111,14 @@ export class BrowserPdfJsAdapter implements PdfExtractorAdapter {
   }
 
   public async extractPages(pdfBytes: Uint8Array): Promise<readonly PageData[]> {
+    const extra =
+      this.preloadedWasmAssets !== undefined
+        ? { availableWasmDecoders: new Set(this.preloadedWasmAssets.keys()) }
+        : this.wasmUrl !== undefined
+          ? {}
+          : { availableWasmDecoders: null };
     // pdfjs-dist browser module implements getDocument/Util/OPS matching PdfJsModuleLike.
-    return extractPagesWithPdfjs(pdfjs as unknown as PdfJsModuleLike, pdfBytes, this.buildDocOptions());
+    return extractPagesWithPdfjs(pdfjs as unknown as PdfJsModuleLike, pdfBytes, this.buildDocOptions(), extra);
   }
 
   public async renderPageToSurface(
@@ -159,6 +165,28 @@ export class BrowserPdfJsAdapter implements PdfExtractorAdapter {
       // pdfjs-dist v6 accepts OffscreenCanvas/OffscreenCanvasRenderingContext2D at runtime while its .d.ts targets HTMLCanvasElement.
       await page.render(renderParams as Parameters<typeof page.render>[0]).promise;
 
+      // Verify after page.render() whether any painted image XObject resolved to null (decode failure).
+      let imageDecodeFailed = false;
+      try {
+        const opList = await page.getOperatorList();
+        const imgOp = pdfjs.OPS.paintImageXObject;
+        for (let oi = 0; oi < opList.fnArray.length; oi += 1) {
+          if (opList.fnArray[oi] !== imgOp) continue;
+          const args = opList.argsArray[oi];
+          if (!Array.isArray(args) || typeof args[0] !== 'string') continue;
+          const objId = args[0];
+          const objs = page.objs as { has(n: string): boolean; get(n: string): unknown } | undefined;
+          const commonObjs = page.commonObjs as { has(n: string): boolean; get(n: string): unknown } | undefined;
+          if ((objs !== undefined && objs.has(objId) && objs.get(objId) === null) ||
+              (commonObjs !== undefined && commonObjs.has(objId) && commonObjs.get(objId) === null)) {
+            imageDecodeFailed = true;
+            break;
+          }
+        }
+      } catch {
+        // Ignore operator list inspection errors after render.
+      }
+
       return {
         surface,
         scale: clampedScale,
@@ -166,6 +194,7 @@ export class BrowserPdfJsAdapter implements PdfExtractorAdapter {
         scaleY: clampedScale,
         pageWidth: baseVp.width,
         pageHeight: baseVp.height,
+        ...(imageDecodeFailed ? { imageDecodeFailed: true } : {}),
       };
     } finally {
       await loadingTask.destroy();

@@ -107,7 +107,11 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
     category: 'NAME',
     phrases: [
       'your first name and middle initial',
+      'if joint return spouse s first name and middle initial',
+      'if joint return spouse s first name',
       'spouse s first name and middle initial',
+      'spouse s first name',
+      'spouses first name',
       'first name and middle initial',
       'first name',
     ],
@@ -164,6 +168,9 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
       'name of dependent',
       'child s name',
       'qualifying child',
+      'preparer s name',
+      'preparers name',
+      'paid preparer s name',
       'prepared for',
       'registration',
     ],
@@ -246,17 +253,6 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
       'acct number',
       'acct no',
       'acct #',
-      'checking account',
-      'savings account',
-      'customer number',
-      'customer no',
-      'customer id',
-      'driver s license',
-      'drivers license',
-      'driver license',
-      'passport number',
-      'passport',
-      'state id',
       'control number',
       'loan number',
       'policy number',
@@ -266,6 +262,26 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
     isIssuerSide: false,
     allowAddressBelow: false,
     multiRowColumn: true,
+  },
+  {
+    id: 'single_id_number',
+    category: 'ACCOUNT_NUMBER',
+    phrases: [
+      'checking account',
+      'savings account',
+      'customer number',
+      'customer no',
+      'customer id',
+      'driver s license',
+      'drivers license',
+      'driver license',
+      'passport number',
+      'passport no',
+      'state id',
+    ],
+    isIssuerSide: false,
+    allowAddressBelow: false,
+    multiRowColumn: false,
   },
   {
     id: 'dob_anchor',
@@ -345,31 +361,160 @@ export function detectFormTypes(pages: readonly PageData[]): string[] {
   return [...found];
 }
 
-const CONTINUATION_PAGE_RE = /\b(?:continued|page\s+[2-9]\d*\s+of\s+\d+|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
+const EXPLICIT_CONTINUATION_RE =
+  /\b(?:form\s+[a-z0-9-]+\s*\(?\s*continued\s*\)?|continuation\s+(?:sheet|page|statement)|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
+const FULL_FORM_START_HEADER_RE =
+  /\b(?:wage\s+and\s+tax\s+statement|employee(?:'s|s)?\s+social\s+security\s+number|recipient(?:'s|s)?\s+tin|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
+
+function detect1040ExpectedPersonRows(
+  lines: readonly TextLine[],
+): { readonly rows: readonly { readonly role: 'taxpayer' | 'spouse' | 'dependent'; readonly yMin: number; readonly yMax: number; readonly requireTin: boolean }[]; readonly isJoint: boolean } {
+  const rows: { role: 'taxpayer' | 'spouse' | 'dependent'; yMin: number; yMax: number; requireTin: boolean }[] = [];
+  let isJoint = false;
+
+  const isPopulatedDataLine = (line: TextLine | undefined): boolean => {
+    if (line === undefined) return false;
+    const t = line.text.trim();
+    if (t.length < 2) return false;
+    // Reject another header line (e.g. "If joint return, spouse's first name..." or "Home address...")
+    if (/\b(?:first\s+name|last\s+name|social\s+security|home\s+address|city,\s*town|dependents:|filing\s+status|wages,\s*salaries)\b/i.test(t)) {
+      return false;
+    }
+    return /[A-Za-z0-9]/.test(t);
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const txt = line.text;
+
+    if (/\byour\s+first\s+name\b/i.test(txt)) {
+      const next = lines[i + 1];
+      if (isPopulatedDataLine(next)) {
+        rows.push({ role: 'taxpayer', yMin: next!.y - 6, yMax: next!.y + next!.h + 6, requireTin: true });
+      }
+    } else if (/\btaxpayer(?:'s|s)?\s+name\s*:/i.test(txt)) {
+      rows.push({ role: 'taxpayer', yMin: line.y - 6, yMax: line.y + line.h + 6, requireTin: false });
+    }
+
+    if (/\bspouse(?:'s|s)?\s+(?:first\s+name|name)\b/i.test(txt)) {
+      if (/\bspouse(?:'s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
+        isJoint = true;
+        rows.push({ role: 'spouse', yMin: line.y - 6, yMax: line.y + line.h + 6, requireTin: false });
+      } else {
+        const next = lines[i + 1];
+        if (isPopulatedDataLine(next)) {
+          isJoint = true;
+          rows.push({ role: 'spouse', yMin: next!.y - 6, yMax: next!.y + next!.h + 6, requireTin: true });
+        }
+      }
+    }
+
+    if (
+      /\bfilling\s+status\s*:\s*married\s+filing\s+jointly\b/i.test(txt) ||
+      /\bfiling\s+status\s*:\s*married\s+filing\s+jointly\b/i.test(txt) ||
+      /\[[xX✓✔]\]\s*married\s+filing\s+jointly\b/i.test(txt) ||
+      /^\s*married\s+filing\s+jointly\s*$/i.test(txt)
+    ) {
+      isJoint = true;
+    }
+
+    if (/\bdependents?\s*:/i.test(txt)) {
+      if (/\bdependent(?:'s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
+        rows.push({ role: 'dependent', yMin: line.y - 6, yMax: line.y + line.h + 6, requireTin: false });
+      } else {
+        for (let k = i + 1; k < Math.min(lines.length, i + 6); k += 1) {
+          const cand = lines[k]!;
+          if (cand.y - lines[k - 1]!.y > Math.max(cand.h * 3, 30)) break;
+          if (!isPopulatedDataLine(cand)) break;
+          if (/^\s*\d{1,2}[a-z]?\s+[A-Za-z]/i.test(cand.text)) break;
+          rows.push({ role: 'dependent', yMin: cand.y - 6, yMax: cand.y + cand.h + 6, requireTin: false });
+        }
+      }
+    }
+  }
+
+  return { rows, isJoint };
+}
 
 export function detectPageFormInstances(pages: readonly PageData[]): PageFormInstance[] {
   const instances: PageFormInstance[] = [];
   let prevForms = new Set<string>();
 
   for (const page of pages) {
-    const formTypes = detectFormTypesForPage(page);
+    const lines = groupTokensIntoLines(page.tokens);
     const pageText = page.tokens.map((t) => t.str).join(' ');
-    const sharesPrevForm = formTypes.length > 0 && formTypes.every((f) => prevForms.has(f));
-    const isContinuation = page.pageIndex > 0 && sharesPrevForm && CONTINUATION_PAGE_RE.test(pageText);
-    const isJoint1040 =
-      formTypes.includes('1040') &&
-      (/\bmarried\s+filing\s+jointly\b/i.test(pageText) ||
-        /\bspouse(?:'s|s)?\s+(?:name|first\s+name)\s*:/i.test(pageText));
 
-    instances.push({
-      pageIndex: page.pageIndex,
-      formTypes,
-      ...(isContinuation ? { isContinuation: true } : {}),
-      ...(isJoint1040 ? { minTins: 2 } : {}),
-    });
-    if (formTypes.length > 0) {
-      prevForms = new Set(formTypes);
+    // Locate vertical header anchors for each form signature on this page so multiple distinct
+    // forms stacked on one page (e.g. W-2 + 1099-INT) get independent vertical regions.
+    const headerHits: { readonly label: string; readonly y: number }[] = [];
+    const seenLabels = new Set<string>();
+    for (const line of lines) {
+      for (const sig of FORM_SIGNATURES) {
+        if (seenLabels.has(sig.label)) continue;
+        if (sig.re.test(line.text)) {
+          seenLabels.add(sig.label);
+          headerHits.push({ label: sig.label, y: line.y });
+        }
+      }
     }
+    // Fallback for multi-line signatures (e.g. "Wage and Tax\nStatement")
+    for (const label of detectFormTypesForPage(page)) {
+      if (!seenLabels.has(label)) {
+        seenLabels.add(label);
+        headerHits.push({ label, y: 0 });
+      }
+    }
+    headerHits.sort((a, b) => a.y - b.y);
+
+    // Group headers within 55pt vertically into one form region; split headers >= 55pt apart into
+    // distinct vertical regions so a complete W-2 at top cannot satisfy a bare 1099-INT below.
+    const regions: { labels: string[]; yStart: number }[] = [];
+    for (const hit of headerHits) {
+      const last = regions[regions.length - 1];
+      if (last !== undefined && Math.abs(hit.y - last.yStart) < 55) {
+        last.labels.push(hit.label);
+      } else {
+        regions.push({ labels: [hit.label], yStart: hit.y });
+      }
+    }
+
+    if (regions.length === 0) {
+      instances.push({ pageIndex: page.pageIndex, formTypes: [] });
+      continue;
+    }
+
+    const pageFormTypes = headerHits.map((h) => h.label);
+    const sharesPrevForm = pageFormTypes.length > 0 && pageFormTypes.every((f) => prevForms.has(f));
+    // Continuation bypass applies ONLY on explicit continuation/detail sheets that do NOT start a
+    // fresh form with its own primary header block (never generic "Page 2 of 2" or stray "continued").
+    const isContinuationPage =
+      page.pageIndex > 0 &&
+      regions.length === 1 &&
+      sharesPrevForm &&
+      EXPLICIT_CONTINUATION_RE.test(pageText) &&
+      !FULL_FORM_START_HEADER_RE.test(pageText);
+
+    for (let ri = 0; ri < regions.length; ri += 1) {
+      const reg = regions[ri]!;
+      const nextReg = regions[ri + 1];
+      const yMin = ri === 0 ? 0 : Math.max(0, reg.yStart - 10);
+      const yMax = nextReg !== undefined ? Math.max(yMin + 10, nextReg.yStart - 6) : page.height;
+      const regLines = lines.filter((l) => l.y + l.h >= yMin && l.y <= yMax);
+      const has1040 = reg.labels.includes('1040');
+      const f1040Meta = has1040 ? detect1040ExpectedPersonRows(regLines) : undefined;
+      const minTins = f1040Meta?.isJoint ? 2 : undefined;
+
+      instances.push({
+        pageIndex: page.pageIndex,
+        formTypes: reg.labels,
+        ...(regions.length > 1 ? { yMin, yMax } : {}),
+        ...(isContinuationPage ? { isContinuation: true } : {}),
+        ...(minTins !== undefined ? { minTins } : {}),
+        ...(f1040Meta !== undefined && f1040Meta.rows.length > 0 ? { expectedPersonRows: f1040Meta.rows } : {}),
+      });
+    }
+
+    prevForms = new Set(pageFormTypes);
   }
   return instances;
 }
@@ -550,9 +695,142 @@ function extractInlineAfterColon(seg: LineSegment): readonly PageToken[] {
   return seg.tokens.slice(colonIdx + 1);
 }
 
-const INLINE_STOP_TOKEN_RE = /^(?:\||ssn:?|tin:?|ein:?|account:?|acct:?|address:?|dob:?|box|stock:?|plan:?|page|date:?)$/i;
+const INLINE_STOP_TOKEN_RE = /^(?:\||ssn:?|tin:?|ein:?|ptin:?|firm'?s:?|account:?|acct:?|address:?|dob:?|box|stock:?|plan:?|page|date:?)$/i;
 const INLINE_NAME_LABEL_RE = /^(?:recipient|employee|taxpayer|spouse|dependent|child|payee|borrower|student|participant|beneficiary|holder|owner|partner|shareholder|account):$/i;
 const INLINE_ADDR_LABEL_RE = /^(?:address|street|property|residence|premises):$/i;
+
+/**
+ * Strips trailing numeric/SSN/TIN/label/relationship tokens from a candidate name segment
+ * (e.g. "Quillfeather 900 00 1234" -> ["Quillfeather"], "Thackeray 900001235" -> ["Thackeray"],
+ * "Hollis Vandermeer PTIN P01234567" -> ["Hollis", "Vandermeer"]).
+ */
+function stripTrailingNonNameTokens(tokens: readonly PageToken[]): PageToken[] {
+  const out: PageToken[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i]!;
+    const raw = t.str.trim();
+    if (
+      /^\d/.test(raw) ||
+      /^X{3,}/i.test(raw) ||
+      /^(?:ptin|ein|ssn|tin|firm'?s?|relationship|daughter|son|child|spouse|parent|dependent|box|line|phone|email|dob|date)$/i.test(
+        raw.replace(/[:.,]+$/, ''),
+      )
+    ) {
+      break;
+    }
+    out.push(t);
+  }
+  return out;
+}
+
+/**
+ * Finds all non-overlapping anchor rule occurrences inside a single horizontal segment
+ * (handling IRS multi-column headers like "Your first name and middle initial  Last name  Your social security number"
+ * and "Dependents: (1) First name Last name (2) SSN (3) Relationship").
+ */
+interface SubAnchorMatch {
+  readonly rule: AnchorRule;
+  readonly matchedPhrase: string;
+  readonly subSegment: LineSegment;
+  readonly inlineAfterPhrase: readonly PageToken[];
+}
+
+function matchAllAnchorRulesInSegment(seg: LineSegment, ocrUsed: boolean): SubAnchorMatch[] {
+  const flatWords: { readonly word: string; readonly tokIdx: number }[] = [];
+  for (let ti = 0; ti < seg.tokens.length; ti += 1) {
+    const norm = normLabel(seg.tokens[ti]!.str);
+    for (const w of norm.split(' ')) {
+      if (w.length > 0) flatWords.push({ word: w, tokIdx: ti });
+    }
+  }
+  if (flatWords.length === 0) return [];
+
+  interface RawHit {
+    readonly rule: AnchorRule;
+    readonly phrase: string;
+    readonly startWord: number;
+    readonly endWord: number; // exclusive
+    readonly startTok: number;
+    readonly endTok: number; // inclusive
+  }
+
+  const hits: RawHit[] = [];
+  for (const rule of ANCHOR_RULES) {
+    for (const phrase of rule.phrases) {
+      const pWords = phrase.split(' ').filter((w) => w.length > 0);
+      if (pWords.length === 0 || pWords.length > flatWords.length) continue;
+      for (let i = 0; i + pWords.length <= flatWords.length; i += 1) {
+        let ok = true;
+        for (let k = 0; k < pWords.length; k += 1) {
+          if (flatWords[i + k]!.word !== pWords[k]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          hits.push({
+            rule,
+            phrase,
+            startWord: i,
+            endWord: i + pWords.length,
+            startTok: flatWords[i]!.tokIdx,
+            endTok: flatWords[i + pWords.length - 1]!.tokIdx,
+          });
+        }
+      }
+    }
+  }
+
+  if (hits.length === 0) {
+    // Fallback to existing OCR glued / fuzzy anchor match
+    const single = matchAnchorRule(seg.text, ocrUsed);
+    if (single === null) return [];
+    const narrowed = narrowSegmentToMatchedPhrase(seg, single.matchedPhrase);
+    return [{ rule: single.rule, matchedPhrase: single.matchedPhrase, subSegment: narrowed, inlineAfterPhrase: [] }];
+  }
+
+  // Prefer earlier position, then longer phrase (so "spouse s social security number" beats "ssn" and "your first name and middle initial" beats "first name").
+  hits.sort((a, b) => a.startWord - b.startWord || (b.endWord - b.startWord) - (a.endWord - a.startWord));
+  const chosen: RawHit[] = [];
+  let cursor = 0;
+  for (const h of hits) {
+    if (h.startWord < cursor) continue;
+    // Skip short single-word "ssn"/"dob"/"last name" embedded inside an unrelated long sentence unless it's a form header or inline colon.
+    if (h.endWord - h.startWord === 1 && seg.tokens.length > 12 && !seg.text.includes(':') && !/\b(?:first\s+name|dependents|spouse|social\s+security)\b/i.test(seg.text)) {
+      continue;
+    }
+    chosen.push(h);
+    cursor = h.endWord;
+  }
+
+  if (chosen.length === 1) {
+    const h = chosen[0]!;
+    const narrowed = narrowSegmentToMatchedPhrase(seg, h.phrase);
+    const afterToks = seg.tokens.slice(h.endTok + 1);
+    return [{ rule: h.rule, matchedPhrase: h.phrase, subSegment: narrowed, inlineAfterPhrase: afterToks }];
+  }
+
+  const out: SubAnchorMatch[] = [];
+  for (let ci = 0; ci < chosen.length; ci += 1) {
+    const h = chosen[ci]!;
+    const nextH = chosen[ci + 1];
+    const startTok = seg.tokens[h.startTok]!;
+    const endTok = seg.tokens[h.endTok]!;
+    const nextStartTok = nextH !== undefined ? seg.tokens[nextH.startTok] : undefined;
+    const subTokens = seg.tokens.slice(h.startTok, nextH !== undefined ? nextH.startTok : seg.tokens.length);
+    const afterToks = seg.tokens.slice(h.endTok + 1, nextH !== undefined ? nextH.startTok : seg.tokens.length);
+    const subSeg: LineSegment = {
+      ...seg,
+      x: startTok.x,
+      xEnd: endTok.x + endTok.w,
+      nextSiblingX: nextStartTok !== undefined ? nextStartTok.x : seg.nextSiblingX,
+      tokens: subTokens,
+      text: subTokens.map((t) => t.str).join(' '),
+    };
+    out.push({ rule: h.rule, matchedPhrase: h.phrase, subSegment: subSeg, inlineAfterPhrase: afterToks });
+  }
+  return out;
+}
 
 function extractInlineLabeledSpans(
   line: TextLine,
@@ -751,17 +1029,26 @@ function resolveAnchorValue(
   ocrUsed: boolean,
   out: RedactionSpan[],
   counter: { n: number },
+  inlineAfterPhrase: readonly PageToken[] = [],
 ): void {
-  const inlineToks = extractInlineAfterColon(anchor);
+  const inlineColonToks = extractInlineAfterColon(anchor);
+  const inlineToks = inlineColonToks.length > 0 ? inlineColonToks : inlineAfterPhrase;
   const inlineText = inlineToks.map((t) => t.str).join(' ');
 
   if (rule.category === 'NAME') {
     const isRecip = !rule.isIssuerSide;
+    const cleanInline = stripTrailingNonNameTokens(inlineToks);
+    const cleanInlineText = cleanInline.map((t) => t.str).join(' ');
+    const isColonLessBoilerplateContinuation =
+      inlineColonToks.length === 0 &&
+      (/^(?:and|or|of|street|address|zip|code|initial|middle|see|instructions|including|\()/i.test(cleanInlineText) ||
+        isTaxFormBoilerplate(cleanInlineText));
     if (
-      inlineToks.length > 0 &&
-      (looksLikePersonName(inlineText, isRecip) || (rule.allowSingleWordName === true && isValidSingleWordName(inlineText, isRecip)))
+      cleanInline.length > 0 &&
+      !isColonLessBoilerplateContinuation &&
+      (looksLikePersonName(cleanInlineText, isRecip) || (rule.allowSingleWordName === true && isValidSingleWordName(cleanInlineText, isRecip)))
     ) {
-      addSpatialSpan(out, counter, anchor.page, 'NAME', inlineToks, 0.94, rule.id);
+      addSpatialSpan(out, counter, anchor.page, 'NAME', cleanInline, 0.94, rule.id);
       return;
     }
 
@@ -770,10 +1057,22 @@ function resolveAnchorValue(
     let nameCount = 0;
 
     for (const b of below) {
-      const bNameTokens = ocrUsed ? pickOcrNameTokens(b.tokens) : b.tokens;
+      const trimmedB = b.text.trim();
+      // Never strip ZIP code off a City, State ZIP line and mistake "SAN FRANCISCO, CA" for a person name!
+      if (CITY_STATE_ZIP_RE.test(trimmedB)) {
+        break;
+      }
+      // If a row already contains a redaction placeholder (e.g. during self-audit on rebuilt output),
+      // count it as satisfied rather than walking past it into an address/city line.
+      if (/^\[REDACTED:[A-Z_]+\]$/i.test(trimmedB)) {
+        if (trimmedB.toUpperCase() === '[REDACTED:NAME]') nameCount += 1;
+        continue;
+      }
+      const rawNameTokens = ocrUsed ? pickOcrNameTokens(b.tokens) : stripTrailingNonNameTokens(b.tokens);
+      const bNameTokens = rawNameTokens.length > 0 ? rawNameTokens : b.tokens;
       const bNameText = ocrUsed
         ? bNameTokens.map((t) => t.str.replace(/^[^\p{L}&]+|[^\p{L}&]+$/gu, '')).filter((s) => s.length > 0).join(' ')
-        : b.text;
+        : bNameTokens.map((t) => t.str).join(' ');
 
       const matchesMultiWord = looksLikePersonName(bNameText, isRecip, ocrUsed);
       const matchesSingleWord =
@@ -833,10 +1132,27 @@ function resolveAnchorValue(
   }
 
   if (rule.category === 'ACCOUNT_NUMBER') {
-    const candidates =
-      inlineToks.length > 0
-        ? [{ tokens: inlineToks, text: inlineText }]
-        : findSegmentsBelow(anchor, allSegments, rule.multiRowColumn === true ? 15 : 1, false);
+    // Check inline tokens (with or without colon, e.g. "Customer no. 4455667788" or "Driver license CO 12-345-6789")
+    // FIRST so single-value inline labels never walk down into unrelated lines below!
+    if (inlineToks.length > 0) {
+      const joinedInline = inlineToks.map((t) => t.str).join(' ');
+      const groupedInline = inlineToks.filter((t) => /^[0-9*•●#X-]+$/i.test(t.str) && /\d/.test(t.str));
+      if (groupedInline.length >= 2 && isPlausibleAccountValue(joinedInline)) {
+        addSpatialSpan(out, counter, anchor.page, 'ACCOUNT_NUMBER', groupedInline, 0.94, rule.id);
+        return;
+      }
+      const plausibleInline = inlineToks.filter((t) => isPlausibleAccountValue(t.str));
+      if (plausibleInline.length > 0) {
+        addSpatialSpan(out, counter, anchor.page, 'ACCOUNT_NUMBER', plausibleInline, 0.94, rule.id);
+        return;
+      }
+      // If this was a single-value identity anchor with an inline value attempt (like "Driver license CO ..."),
+      // do not fall through to unrelated lines below unless no value was on the same line.
+      if (rule.multiRowColumn !== true && inlineToks.some((t) => /\d/.test(t.str))) {
+        return;
+      }
+    }
+    const candidates = findSegmentsBelow(anchor, allSegments, rule.multiRowColumn === true ? 15 : 1, false);
     let matchedAny = false;
     for (const c of candidates) {
       // Collect all plausible account tokens (handles grouped account numbers like "1234 5678 9012 3456"!)
@@ -845,6 +1161,7 @@ function resolveAnchorValue(
       if (groupedDigitTokens.length >= 2 && isPlausibleAccountValue(joinedClean)) {
         addSpatialSpan(out, counter, anchor.page, 'ACCOUNT_NUMBER', groupedDigitTokens, 0.94, rule.id);
         matchedAny = true;
+        if (rule.multiRowColumn !== true) return;
         continue;
       }
       const plausible = c.tokens.filter((t) => isPlausibleAccountValue(t.str));
@@ -1232,35 +1549,48 @@ export function detectSpatialSpans(page: PageData, options: SpatialOptions): Red
 
   for (const seg of segments) {
     if (isNumericOrTabularSegment(seg)) continue;
-    const matched = matchAnchorRule(seg.text, page.ocrUsed);
-    if (matched === null) continue;
-    if (matched.rule.isIssuerSide && !options.redactEin) {
-      issuerOwnedSegments.add(seg);
-      // Stop issuer block at first City/State/ZIP line; NEVER let `issuer_ein` swallow recipient lines below!
-      if (matched.rule.allowAddressBelow) {
-        for (const child of findSegmentsBelow(seg, segments, 4, false, true)) {
-          issuerOwnedSegments.add(child);
-        }
-      } else if (!/\b\d{2}-\d{7}\b/.test(seg.text)) {
-        for (const child of findSegmentsBelow(seg, segments, 1, false, false)) {
-          if (/\b\d{2}-\d{7}\b/.test(child.text)) {
+    const matches = matchAllAnchorRulesInSegment(seg, page.ocrUsed);
+    if (matches.length === 0) continue;
+
+    for (const matched of matches) {
+      if (matched.rule.isIssuerSide && !options.redactEin) {
+        issuerOwnedSegments.add(matched.subSegment);
+        // Stop issuer block at first City/State/ZIP line; NEVER let `issuer_ein` swallow recipient lines below!
+        if (matched.rule.allowAddressBelow) {
+          for (const child of findSegmentsBelow(matched.subSegment, segments, 4, false, true)) {
             issuerOwnedSegments.add(child);
           }
-        }
-      }
-      if (matched.rule.id === 'issuer_ein') {
-        const inlineToks = extractInlineAfterColon(seg);
-        const cands = inlineToks.length > 0 ? [{ tokens: inlineToks, text: inlineToks.map((t) => t.str).join(' ') }] : findSegmentsBelow(seg, segments, 1, false);
-        for (const c of cands) {
-          if (/\b\d{3}-\d{2}-\d{4}\b/.test(c.text)) {
-            addSpatialSpan(out, counter, page.pageIndex, 'SSN', c.tokens, 0.96, 'payer_ssn');
+        } else if (!/\b\d{2}-\d{7}\b/.test(matched.subSegment.text)) {
+          for (const child of findSegmentsBelow(matched.subSegment, segments, 1, false, false)) {
+            if (/\b\d{2}-\d{7}\b/.test(child.text)) {
+              issuerOwnedSegments.add(child);
+            }
           }
         }
+        if (matched.rule.id === 'issuer_ein') {
+          const inlineToks = extractInlineAfterColon(matched.subSegment);
+          const cands =
+            inlineToks.length > 0
+              ? [{ tokens: inlineToks, text: inlineToks.map((t) => t.str).join(' ') }]
+              : findSegmentsBelow(matched.subSegment, segments, 1, false);
+          for (const c of cands) {
+            if (/\b\d{3}-\d{2}-\d{4}\b/.test(c.text)) {
+              addSpatialSpan(out, counter, page.pageIndex, 'SSN', c.tokens, 0.96, 'payer_ssn');
+            }
+          }
+        }
+        continue;
       }
-      continue;
+      resolveAnchorValue(
+        matched.rule,
+        matched.subSegment,
+        segments,
+        page.ocrUsed,
+        out,
+        counter,
+        matched.inlineAfterPhrase,
+      );
     }
-    const narrowedAnchor = narrowSegmentToMatchedPhrase(seg, matched.matchedPhrase);
-    resolveAnchorValue(matched.rule, narrowedAnchor, segments, page.ocrUsed, out, counter);
   }
 
   detectUnanchoredAddressBlocks(segments, issuerOwnedSegments, page.ocrUsed, out, counter);

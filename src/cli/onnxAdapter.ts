@@ -85,9 +85,9 @@ export class NodeOnnxNerAdapter implements OnnxNerAdapter {
   }
 
   public static async load(modelPath: string, tokenizerPath: string): Promise<NodeOnnxNerAdapter> {
+    enforceOrtTelemetryDisabled();
     verifyFileSha256(modelPath, EXPECTED_NER_MODEL_Q4_SHA256, 'ONNX NER model');
     verifyFileSha256(tokenizerPath, EXPECTED_NER_TOKENIZER_SHA256, 'ONNX NER tokenizer');
-    enforceOrtTelemetryDisabled();
 
     let ort: OrtModuleLike;
     try {

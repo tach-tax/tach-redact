@@ -22,11 +22,12 @@ import {
   degrees,
   popGraphicsState,
   pushGraphicsState,
+  rgb,
   setTextRenderingMode,
 } from 'pdf-lib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli/cli.ts';
-import { NodeCanvasAdapter, NodePdfJsAdapter, redactPdfBufferNode } from '../src/cli/index.ts';
+import { NodeCanvasAdapter, NodePdfJsAdapter, redactPdfBufferNode, redactPdfFile } from '../src/cli/index.ts';
 import { NodeTesseractOcrAdapter } from '../src/cli/ocrAdapter.ts';
 import { detectBarcodeRegions, findUnexplainedGlyphClusters, buildInkMask, INK_LUMA_THRESHOLD } from '../src/core/inkMap.ts';
 import { detectPatternSpans } from '../src/core/patterns.ts';
@@ -581,4 +582,431 @@ describe('Release hardening regressions (v0.3.0)', () => {
       await ocr.dispose();
     }
   }, 30_000);
+
+  it('never misclassifies unformatted 9-digit tax amounts ("1a Wages 123456789") as SSN/ITIN and never spills DL/customer anchors into tax years or dollars', async () => {
+    // 1. Bare 9-digit wage amounts on Form 1040 must NOT become SSN/ITIN
+    const docWages = await PDFDocument.create();
+    const pw = docWages.addPage([612, 792]);
+    const fw = await docWages.embedFont(StandardFonts.Helvetica);
+    pw.drawText('Form 1040 2025', { x: 40, y: 740, size: 12, font: fw });
+    pw.drawText('Taxpayer Name: Alex Example', { x: 40, y: 710, size: 10, font: fw });
+    pw.drawText('1a Wages 123456789', { x: 40, y: 680, size: 10, font: fw });
+    pw.drawText('1b Other income 987654321', { x: 40, y: 660, size: 10, font: fw });
+    const resWages = await redactPdfBufferNode(new Uint8Array(await docWages.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(resWages.report.countsByCategory.SSN).toBe(0);
+    expect(resWages.report.countsByCategory.ITIN).toBe(0);
+    expect(resWages.report.assurance.level).not.toBe('verified');
+    expect(resWages.redactedText).toContain('123456789');
+    expect(resWages.redactedText).toContain('987654321');
+    expect(resWages.redactedText).not.toContain('Alex Example');
+
+    // 2. Single-value DL/customer/savings labels must NOT spill onto "Total interest paid in 2025: $1,250.00" or "Savings bonds 2025"
+    const docProbe = await PDFDocument.create();
+    const pp = docProbe.addPage([612, 792]);
+    const fp = await docProbe.embedFont(StandardFonts.Helvetica);
+    pp.drawText('Form 1099-INT Interest Income 2025', { x: 40, y: 740, size: 12, font: fp });
+    pp.drawText('Recipient SSN: 900-00-1234', { x: 40, y: 710, size: 10, font: fp });
+    pp.drawText('Recipient Name: Alex Example', { x: 40, y: 690, size: 10, font: fp });
+    pp.drawText('Customer no. 4455667788', { x: 40, y: 665, size: 10, font: fp });
+    pp.drawText('Driver license CO 12-345-6789', { x: 40, y: 645, size: 10, font: fp });
+    pp.drawText('Total interest paid in 2025: $1,250.00', { x: 40, y: 625, size: 10, font: fp });
+    pp.drawText('Savings bonds 2025', { x: 40, y: 605, size: 10, font: fp });
+    const resProbe = await redactPdfBufferNode(new Uint8Array(await docProbe.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(resProbe.redactedText).not.toContain('4455667788');
+    expect(resProbe.redactedText).not.toContain('12-345-6789');
+    expect(resProbe.redactedText).toContain('2025');
+    expect(resProbe.redactedText).toContain('$1,250.00');
+    expect(resProbe.redactedText).toContain('Savings bonds 2025');
+  });
+
+  it('drops partially occluded trailing names, gapped TJ Tr=3, char-spaced Tr=3, gapped TJ under noise, and white-out-and-retype hidden text', async () => {
+    const noiseCanvas = createCanvas(300, 80);
+    const nctx = noiseCanvas.getContext('2d');
+    nctx.fillStyle = '#ffffff';
+    nctx.fillRect(0, 0, 300, 80);
+    nctx.fillStyle = '#222222';
+    for (let y = 0; y < 80; y += 3) {
+      for (let x = 0; x < 300; x += 3) {
+        if ((x * 7 + y * 13) % 2 === 0) nctx.fillRect(x, y, 2, 2);
+      }
+    }
+    const noisePng = noiseCanvas.toBuffer('image/png');
+
+    // 1. Partial-line occlusion: single text item with ONLY trailing name covered by opaque noise image
+    const docPartial = await PDFDocument.create();
+    const p1 = docPartial.addPage([612, 792]);
+    const f1 = await docPartial.embedFont(StandardFonts.Helvetica);
+    p1.drawText('Form W-2 2025  SSN: 900-00-1234', { x: 40, y: 740, size: 11, font: f1 });
+    p1.drawText('Annual statement for the current tax filing year prepared for Marigold Thackeray', {
+      x: 40,
+      y: 680,
+      size: 11,
+      font: f1,
+    });
+    const img1 = await docPartial.embedPng(noisePng);
+    // Cover ONLY "Marigold Thackeray" at the right end of the line
+    p1.drawImage(img1, { x: 335, y: 672, width: 140, height: 22 });
+    const resPartial = await redactPdfBufferNode(new Uint8Array(await docPartial.save()), {
+      enableNer: false,
+      ocrMode: 'auto',
+      verifyOutputPixels: false,
+    });
+    expect(resPartial.redactedText).not.toContain('Marigold');
+    expect(resPartial.redactedText).not.toContain('Thackeray');
+    expect(resPartial.redactedText).toContain('Annual statement');
+    const partialLayer = await extractText(resPartial.pdfBytes);
+    expect(partialLayer).not.toContain('Marigold');
+    expect(partialLayer).not.toContain('Thackeray');
+
+    // 2. White-out rectangle + retype on top
+    const docWhiteout = await PDFDocument.create();
+    const p2 = docWhiteout.addPage([612, 792]);
+    const f2 = await docWhiteout.embedFont(StandardFonts.Helvetica);
+    p2.drawText('Form 1099-INT 2025  SSN: 900-00-1234', { x: 40, y: 740, size: 11, font: f2 });
+    p2.drawText('Prepared for Marigold Thackeray', { x: 40, y: 680, size: 11, font: f2 });
+    p2.drawRectangle({ x: 36, y: 672, width: 260, height: 22, color: rgb(1, 1, 1) });
+    p2.drawText('Summary of interest income reported', { x: 40, y: 680, size: 11, font: f2 });
+    const resWhiteout = await redactPdfBufferNode(new Uint8Array(await docWhiteout.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(resWhiteout.redactedText).not.toContain('Marigold');
+    expect(resWhiteout.redactedText).not.toContain('Thackeray');
+    expect(resWhiteout.redactedText).toContain('Summary of interest income reported');
+    const whiteoutLayer = await extractText(resWhiteout.pdfBytes);
+    expect(whiteoutLayer).not.toContain('Marigold');
+    expect(whiteoutLayer).not.toContain('Thackeray');
+
+    // 3. Gapped TJ array with Tr=3 and char-spaced 3 Tr 9 Tc (raw PDF operators)
+    const docRawOps = await PDFDocument.create();
+    const p3 = docRawOps.addPage([612, 792]);
+    const f3 = await docRawOps.embedFont(StandardFonts.Helvetica);
+    p3.drawText('Form W-2 Wage and Tax Statement 2025  SSN: 900-00-1234', { x: 40, y: 740, size: 11, font: f3 });
+    p3.drawText('Box 1 Wages: $95,000.00', { x: 40, y: 620, size: 11, font: f3 });
+    const rawStream = docRawOps.context.stream(
+      'BT 3 Tr /F1 12 Tf 40 700 Td [(Thackeray) -5000 (Marigold) -5000 (Quillfeather)] TJ 0 -24 Td 9 Tc (SecretName) Tj ET',
+    );
+    const rawRef = docRawOps.context.register(rawStream);
+    const existing = p3.node.Contents();
+    if (existing !== undefined) {
+      p3.node.set(PDFName.of('Contents'), docRawOps.context.obj([existing, rawRef]));
+    }
+    const resRawOps = await redactPdfBufferNode(new Uint8Array(await docRawOps.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(resRawOps.redactedText).not.toContain('Thackeray');
+    expect(resRawOps.redactedText).not.toContain('Marigold');
+    expect(resRawOps.redactedText).not.toContain('Quillfeather');
+    expect(resRawOps.redactedText).not.toContain('SecretName');
+    const rawLayer = await extractText(resRawOps.pdfBytes);
+    expect(rawLayer).not.toContain('Thackeray');
+    expect(rawLayer).not.toContain('Marigold');
+    expect(rawLayer).not.toContain('Quillfeather');
+    expect(rawLayer).not.toContain('SecretName');
+  });
+
+  it('redacts realistic Form 1040 multi-column taxpayer/spouse/dependent/preparer names + Phone no., and enforces per-region & per-role form floors', async () => {
+    // 1. Realistic multi-column Form 1040 (single-line column headers + merged Last/SSN + Phone no. + Preparer's name)
+    const doc1040 = await PDFDocument.create();
+    const p = doc1040.addPage([612, 792]);
+    const f = await doc1040.embedFont(StandardFonts.Helvetica);
+    const line = (y: number, txt: string) => p.drawText(txt, { x: 40, y, size: 10, font: f });
+    line(750, 'Form 1040 U.S. Individual Income Tax Return 2025');
+    line(732, 'Your first name and middle initial  Last name    Your social security number');
+    line(714, 'Jordan Q                             Quillfeather 900 00 1234');
+    line(696, "If joint return, spouse's first name Last name    Spouse's social security number");
+    line(678, 'Marigold T                           Thackeray    900001235');
+    line(660, 'Home address (number and street)      Apt. no.');
+    line(642, '4821 Larkspur Hollow Road             12B');
+    line(624, 'City, town, or post office            State ZIP code');
+    line(606, 'Bellweather                           CO    80301-4455');
+    line(588, 'Dependents: (1) First name Last name (2) SSN (3) Relationship');
+    line(570, 'Wren Quillfeather                    900-00-1236 Daughter');
+    line(552, '1a Wages, salaries, tips ............ 125,000.');
+    line(534, '35a Refund ......................... 2,310.');
+    line(516, 'b Routing number 021000021 c Type Checking d Account number 000123456789');
+    line(498, 'Phone no. 555-010-4477   Email address jordan.q@example.com');
+    line(480, 'Date of birth 04/17/1986  Identity Protection PIN 123456');
+    line(462, "Preparer's name Hollis Vandermeer PTIN P01234567 Firm's EIN 12-3456789");
+
+    const res1040 = await redactPdfBufferNode(new Uint8Array(await doc1040.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    for (const secret of [
+      'Jordan',
+      'Quillfeather',
+      'Marigold',
+      'Thackeray',
+      'Wren',
+      'Hollis',
+      'Vandermeer',
+      '900 00 1234',
+      '900001235',
+      '900-00-1236',
+      '4821 Larkspur',
+      '021000021',
+      '000123456789',
+      '555-010-4477',
+      'jordan.q@example.com',
+      '04/17/1986',
+      'P01234567',
+    ]) {
+      expect(res1040.redactedText, `leaked ${secret}`).not.toContain(secret);
+    }
+    expect(res1040.redactedText).toContain('125,000.');
+    expect(res1040.redactedText).toContain('2,310.');
+    expect(res1040.redactedText).toContain('12-3456789');
+
+    // 2. Stacked W-2 + bare 1099-INT on the SAME page MUST trigger EXPECTED_IDENTIFIER_MISSING
+    const docStacked = await PDFDocument.create();
+    const ps = docStacked.addPage([612, 792]);
+    const fs = await docStacked.embedFont(StandardFonts.Helvetica);
+    ps.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 11, font: fs });
+    ps.drawText('Employee SSN: 900-00-1234', { x: 40, y: 720, size: 10, font: fs });
+    ps.drawText('Employee Name: Alex Example', { x: 40, y: 700, size: 10, font: fs });
+    ps.drawText('742 Evergreen Terrace', { x: 40, y: 680, size: 10, font: fs });
+    ps.drawText('Form 1099-INT Interest Income 2025', { x: 40, y: 340, size: 11, font: fs });
+    ps.drawText('Box 1 Interest income: $410.00', { x: 40, y: 320, size: 10, font: fs });
+    const resStacked = await redactPdfBufferNode(new Uint8Array(await docStacked.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(resStacked.report.assurance.reasons.some((r) => r.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(true);
+
+    // 3. Page 2 bare W-2 with "Page 2 of 2" or "continued" MUST NOT bypass page-2 floor
+    const docCont = await PDFDocument.create();
+    const fc = await docCont.embedFont(StandardFonts.Helvetica);
+    const cp1 = docCont.addPage([612, 792]);
+    cp1.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 11, font: fc });
+    cp1.drawText('Employee SSN: 900-00-1234  Employee Name: Alex Example', { x: 40, y: 710, size: 10, font: fc });
+    cp1.drawText('742 Evergreen Terrace', { x: 40, y: 690, size: 10, font: fc });
+    const cp2 = docCont.addPage([612, 792]);
+    cp2.drawText('Form W-2 Wage and Tax Statement 2025  Page 2 of 2', { x: 40, y: 740, size: 11, font: fc });
+    cp2.drawText('Box 1 Wages (continued): $50,000.00', { x: 40, y: 700, size: 10, font: fc });
+    const resCont = await redactPdfBufferNode(new Uint8Array(await docCont.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(
+      resCont.report.assurance.reasons.some((r) => r.code === 'EXPECTED_IDENTIFIER_MISSING' && r.pages?.includes(1)),
+    ).toBe(true);
+
+    // 4. Joint 1040 with taxpayer + dependent SSNs (missing spouse SSN) MUST trigger EXPECTED_IDENTIFIER_MISSING
+    const docMissingSpouse = await PDFDocument.create();
+    const pm = docMissingSpouse.addPage([612, 792]);
+    const fm = await docMissingSpouse.embedFont(StandardFonts.Helvetica);
+    pm.drawText('Form 1040 U.S. Individual Income Tax Return 2025', { x: 40, y: 750, size: 11, font: fm });
+    pm.drawText('Your first name and middle initial  Last name  Your social security number', { x: 40, y: 730, size: 10, font: fm });
+    pm.drawText('Jordan Q  Quillfeather  900-00-1234', { x: 40, y: 712, size: 10, font: fm });
+    pm.drawText("If joint return, spouse's first name Last name  Spouse's social security number", { x: 40, y: 694, size: 10, font: fm });
+    pm.drawText('Marigold T  Thackeray', { x: 40, y: 676, size: 10, font: fm });
+    pm.drawText('Dependents: (1) First name Last name (2) SSN', { x: 40, y: 640, size: 10, font: fm });
+    pm.drawText('Wren Quillfeather  900-00-1236', { x: 40, y: 622, size: 10, font: fm });
+    const resMissingSpouse = await redactPdfBufferNode(new Uint8Array(await docMissingSpouse.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(
+      resMissingSpouse.report.assurance.reasons.some(
+        (r) => r.code === 'EXPECTED_IDENTIFIER_MISSING' && /spouse SSN/i.test(r.message),
+      ),
+    ).toBe(true);
+  });
+
+  it('redacts "Birth: 17 April 1986", spares "Date sold: 2025-04-17", and flags grouped digits & unanchored birth-era dates without audit=pass', async () => {
+    // 1. Birth: 17 April 1986 redacted; Date sold: 2025-04-17 preserved without suspicious residual
+    const docOk = await PDFDocument.create();
+    const po = docOk.addPage([612, 792]);
+    const fo = await docOk.embedFont(StandardFonts.Helvetica);
+    po.drawText('Form 1099-B 2025', { x: 40, y: 740, size: 11, font: fo });
+    po.drawText('Recipient SSN: 900-00-1234', { x: 40, y: 715, size: 10, font: fo });
+    po.drawText('Recipient Name: Alex Example', { x: 40, y: 695, size: 10, font: fo });
+    po.drawText('Birth: 17 April 1986', { x: 40, y: 675, size: 10, font: fo });
+    po.drawText('Date sold: 2025-04-17   Proceeds: $1,250.00', { x: 40, y: 655, size: 10, font: fo });
+    const resOk = await redactPdfBufferNode(new Uint8Array(await docOk.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(resOk.redactedText).not.toContain('17 April 1986');
+    expect(resOk.redactedText).toContain('2025-04-17');
+    expect(resOk.report.selfAudit.residualSuspiciousCount).toBe(0);
+
+    // 2. Standalone grouped digits ("1234 5678 9012") and unanchored birth-era date ("17 April 1986") trigger review & verdict !== pass
+    const docSusp = await PDFDocument.create();
+    const ps = docSusp.addPage([612, 792]);
+    const fs = await docSusp.embedFont(StandardFonts.Helvetica);
+    ps.drawText('Statement 2025', { x: 40, y: 740, size: 11, font: fs });
+    ps.drawText('SSN: 900-00-1234', { x: 40, y: 715, size: 10, font: fs });
+    ps.drawText('1234 5678 9012', { x: 40, y: 685, size: 10, font: fs });
+    ps.drawText('17 April 1986', { x: 40, y: 660, size: 10, font: fs });
+    const resSusp = await redactPdfBufferNode(new Uint8Array(await docSusp.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(resSusp.report.selfAudit.residualSuspiciousCount).toBeGreaterThanOrEqual(2);
+    expect(resSusp.report.selfAudit.passed).toBe(false);
+    expect(resSusp.report.assurance.level).toBe('review');
+    expect(resSusp.report.assurance.reasons.some((r) => r.code === 'UNVERIFIED_RESIDUAL_CONTENT')).toBe(true);
+  });
+
+  it('covers full 1D barcode extent, detects 65-bar USPS IMb (heights 3.6/7.0/10.4pt), and detects 90pt QR codes', () => {
+    const scale = 2; // 144 DPI
+    const w = 900;
+    const h = 500;
+    const c = createCanvas(w, h);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#000000';
+
+    // 1. Full 1D barcode spanning x=40..256pt (80..512px) including wide bars and 6.5pt gaps
+    let bxPt = 40;
+    let bi = 0;
+    while (bxPt < 252) {
+      const barW = bi % 5 === 0 ? 5.0 : bi % 3 === 0 ? 3.2 : 1.5;
+      ctx.fillRect(Math.round(bxPt * scale), 60, Math.round(barW * scale), 72);
+      bxPt += barW + (bi % 4 === 0 ? 6.5 : 2.5);
+      bi += 1;
+    }
+
+    // 2. USPS Intelligent Mail Barcode (IMb): 65 vertical bars, 1.4pt wide, 3.3pt pitch, heights 3.6 / 7.0 / 10.4pt
+    const imbYCenterPt = 110;
+    for (let i = 0; i < 65; i += 1) {
+      const state = i % 4; // 0=tracker, 1=ascender, 2=descender, 3=full
+      const topPt = state === 1 || state === 3 ? imbYCenterPt - 5.2 : imbYCenterPt - 1.8;
+      const hPt = state === 0 ? 3.6 : state === 3 ? 10.4 : 7.0;
+      ctx.fillRect(Math.round((40 + i * 3.3) * scale), Math.round(topPt * scale), Math.round(1.4 * scale), Math.round(hPt * scale));
+    }
+
+    // 3. Real 90pt Version-1 QR-scale 21x21 symbol (module = 90/21 = 4.29pt = ~8.6px) at x=320..410pt, y=40..130pt
+    const modPx = Math.round((90 / 21) * scale);
+    const qrX0 = 320 * scale;
+    const qrY0 = 40 * scale;
+    for (let r = 0; r < 21; r += 1) {
+      for (let col = 0; col < 21; col += 1) {
+        // Finder patterns at 3 corners + pseudo-random data modules
+        const inFinder =
+          (r < 7 && col < 7) || (r < 7 && col >= 14) || (r >= 14 && col < 7);
+        let dark = false;
+        if (inFinder) {
+          const lr = r < 7 ? r : r - 14;
+          const lc = col < 7 ? col : col - 14;
+          dark = lr === 0 || lr === 6 || lc === 0 || lc === 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4);
+        } else {
+          dark = ((r * 7 + col * 11 + ((r * col) >> 1) + (r >> 1)) & 1) === 0;
+        }
+        if (dark) {
+          ctx.fillRect(qrX0 + col * modPx, qrY0 + r * modPx, modPx, modPx);
+        }
+      }
+    }
+
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+    const luma = new Uint8Array(w * h);
+    for (let i = 0, p = 0; p < luma.length; i += 4, p += 1) {
+      luma[p] = (77 * rgba[i]! + 150 * rgba[i + 1]! + 29 * rgba[i + 2]!) >> 8;
+    }
+    const analysis = findUnexplainedGlyphClusters({ data: luma, width: w, height: h }, w / scale, h / scale, [], scale, scale);
+
+    // Full 1D barcode coverage check (x ~ 40..256pt, NOT truncated at 140pt!)
+    const box1D = analysis.barcodeBoxes.find((b) => b.y < 60 && b.x < 60);
+    expect(box1D).toBeDefined();
+    expect(box1D!.x).toBeLessThanOrEqual(42);
+    expect(box1D!.x + box1D!.w).toBeGreaterThanOrEqual(248);
+
+    // USPS IMb detected
+    const boxImb = analysis.barcodeBoxes.find((b) => b.y >= 95 && b.y <= 120 && b.w >= 180);
+    expect(boxImb).toBeDefined();
+
+    // 90pt QR detected
+    const boxQr = analysis.barcodeBoxes.find((b) => b.x >= 310 && b.w >= 80 && b.h >= 80);
+    expect(boxQr).toBeDefined();
+  });
+
+  it('enforces --force overwrite policy, neutral outputFile JSON, sanitized extra-arg errors, redactPdfFile PDF/text collision guard, and structured blocked on ocrMode=always without OCR data', async () => {
+    const dir = makeTempDir('tach-redact-cli-r2-');
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    page.drawText('Form W-2 2025  SSN: 900-00-1234  Name: Alex Example', { x: 40, y: 740, size: 11, font });
+    const bytes = new Uint8Array(await doc.save());
+
+    const inPath = join(dir, 'Alex_Example_W2.pdf');
+    const piiOutPath = join(dir, 'Alex_Example_Out_900-00-1234.pdf');
+    writeFileSync(inPath, bytes);
+
+    // 1. Extra positional argument error must NOT echo raw PII path
+    const errLines: string[] = [];
+    const extraCode = await runCli([inPath, '--out', piiOutPath, 'EXTRA_SECRET_900-00-9999.pdf'], {
+      writeOut: () => {},
+      writeErr: (l) => errLines.push(l),
+    });
+    expect(extraCode).toBe(2);
+    expect(errLines.join('\n')).not.toContain('EXTRA_SECRET');
+
+    // 2. First write succeeds and neutralizes BOTH inputFile AND outputFile in --report-json by default
+    const outLines: string[] = [];
+    const firstCode = await runCli(
+      [inPath, '--out', piiOutPath, '--no-ner', '--ocr', 'never', '--no-pixel-verify', '--report-json', '--accept-review'],
+      { writeOut: (l) => outLines.push(l), writeErr: () => {} },
+    );
+    expect(firstCode).toBe(0);
+    const jsonOut = outLines.join('\n');
+    expect(jsonOut).not.toContain('Alex_Example');
+    expect(jsonOut).not.toContain('900-00-1234');
+    expect(JSON.parse(jsonOut).outputFile).toBe('output-1.pdf');
+
+    // 3. Re-running onto existing output WITHOUT --force MUST refuse; WITH --force succeeds
+    await expect(
+      runCli([inPath, '--out', piiOutPath, '--no-ner', '--ocr', 'never', '--no-pixel-verify', '--accept-review'], {
+        writeOut: () => {},
+        writeErr: () => {},
+      }),
+    ).rejects.toThrow(/--force/i);
+
+    const forceCode = await runCli(
+      [inPath, '--out', piiOutPath, '--force', '--no-ner', '--ocr', 'never', '--no-pixel-verify', '--accept-review'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(forceCode).toBe(0);
+
+    // 4. Direct API redactPdfFile refuses identical outputPath and textOutPath
+    await expect(
+      redactPdfFile(inPath, join(dir, 'same.pdf'), {
+        textOutPath: join(dir, 'same.pdf'),
+        enableNer: false,
+        ocrMode: 'never',
+        verifyOutputPixels: false,
+      }),
+    ).rejects.toThrow(/collid|differ/i);
+
+    // 5. ocrMode='always' without OCR assets returns structured `blocked` instead of throwing (matching Browser parity)
+    const missingOcrRes = await redactPdfBufferNode(bytes, {
+      enableNer: false,
+      ocrMode: 'always',
+      ocrDataPath: join(dir, 'nonexistent-eng.traineddata'),
+      verifyOutputPixels: false,
+    });
+    expect(missingOcrRes.report.assurance.level).toBe('blocked');
+    expect(missingOcrRes.withheld).toBe(true);
+    expect(missingOcrRes.pdfBytes.byteLength).toBe(0);
+  });
 });

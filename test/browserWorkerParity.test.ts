@@ -553,19 +553,21 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     expect(blockedRes.afterPreviewBase64).toBe('');
     expect(blockedRes.beforePreviewBase64.length).toBeGreaterThan(100);
 
-    // 3. SHA-256 verification rejects tampered OCR assets and missing ortWasmBytes
+    // 3. SHA-256 verification rejects tampered OCR assets, missing ortWasmBytes, and 1-byte pdf.js WASM
     const badInit = await evalBrowser<{
       type: string;
       ocrReady: boolean;
       ocrWarning?: string;
       nerReady: boolean;
       nerWarning?: string;
+      pdfjsWasmWarning?: string;
     }>(
       `window.__initWorkerCustom({
         tesseractWasmBytes: new Uint8Array([1, 2, 3, 4]).buffer,
         tesseractLangBytes: new Uint8Array([5, 6, 7, 8]).buffer,
         nerModelBytes: new Uint8Array([9, 10, 11, 12]).buffer,
-        nerTokenizerJson: "{}"
+        nerTokenizerJson: "{}",
+        pdfjsWasmAssets: { "openjpeg.wasm": new Uint8Array([0]).buffer }
       })`,
     );
     expect(badInit.type).toBe('ready');
@@ -573,9 +575,43 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     expect(badInit.ocrWarning).toMatch(/SHA-256|integrity/i);
     expect(badInit.nerReady).toBe(false);
     expect(badInit.nerWarning).toMatch(/ortWasmBytes/i);
+    expect(badInit.pdfjsWasmWarning).toMatch(/SHA-256|integrity|openjpeg/i);
 
-    // Re-init clean worker assets so afterAll / subsequent checks stay consistent
+    // Re-init clean worker assets (WITHOUT pdfjsWasmAssets) and verify a mixed selectable-text + JPXDecode PDF fails closed as blocked!
     const cleanInit = await evalBrowser<{ type: string; ocrReady: boolean }>('window.__initWorker()');
     expect(cleanInit.ocrReady).toBe(true);
+
+    const { PDFName, StandardFonts } = await import('pdf-lib');
+    const mixedJpxDoc = await PDFDocument.create();
+    const mp = mixedJpxDoc.addPage([612, 792]);
+    const mf = await mixedJpxDoc.embedFont(StandardFonts.Helvetica);
+    mp.drawText('Form W-2 2025  SSN: 900-00-1234', { x: 40, y: 740, size: 11, font: mf });
+    const jpxStream = mixedJpxDoc.context.stream(new Uint8Array([0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50]), {
+      Type: 'XObject',
+      Subtype: 'Image',
+      Width: 100,
+      Height: 100,
+      ColorSpace: 'DeviceRGB',
+      BitsPerComponent: 8,
+      Filter: 'JPXDecode',
+    });
+    const jpxRef = mixedJpxDoc.context.register(jpxStream);
+    mp.node.setXObject(PDFName.of('JpxScan'), jpxRef);
+    const jpxContent = mixedJpxDoc.context.stream('q 400 0 0 400 40 200 cm /JpxScan Do Q');
+    const jpxContentRef = mixedJpxDoc.context.register(jpxContent);
+    const existingM = mp.node.Contents();
+    if (existingM !== undefined) {
+      mp.node.set(PDFName.of('Contents'), mixedJpxDoc.context.obj([existingM, jpxContentRef]));
+    }
+    const mixedJpxBytes = new Uint8Array(await mixedJpxDoc.save());
+
+    const jpxBlocked = await evalBrowser<WorkerRunResult>(
+      `window.__runWorkerRedact("mixed-jpx-no-decoder", ${JSON.stringify(Buffer.from(mixedJpxBytes).toString('base64'))}, { enableNer: false, ocrMode: "auto", verifyOutputPixels: false })`,
+    );
+    expect(jpxBlocked.responseType).toBe('blocked');
+    expect(jpxBlocked.report.assurance.level).toBe('blocked');
+    expect(jpxBlocked.report.assurance.reasons.some((r) => r.code === 'IMAGE_DECODE_FAILED')).toBe(true);
+    expect(jpxBlocked.pdfByteLength).toBe(0);
+    expect(jpxBlocked.redactedText).toBe('');
   }, 60_000);
 });

@@ -77,32 +77,63 @@ function checkFormFloors(input: AssuranceInput): { readonly messages: string[]; 
   const messages: string[] = [];
   const pagesSet = new Set<number>();
 
-  // Prefer per-page form-floor verification whenever per-page instances and boxes are available.
+  // Prefer per-page / per-region form-floor verification whenever per-page instances and boxes are available.
   if (input.formsByPage !== undefined && input.formsByPage.length > 0 && input.boxes !== undefined) {
-    const countsByPage = new Map<number, { tin: number; name: number; addr: number }>();
+    const boxesByPage = new Map<number, PublicRedactionBox[]>();
     for (const box of input.boxes) {
-      const cur = countsByPage.get(box.page) ?? { tin: 0, name: 0, addr: 0 };
-      if (box.category === 'SSN' || box.category === 'ITIN') cur.tin += 1;
-      else if (box.category === 'NAME') cur.name += 1;
-      else if (box.category === 'STREET_ADDRESS') cur.addr += 1;
-      countsByPage.set(box.page, cur);
+      const list = boxesByPage.get(box.page);
+      if (list !== undefined) list.push(box);
+      else boxesByPage.set(box.page, [box]);
     }
 
     for (const inst of input.formsByPage) {
       if (inst.isContinuation === true) continue;
-      const pageCounts = countsByPage.get(inst.pageIndex) ?? { tin: 0, name: 0, addr: 0 };
+      const allPageBoxes = boxesByPage.get(inst.pageIndex) ?? [];
+      const regionBoxes =
+        inst.yMin !== undefined && inst.yMax !== undefined
+          ? allPageBoxes.filter((b) => b.bbox.y + b.bbox.h >= inst.yMin! && b.bbox.y <= inst.yMax!)
+          : allPageBoxes;
+
+      let tin = 0;
+      let name = 0;
+      let addr = 0;
+      for (const box of regionBoxes) {
+        if (box.category === 'SSN' || box.category === 'ITIN') tin += 1;
+        else if (box.category === 'NAME') name += 1;
+        else if (box.category === 'STREET_ADDRESS') addr += 1;
+      }
+
       for (const formType of inst.formTypes) {
         const floor = FORM_FLOORS[formType];
         if (floor === undefined) continue;
         const missingForForm: string[] = [];
         const minTins = formType === '1040' && inst.minTins !== undefined ? inst.minTins : 1;
-        if (floor.requireTin && pageCounts.tin < minTins) {
+        if (floor.requireTin && tin < minTins) {
           missingForForm.push(minTins > 1 ? `SSN/ITIN (expected >= ${minTins})` : 'SSN/ITIN');
         }
-        if (floor.requireName && pageCounts.name < 1) missingForForm.push('NAME');
-        if (floor.requireStreetAddress && pageCounts.addr < 1) missingForForm.push('STREET_ADDRESS');
+        if (floor.requireName && name < 1) missingForForm.push('NAME');
+        if (floor.requireStreetAddress && addr < 1) missingForForm.push('STREET_ADDRESS');
+
+        // Form 1040 per-role person-row verification: taxpayer, spouse, and dependent rows must
+        // each be independently covered (taxpayer+dependent SSNs cannot satisfy spouse SSN; spouse
+        // NAME cannot satisfy taxpayer or dependent NAME).
+        if (formType === '1040' && inst.expectedPersonRows !== undefined) {
+          for (const row of inst.expectedPersonRows) {
+            const rowBoxes = regionBoxes.filter((b) => b.bbox.y + b.bbox.h >= row.yMin && b.bbox.y <= row.yMax);
+            const hasRowName = rowBoxes.some((b) => b.category === 'NAME');
+            const hasRowTin = rowBoxes.some((b) => b.category === 'SSN' || b.category === 'ITIN');
+            if (!hasRowName) {
+              missingForForm.push(`${row.role} NAME`);
+            }
+            if (row.requireTin && !hasRowTin) {
+              missingForForm.push(`${row.role} SSN/ITIN`);
+            }
+          }
+        }
+
         if (missingForForm.length > 0) {
-          messages.push(`${formType} (page ${inst.pageIndex + 1}) missing ${missingForForm.join(', ')}`);
+          const uniqueMissing = [...new Set(missingForForm)];
+          messages.push(`${formType} (page ${inst.pageIndex + 1}) missing ${uniqueMissing.join(', ')}`);
           pagesSet.add(inst.pageIndex);
         }
       }
@@ -260,7 +291,7 @@ export function computeAssurance(report: AssuranceInput | RedactionReport): Assu
       'review',
       'Post-burn output pixel OCR verification was skipped.',
     );
-  } else if ((audit.unverifiedPixelPages?.length ?? 0) > 0 || audit.verdict === 'unverified') {
+  } else if ((audit.unverifiedPixelPages?.length ?? 0) > 0) {
     addReason(
       reasons,
       'UNREAD_REGIONS',

@@ -1,4 +1,4 @@
-import { readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { buildSafeOutputFilename } from '../core/assurance.ts';
 import type { AssuranceLevel, OcrMode, RedactionReport } from '../core/types.ts';
@@ -27,6 +27,7 @@ export interface ParsedCliArgs {
   readonly acceptReview: boolean;
   readonly allowUnverified: boolean;
   readonly keepFilenames: boolean;
+  readonly force: boolean;
   readonly help: boolean;
 }
 
@@ -47,7 +48,7 @@ const HELP_TEXT = [
   'Options:',
   '  -o, --out <path>          Output PDF file or directory (required; must differ from input)',
   '  --report-json             Emit JSON redaction summary to stdout (neutral file IDs, counts, boxes, assurance)',
-  '  --include-filenames       Include original input basenames in --report-json output (omitted by default)',
+  '  --include-filenames       Include original input/output filenames in --report-json output (omitted by default)',
   '  --text-out <path>         Write clean redacted plain text file or directory',
   '  --redact-ein              Also redact employer/payer EINs (kept visible by default)',
   '  --no-ner                  Disable local ONNX NER layer (assurance -> review: NER_DISABLED)',
@@ -58,6 +59,7 @@ const HELP_TEXT = [
   '  --accept-review           Exit 0 (instead of 3) when assurance level is review',
   '  --allow-unverified        Write output even when assurance level is blocked (still exits 1)',
   '  --keep-filenames          Keep relative source paths in directory mode instead of redacted-N.pdf',
+  '  --force                   Overwrite existing output files if they already exist',
   '  -h, --help                Show this help message',
   '',
   'Exit codes:',
@@ -82,6 +84,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let acceptReview = false;
   let allowUnverified = false;
   let keepFilenames = false;
+  let force = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -115,6 +118,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       allowUnverified = true;
     } else if (arg === '--keep-filenames') {
       keepFilenames = true;
+    } else if (arg === '--force') {
+      force = true;
     } else if (arg === '--model-dir') {
       const val = argv[i + 1];
       if (val === undefined) throw new CliUsageError('--model-dir requires a directory argument.');
@@ -137,7 +142,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     } else if (input.length === 0) {
       input = arg;
     } else {
-      throw new CliUsageError(`Unexpected extra positional argument: ${arg}`);
+      throw new CliUsageError('Unexpected extra positional argument.');
     }
   }
 
@@ -156,12 +161,14 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     acceptReview,
     allowUnverified,
     keepFilenames,
+    force,
     help,
   };
 }
 
 interface PdfJob {
   readonly fileId: string;
+  readonly safeOutputLabel: string;
   readonly inputPath: string;
   readonly outputPath: string;
   readonly outputLabel: string;
@@ -173,6 +180,7 @@ function collectPdfJobs(
   outPath: string,
   textOutPath?: string,
   keepFilenames = false,
+  force = false,
 ): PdfJob[] {
   const absIn = resolve(inputPath);
   const absOut = resolve(outPath);
@@ -186,9 +194,16 @@ function collectPdfJobs(
     if (absTextOut !== undefined && (isSameRealPathOrInode(absIn, absTextOut) || isSameRealPathOrInode(absOut, absTextOut))) {
       throw new Error('Refusing to overwrite input or output PDF: --text-out path must differ.');
     }
+    if (!force && existsSync(absOut)) {
+      throw new Error('Refusing to overwrite existing output PDF without --force.');
+    }
+    if (!force && absTextOut !== undefined && existsSync(absTextOut)) {
+      throw new Error('Refusing to overwrite existing text output without --force.');
+    }
     return [
       {
         fileId: 'file-1',
+        safeOutputLabel: 'output-1.pdf',
         inputPath: absIn,
         outputPath: absOut,
         outputLabel: basename(absOut),
@@ -234,6 +249,9 @@ function collectPdfJobs(
       if (isSameRealPathOrInode(full, dstPdf)) {
         throw new Error(`Refusing to overwrite input PDF (job file-${idx + 1}).`);
       }
+      if (!force && existsSync(dstPdf)) {
+        throw new Error(`Refusing to overwrite existing output PDF for job file-${idx + 1} without --force.`);
+      }
       const canonPdf = resolveCanonicalPath(dstPdf);
       if (seenPdfDests.has(canonPdf)) {
         throw new Error(`Output filename collision detected for job file-${idx + 1}; aborting before writing.`);
@@ -243,6 +261,12 @@ function collectPdfJobs(
       let dstTxt: string | undefined;
       if (absTextOut !== undefined) {
         dstTxt = join(absTextOut, relOut.replace(/\.pdf$/i, '.txt'));
+        if (isSameRealPathOrInode(dstPdf, dstTxt)) {
+          throw new Error(`Text output path collides with PDF output path for job file-${idx + 1}.`);
+        }
+        if (!force && existsSync(dstTxt)) {
+          throw new Error(`Refusing to overwrite existing text output for job file-${idx + 1} without --force.`);
+        }
         const canonTxt = resolveCanonicalPath(dstTxt);
         if (seenTxtDests.has(canonTxt)) {
           throw new Error(`Text output filename collision detected for job file-${idx + 1}; aborting before writing.`);
@@ -252,6 +276,7 @@ function collectPdfJobs(
 
       jobs.push({
         fileId: `file-${idx + 1}`,
+        safeOutputLabel: `output-${idx + 1}.pdf`,
         inputPath: full,
         outputPath: dstPdf,
         outputLabel: relOut,
@@ -269,6 +294,7 @@ interface PublicJobSummary {
   readonly inputFile: string;
   readonly outputFile: string;
   readonly written: boolean;
+  readonly staleOutputPresent?: boolean;
   readonly nerLoaded: boolean;
   readonly nerStatus: 'loaded' | 'disabled' | 'unavailable';
   readonly assuranceLevel: AssuranceLevel;
@@ -299,7 +325,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     return 2;
   }
 
-  const jobs = collectPdfJobs(parsed.input, parsed.out, parsed.textOut, parsed.keepFilenames);
+  const jobs = collectPdfJobs(parsed.input, parsed.out, parsed.textOut, parsed.keepFilenames, parsed.force);
   const managed = await createNodeAdapters({
     enableNer: parsed.enableNer,
     ocrMode: parsed.ocrMode,
@@ -324,6 +350,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   try {
     for (const job of jobs) {
       const publicInputFile = parsed.includeFilenames ? basename(job.inputPath) : job.fileId;
+      const publicOutputFile = parsed.includeFilenames ? job.outputLabel : job.safeOutputLabel;
       try {
         const { result, written } = await redactPdfFile(
           job.inputPath,
@@ -334,16 +361,22 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             enableNer: parsed.enableNer,
             verifyOutputPixels: parsed.verifyOutputPixels,
             allowUnverified: parsed.allowUnverified,
+            force: parsed.force,
             ...(job.textOutPath !== undefined ? { textOutPath: job.textOutPath } : {}),
           },
           managed.adapters,
         );
         const assurance = result.report.assurance;
+        const staleOutputPresent = !written && existsSync(job.outputPath);
+        if (staleOutputPresent) {
+          io.writeErr(`Warning: ${publicOutputFile} was blocked and not updated; a previously written output file remains on disk.`);
+        }
         summaries.push({
           fileId: job.fileId,
           inputFile: publicInputFile,
-          outputFile: job.outputLabel,
+          outputFile: publicOutputFile,
           written,
+          ...(staleOutputPresent ? { staleOutputPresent: true } : {}),
           nerLoaded: managed.modelLoaded,
           nerStatus,
           assuranceLevel: assurance.level,
@@ -358,12 +391,12 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         summaries.push({
           fileId: job.fileId,
           inputFile: publicInputFile,
-          outputFile: job.outputLabel,
+          outputFile: publicOutputFile,
           written: false,
           nerLoaded: managed.modelLoaded,
           nerStatus,
           assuranceLevel: 'blocked',
-          assuranceReasons: ['AUDIT_LEAK_OR_RESIDUAL'],
+          assuranceReasons: ['FILE_PROCESSING_ERROR'],
           error: err instanceof Error ? err.name : 'ProcessingError',
         });
       }
@@ -392,7 +425,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           ? 'BLOCKED'
           : s.assuranceLevel === 'review'
             ? 'REVIEW'
-            : 'VERIFIED (inspect visually)';
+            : 'CHECKS PASSED (inspect visually)';
       io.writeOut(
         `${statusLabel} ${s.outputFile} | pages=${r.pageCount} ocr=${r.ocrPages.length} redactions=${r.totalRedactions} (${cats || 'none'}) | ner=${s.nerStatus} | audit=${r.selfAudit.verdict.toUpperCase()}${reasonStr}`,
       );

@@ -539,10 +539,9 @@ export function mergeOcrRegions(
 }
 
 /**
- * Detects 1D vertical-bar barcodes (Code 128, Code 39, UPC, IMB) on the raw ink mask BEFORE
- * grid-rule removal (which otherwise strips vertical bars >= 18pt tall and <= 2.4pt thick).
- * Requires >= 10 tightly packed parallel vertical bars of consistent height and narrow inter-bar gaps,
- * so table grids and form borders never trigger false positives.
+ * Detects 1D vertical-bar barcodes (Code 128, Code 39, UPC) AND 4-state postal barcodes
+ * (USPS Intelligent Mail Barcode / IMb, POSTNET) on the raw ink mask BEFORE grid-rule removal
+ * (which otherwise strips vertical bars >= 18pt tall and <= 2.4pt thick).
  */
 export function detect1DBarcodeRegions(
   rawUnexplainedMask: Uint8Array,
@@ -558,72 +557,145 @@ export function detect1DBarcodeRegions(
     readonly w: number;
     readonly h: number;
   }
-  const bars: BarSeg[] = [];
+  const stdBars: BarSeg[] = [];
+  const postalBars: BarSeg[] = [];
+
   for (const c of comps) {
     const wPt = c.width / scaleX;
     const hPt = c.height / scaleY;
-    // Tall solid vertical bar segment (0.3..5.5pt wide, 12..90pt tall, tall aspect ratio, mostly filled)
-    if (wPt >= 0.3 && wPt <= 5.5 && hPt >= 12 && hPt <= 90 && hPt >= wPt * 2.5 && c.fillRatio >= 0.78) {
-      bars.push({ x: c.minX / scaleX, y: c.minY / scaleY, w: wPt, h: hPt });
+    // Standard 1D vertical bar segment (0.3..8.5pt wide including 3x-4x wide bars, 12..90pt tall)
+    if (wPt >= 0.3 && wPt <= 8.5 && hPt >= 12 && hPt <= 90 && hPt >= wPt * 1.8 && c.fillRatio >= 0.70) {
+      stdBars.push({ x: c.minX / scaleX, y: c.minY / scaleY, w: wPt, h: hPt });
+    }
+    // USPS IMb / POSTNET 4-state vertical bars (0.4..3.0pt wide, 2.8..13.5pt tall: tracker/ascender/descender/full)
+    if (wPt >= 0.4 && wPt <= 3.0 && hPt >= 2.8 && hPt <= 13.5 && hPt >= wPt * 1.6 && c.fillRatio >= 0.70) {
+      postalBars.push({ x: c.minX / scaleX, y: c.minY / scaleY, w: wPt, h: hPt });
     }
   }
-  if (bars.length < 10) return [];
 
-  bars.sort((a, b) => (Math.abs(a.y - b.y) > 4 ? a.y - b.y : a.x - b.x));
-  const visited = new Uint8Array(bars.length);
   const results: BBox[] = [];
 
-  for (let i = 0; i < bars.length; i += 1) {
-    if (visited[i] === 1) continue;
-    const seed = bars[i]!;
-    visited[i] = 1;
-    const group: BarSeg[] = [seed];
-    const queue: number[] = [i];
+  // Pass 1: Standard uniform-height 1D barcodes (Code 128, Code 39, UPC, EAN)
+  if (stdBars.length >= 10) {
+    stdBars.sort((a, b) => (Math.abs(a.y - b.y) > 4 ? a.y - b.y : a.x - b.x));
+    const visited = new Uint8Array(stdBars.length);
 
-    while (queue.length > 0) {
-      const idx = queue.pop()!;
-      const cur = bars[idx]!;
-      for (let j = 0; j < bars.length; j += 1) {
-        if (visited[j] === 1) continue;
-        const cand = bars[j]!;
-        // Bars in one 1D barcode share nearly identical top/bottom alignment and tight horizontal spacing (<= 6pt)
-        if (Math.abs(cand.y - cur.y) > 3.5 || Math.abs(cand.h - cur.h) > Math.max(4, cur.h * 0.25)) continue;
-        const hGap = Math.max(0, Math.max(cand.x - (cur.x + cur.w), cur.x - (cand.x + cand.w)));
-        if (hGap <= 6.0) {
-          visited[j] = 1;
-          group.push(cand);
-          queue.push(j);
+    for (let i = 0; i < stdBars.length; i += 1) {
+      if (visited[i] === 1) continue;
+      const seed = stdBars[i]!;
+      visited[i] = 1;
+      const group: BarSeg[] = [seed];
+      const queue: number[] = [i];
+
+      while (queue.length > 0) {
+        const idx = queue.pop()!;
+        const cur = stdBars[idx]!;
+        const maxGap = Math.min(14.0, Math.max(8.5, cur.h * 0.28));
+        for (let j = 0; j < stdBars.length; j += 1) {
+          if (visited[j] === 1) continue;
+          const cand = stdBars[j]!;
+          if (Math.abs(cand.y - cur.y) > 4.0 || Math.abs(cand.h - cur.h) > Math.max(5, cur.h * 0.30)) continue;
+          const hGap = Math.max(0, Math.max(cand.x - (cur.x + cur.w), cur.x - (cand.x + cand.w)));
+          if (hGap <= maxGap) {
+            visited[j] = 1;
+            group.push(cand);
+            queue.push(j);
+          }
         }
       }
-    }
 
-    if (group.length < 10) continue;
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    let barWidthSum = 0;
-    for (const b of group) {
-      if (b.x < minX) minX = b.x;
-      if (b.y < minY) minY = b.y;
-      if (b.x + b.w > maxX) maxX = b.x + b.w;
-      if (b.y + b.h > maxY) maxY = b.y + b.h;
-      barWidthSum += b.w;
-    }
-    const totalW = maxX - minX;
-    const totalH = maxY - minY;
-    const fillFrac = barWidthSum / Math.max(1, totalW);
-    const barsPerInch = group.length / Math.max(0.25, totalW / 72);
-    if (totalW >= 30 && totalH >= 12 && fillFrac >= 0.20 && fillFrac <= 0.80 && barsPerInch >= 12) {
-      results.push({ x: minX, y: minY, w: totalW, h: totalH });
+      if (group.length < 10) continue;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      let barWidthSum = 0;
+      for (const b of group) {
+        if (b.x < minX) minX = b.x;
+        if (b.y < minY) minY = b.y;
+        if (b.x + b.w > maxX) maxX = b.x + b.w;
+        if (b.y + b.h > maxY) maxY = b.y + b.h;
+        barWidthSum += b.w;
+      }
+      const totalW = maxX - minX;
+      const totalH = maxY - minY;
+      const fillFrac = barWidthSum / Math.max(1, totalW);
+      const barsPerInch = group.length / Math.max(0.25, totalW / 72);
+      if (totalW >= 30 && totalH >= 12 && fillFrac >= 0.18 && fillFrac <= 0.85 && barsPerInch >= 8) {
+        results.push({ x: minX, y: minY, w: totalW, h: totalH });
+      }
     }
   }
+
+  // Pass 2: USPS Intelligent Mail Barcode (IMb, 65 bars) & POSTNET (32/52/62 bars)
+  if (postalBars.length >= 28) {
+    postalBars.sort((a, b) => a.x - b.x);
+    const visited = new Uint8Array(postalBars.length);
+
+    for (let i = 0; i < postalBars.length; i += 1) {
+      if (visited[i] === 1) continue;
+      visited[i] = 1;
+      const group: BarSeg[] = [postalBars[i]!];
+      const queue: number[] = [i];
+
+      while (queue.length > 0) {
+        const idx = queue.pop()!;
+        const cur = postalBars[idx]!;
+        for (let j = 0; j < postalBars.length; j += 1) {
+          if (visited[j] === 1) continue;
+          const cand = postalBars[j]!;
+          const vOverlap = Math.min(cur.y + cur.h, cand.y + cand.h) - Math.max(cur.y, cand.y);
+          if (vOverlap < 2.0) continue;
+          const hGap = Math.max(0, Math.max(cand.x - (cur.x + cur.w), cur.x - (cand.x + cand.w)));
+          if (hGap <= 4.8) {
+            visited[j] = 1;
+            group.push(cand);
+            queue.push(j);
+          }
+        }
+      }
+
+      if (group.length < 28) continue;
+      group.sort((a, b) => a.x - b.x);
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const b of group) {
+        if (b.x < minX) minX = b.x;
+        if (b.y < minY) minY = b.y;
+        if (b.x + b.w > maxX) maxX = b.x + b.w;
+        if (b.y + b.h > maxY) maxY = b.y + b.h;
+      }
+      const totalW = maxX - minX;
+      const totalH = maxY - minY;
+      const barsPerInch = group.length / Math.max(0.25, totalW / 72);
+      if (totalW < 65 || totalH < 6.5 || totalH > 16.5 || barsPerInch < 14 || barsPerInch > 34) continue;
+
+      // Verify uniform center-to-center bar pitch (rejects arbitrary text or dotted rules)
+      const pitches: number[] = [];
+      for (let k = 1; k < group.length; k += 1) {
+        const cPrev = group[k - 1]!.x + group[k - 1]!.w * 0.5;
+        const cCur = group[k]!.x + group[k]!.w * 0.5;
+        const p = cCur - cPrev;
+        if (p > 0.5) pitches.push(p);
+      }
+      if (pitches.length < 24) continue;
+      const meanPitch = pitches.reduce((acc, v) => acc + v, 0) / pitches.length;
+      const variance = pitches.reduce((acc, v) => acc + (v - meanPitch) * (v - meanPitch), 0) / pitches.length;
+      const cv = Math.sqrt(variance) / Math.max(0.1, meanPitch);
+      if (cv <= 0.35 && meanPitch >= 2.0 && meanPitch <= 5.2) {
+        results.push({ x: minX, y: minY, w: totalW, h: totalH });
+      }
+    }
+  }
+
   return results;
 }
 
 /**
  * Classifies unexplained residual regions with dense 2D module structure (QR / PDF417 / DataMatrix)
- * while rejecting numeric tables and solid shaded boxes.
+ * while rejecting numeric tables, scanned text lines, and solid shaded boxes.
  */
 export function detectBarcodeRegions(
   unexplainedMask: Uint8Array,
@@ -632,8 +704,9 @@ export function detectBarcodeRegions(
   scaleX: number,
   scaleY: number,
 ): BBox[] {
-  // Downsample/dilate onto a coarse grid (cell size ~ 3pt) to group barcode modules into candidate blocks.
-  const cellPx = Math.max(3, Math.round(3 * Math.min(scaleX, scaleY)));
+  // Coarse cell (~4.5pt) groups modules cleanly across compact 24pt QR AND large 90pt Version-1 QR codes
+  // (where 2-module white gaps can span ~8pt) without bridging unrelated lines.
+  const cellPx = Math.max(4, Math.round(4.5 * Math.min(scaleX, scaleY)));
   const gw = Math.ceil(width / cellPx);
   const gh = Math.ceil(height / cellPx);
   const grid = new Uint8Array(gw * gh);
@@ -671,8 +744,8 @@ export function detectBarcodeRegions(
     const bh = y1 - y0;
     const wPt = bw / scaleX;
     const hPt = bh / scaleY;
-    // Allow compact QR (>= 24x24pt) or wide PDF417 (>= 36x14pt)
-    if (!((wPt >= 24 && hPt >= 24) || (wPt >= 36 && hPt >= 14))) continue;
+    // Allow compact QR (>= 24x24pt) or wide PDF417 (>= 40x16pt)
+    if (!((wPt >= 24 && hPt >= 24) || (wPt >= 40 && hPt >= 16))) continue;
     // Cap huge full-page scans from being misclassified as one giant barcode
     if (wPt > 420 && hPt > 420) continue;
 
@@ -698,13 +771,13 @@ export function detectBarcodeRegions(
     const th = tMaxY - tMinY + 1;
     const twPt = tw / scaleX;
     const thPt = th / scaleY;
-    if (!((twPt >= 24 && thPt >= 24) || (twPt >= 36 && thPt >= 14))) continue;
+    if (!((twPt >= 24 && thPt >= 24) || (twPt >= 40 && thPt >= 16))) continue;
 
     const fillRatio = inkTotal / Math.max(1, tw * th);
-    if (fillRatio < 0.22 || fillRatio > 0.78) continue;
+    if (fillRatio < 0.25 || fillRatio > 0.78) continue;
 
-    const minRowTrans = Math.max(4, Math.min(6, Math.floor(twPt / 8)));
-    const minColTrans = Math.max(3, Math.min(5, Math.floor(thPt / 8)));
+    const minRowTrans = Math.max(4, Math.min(6, Math.floor(twPt / 14)));
+    const minColTrans = Math.max(3, Math.min(5, Math.floor(thPt / 14)));
     let totalHTrans = 0;
     let rowsWithHighHTrans = 0;
     let emptyRows = 0;
@@ -742,6 +815,7 @@ export function detectBarcodeRegions(
       if (trans >= minColTrans) colsWithHighVTrans += 1;
     }
 
+    const aspect = twPt / Math.max(1, thPt);
     const emptyRowFrac = emptyRows / Math.max(1, th);
     const emptyColFrac = emptyCols / Math.max(1, tw);
     const meanHTransPerIn = (totalHTrans / Math.max(1, th)) / (twPt / 72);
@@ -749,20 +823,33 @@ export function detectBarcodeRegions(
     const highHRowFrac = rowsWithHighHTrans / Math.max(1, th);
     const highVColFrac = colsWithHighVTrans / Math.max(1, tw);
 
+    // Square 2D matrix (QR / DataMatrix / Aztec): works from 24pt compact up to 90pt+ Version-1 QR
     const isQrOrMatrix =
+      aspect >= 0.65 &&
+      aspect <= 1.55 &&
       emptyRowFrac <= 0.12 &&
       emptyColFrac <= 0.12 &&
-      meanHTransPerIn >= 10 &&
-      meanVTransPerIn >= 8 &&
-      highHRowFrac >= 0.55 &&
-      highVColFrac >= 0.45;
-    const isPdf417Stacked =
-      emptyRowFrac <= 0.12 &&
-      emptyColFrac <= 0.12 &&
-      meanHTransPerIn >= 18 &&
-      meanVTransPerIn >= 4 &&
+      fillRatio >= 0.26 &&
+      fillRatio <= 0.76 &&
+      meanHTransPerIn >= 6 &&
+      meanVTransPerIn >= 6 &&
       highHRowFrac >= 0.65 &&
-      highVColFrac >= 0.30;
+      highVColFrac >= 0.60;
+
+    // Stacked 2D barcode (PDF417): wide aspect, continuous start/stop bars (very few empty columns),
+    // dense multi-row vertical transitions (rejects single lines of large scanned text!).
+    const isPdf417Stacked =
+      aspect > 1.35 &&
+      twPt >= 40 &&
+      thPt >= 16 &&
+      fillRatio >= 0.34 &&
+      fillRatio <= 0.76 &&
+      emptyRowFrac <= 0.05 &&
+      emptyColFrac <= 0.04 &&
+      meanHTransPerIn >= 22 &&
+      meanVTransPerIn >= 10 &&
+      highHRowFrac >= 0.72 &&
+      highVColFrac >= 0.50;
 
     if (isQrOrMatrix || isPdf417Stacked) {
       barcodes.push({

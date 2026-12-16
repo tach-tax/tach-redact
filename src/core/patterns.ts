@@ -17,11 +17,11 @@ const RECIPIENT_TIN_EIN_SHAPE_RE = /\b(?:recipient(?:'s|s)?\s+(?:tin|tax\s+id|id
 const EIN_RE = /\b(\d{2})-(\d{7})\b/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const PHONE_PAREN_RE = /(?:\+?1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}\b/g;
-const PHONE_ANCHORED_RE = /\b(?:phone|tel|telephone|fax|mobile|cell|ph\.?)\s*[:#]?\s*((?:\+?1[-.\s]?)?\d{3}[-.\s]\d{3}[-.\s]\d{4})\b/gi;
+const PHONE_ANCHORED_RE = /\b(?:phone|tel|telephone|fax|mobile|cell|ph\.?)(?:\s*(?:no\.?|num(?:ber)?|#))?\s*[:#]?\s*((?:\+?1[-.\s]?)?\d{3}[-.\s]\d{3}[-.\s]\d{4})\b/gi;
 const PHONE_UNPAREN_RE = /(?<![A-Za-z0-9$-])(?:\+?1[-.\s])?[2-9]\d{2}[-.][2-9]\d{2}[-.]\d{4}(?![A-Za-z0-9])/g;
 const NON_ACCOUNT_CODE_PREFIX_RE = /^(?:W-?2|1099|1098|1040|FORM|BOX|LINE|IRS|SSA|FTB|CUSIP|ISIN|EIN|TIN|SSN|SCH|PART|IT|[A-Z]{2}-(?:1040|540|740|140|201|502|760|100|104|40|1))-|^([A-Z]{2})-(?:1040|540|203|1041|1065|1120)-/i;
-const DOB_ANCHORED_RE = /\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date|birthdate|born)\s*[:#-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4})\b/gi;
-const ACCOUNT_ANCHORED_RE = /\b(?:account(?:\s*(?:number|no\.?|id|#))?|acct\.?\s*(?:number|no\.?|#)?|a\/c\s*(?:no\.?|#)?|checking(?:\s*(?:account|acct\.?|number|no\.?|#))?|savings(?:\s*(?:account|acct\.?|number|no\.?|#))?|customer\s*(?:number|no\.?|id|#)|control\s*(?:number|no\.?)|loan\s*(?:number|no\.?|#)|policy\s*(?:number|no\.?|#)|client\s*id|member\s*id|driver'?s?\s+licen[cs]e(?:\s*(?:number|no\.?|#|id))?(?:\s+[A-Z]{2})?|passport(?:\s*(?:number|no\.?|#|id))?|state\s+id(?:\s*(?:number|no\.?|#))?)\s*[:#]?\s*([A-Z0-9*•X][A-Z0-9*•X-]{2,24}(?:\s+(?:(?=[0-9A-Z*•X-]*\d)[0-9A-Z*•X-]{1,12}|X{2,4}(?:-\d{1,4})?)){0,5})\b/gi;
+const DOB_ANCHORED_RE = /\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date|birthdate|birth|born)\s*[:#-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4})\b/gi;
+const ACCOUNT_ANCHORED_RE = /\b(?:account(?:\s*(?:number|no\.?|id|#))?|acct\.?\s*(?:number|no\.?|#)?|a\/c\s*(?:no\.?|#)?|checking(?:\s*(?:account|acct\.?|number|no\.?|#)|(?=\s*[:#])|(?=\s+[0-9X*•-]{6,}))|savings(?:\s*(?:account|acct\.?|number|no\.?|#)|(?=\s*[:#])|(?=\s+[0-9X*•-]{6,}))|customer\s*(?:number|no\.?|id|#)|control\s*(?:number|no\.?)|loan\s*(?:number|no\.?|#)|policy\s*(?:number|no\.?|#)|client\s*id|member\s*id|driver'?s?\s+licen[cs]e(?:\s*(?:number|no\.?|#|id))?(?:\s+[A-Z]{2})?|passport(?:\s*(?:number|no\.?|#|id))?|(?<!employer(?:'s|s)?\s+)state\s+id(?:\s*(?:number|no\.?|#))?)\s*[:#]?\s*([A-Z0-9*•X][A-Z0-9*•X-]{2,24}(?:\s+(?:(?=[0-9A-Z*•X-]*\d)[0-9A-Z*•X-]{1,12}|X{2,4}(?:-\d{1,4})?)){0,5})\b/gi;
 /** Structured brokerage/bank hyphenated account codes (e.g. CHK-407-0101, MIF-407-0202, PE-8008-RSU, SRB-1010-2025). */
 const STRUCTURED_ACCOUNT_CODE_RE = /\b([A-Za-z]{2,5}-\d{3,5}-[A-Za-z0-9]{2,6})\b/g;
 const IBAN_RE = /\b([A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{4}){2,7}(?:[\s-]?[A-Z0-9]{1,4})?)\b/g;
@@ -154,15 +154,21 @@ const NON_ACCOUNT_WORDS = new Set<string>([
   'see', 'instructions', 'number', 'account', 'type', 'individual', 'joint', 'ira', 'roth',
   'summary', 'statement', 'total', 'page', 'form', 'copy', 'date', 'none', 'n/a', 'balance',
   'value', 'fees', 'interest', 'dividends', 'proceeds', 'holder', 'owner', 'name',
+  'bonds', 'notes', 'treasury', 'federal', 'state', 'income', 'paid', 'tax', 'wages',
 ]);
 
 export function isPlausibleAccountValue(val: string): boolean {
-  const lower = val.toLowerCase();
+  const trimmed = val.trim().replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
+  const lower = trimmed.toLowerCase();
   if (NON_ACCOUNT_WORDS.has(lower)) return false;
-  if (/^\$?\d{1,3}(?:,\d{3})*\.\d{2}$/.test(val)) return false;
-  if (/^\$/.test(val)) return false;
-  if (/^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$/.test(val)) return false;
-  const norm = normalizeForPatternDetection(val);
+  // Never treat a bare 4-digit year ("2025", "2025:") or currency/decimal amount ("$1,250.00") as an account number.
+  if (/^(?:19|20)\d{2}$/.test(trimmed)) return false;
+  if (/^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d{1,4})?%?\)?$/.test(trimmed) && (trimmed.includes('$') || trimmed.includes('.') || trimmed.includes(','))) {
+    return false;
+  }
+  if (/^\$/.test(trimmed)) return false;
+  if (/^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$/.test(trimmed) || /^\d{4}[/-]\d{1,2}[/-]\d{1,2}$/.test(trimmed)) return false;
+  const norm = normalizeForPatternDetection(trimmed);
   const digitOrMask = (norm.match(/[0-9X]/gi) ?? []).length;
   const digits = (norm.match(/\d/g) ?? []).length;
   return digits >= 2 && digitOrMask >= 4;
@@ -190,10 +196,14 @@ function hasNearbySsnLabelForTokens(page: PageData, toks: readonly PageToken[]):
   return ssnLabelRe.test(labelText);
 }
 
-const TAX_FORM_PAGE_HINT_RE = /\b(?:form\s+(?:w-?2|1099|1098|1095|1040)|schedule\s+k-?1|u\.?s\.?\s+individual\s+income\s+tax\s+return|wage\s+and\s+tax\s+statement)\b/i;
-
 function isNonSsnNineDigitContext(page: PageData, tok: PageToken, lineText: string): boolean {
-  if (/\b(?:cusip|isin|routing|aba|rtn|employer\s+identification|ein|omb|shares|qty|proceeds|cost\s+basis)\b/i.test(lineText)) {
+  if (
+    /\b(?:cusip|isin|routing|aba|rtn|employer\s+identification|ein|omb|shares|qty|proceeds|cost\s+basis|wages|salaries|tips|refund|income|interest|dividends|withheld|withholding|deduction|credit|owed|gain|loss|total|amount|balance|box\s+\d+[a-z]?|line\s+\d+[a-z]?)\b/i.test(
+      lineText,
+    ) ||
+    /^\s*\d{1,2}[a-z]?\s+[a-z]/i.test(lineText) ||
+    lineText.includes('$')
+  ) {
     return true;
   }
   const nearby = page.tokens.filter(
@@ -331,15 +341,13 @@ function detectSsnAndEinOnLine(
     );
   }
 
-  // Single-token bare 9-digit SSN/ITIN (e.g. Form 1040 spouse SSN "900001235" below a wide column label)
-  const pageTextForFormHint = page.tokens.slice(0, 80).map((t) => t.str).join(' ');
-  const isTaxFormPage = TAX_FORM_PAGE_HINT_RE.test(pageTextForFormHint);
+  // Single-token bare 9-digit SSN/ITIN ONLY when positively anchored by a nearby SSN/TIN label
+  // (e.g. Form 1040 spouse SSN "900001235" below "Spouse's social security number") and never in monetary/wage lines.
   for (const tok of line.tokens) {
     const cleanTok = tok.str.trim().replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
     if (!/^\d{9}$/.test(cleanTok)) continue;
     if (isNonSsnNineDigitContext(page, tok, rawText)) continue;
-    const ssnAnchored = hasNearbySsnLabelForTokens(page, [tok]);
-    if (!ssnAnchored && !isTaxFormPage) continue;
+    if (!hasNearbySsnLabelForTokens(page, [tok])) continue;
     const isItin = isItinParts(cleanTok.slice(0, 3), cleanTok.slice(3, 5));
     pushTokensMatch(
       out,
@@ -347,10 +355,10 @@ function detectSsnAndEinOnLine(
       line.page,
       [tok],
       isItin ? 'ITIN' : 'SSN',
-      ssnAnchored ? 0.95 : 0.90,
+      0.95,
       tok.str,
       'pattern',
-      ssnAnchored ? 'anchored_ssn' : undefined,
+      'anchored_ssn',
     );
   }
 

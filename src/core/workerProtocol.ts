@@ -44,6 +44,7 @@ export interface InitWorkerResponse {
   readonly nerWarning?: string;
   readonly ocrReady: boolean;
   readonly ocrWarning?: string;
+  readonly pdfjsWasmWarning?: string;
 }
 
 export interface ProgressWorkerResponse {

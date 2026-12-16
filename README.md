@@ -5,22 +5,22 @@ Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/S
 ## How It Works
 
 1. **Zero-network local execution:**
-   - **Browser Worker (`@tach-tax/redact/worker`):** Runs inside a `connect-src 'none'` Web Worker using preloaded, SHA-256-verified ArrayBuffers for OCR, ONNX Runtime Web WASM, NER weights, and optional PDF.js WASM image decoders (no `fetch()` calls).
-   - **Node CLI (`tach-redact`) & Node API (`@tach-tax/redact/cli`):** Sets `ORT_DISABLE_TELEMETRY=1` prior to loading optional `onnxruntime-node` so ONNX Runtime telemetry stays off, verifies SHA-256 digests of local OCR and NER assets, and performs zero runtime CDN downloads.
+   - **Browser Worker (`@tach-tax/redact/worker`):** Runs inside a `connect-src 'none'` Web Worker using preloaded, SHA-256-verified ArrayBuffers for OCR, ONNX Runtime Web WASM, NER weights, and optional PDF.js WASM image decoders (`openjpeg.wasm`, `jbig2.wasm`, `qcms_bg.wasm`) with zero `fetch()` calls.
+   - **Node CLI (`tach-redact`) & Node API (`@tach-tax/redact/cli`):** Sets `ORT_DISABLE_TELEMETRY=1` on the main thread prior to loading optional `onnxruntime-node` so ONNX Runtime telemetry stays off, verifies SHA-256 digests of local OCR and NER assets, and performs zero runtime CDN downloads. When running inside Node `worker_threads` with NER enabled, set `ORT_DISABLE_TELEMETRY=1` in the parent process environment before spawning the worker (otherwise NER fails closed to unavailable rather than loading `onnxruntime-node`).
 2. **Three-layer PII detection (including filled AcroForm fields & annotations):**
    - **Layer 1 (Deterministic patterns):** SSN (dashed, dotted, space/comb-split, anchored 9-digit, bare 9-digit on tax forms, IRS 9-digit comb widgets), ITIN, masked SSN (`XXX-XX-1234`, `***-**-1234`, `###-##-1234`), label-anchored DOB (`MM/DD/YYYY`, `YYYY-MM-DD`, `Month DD, YYYY`, `DD Month YYYY`), anchored account/checking/savings/customer/ABA routing numbers, valid IBANs, label-anchored driver's license / passport / state ID numbers, email, phone, and opt-in EIN.
    - **Layer 2 (2D box-anchor spatial engine):** Form-aware IRS box anchors (including taxpayer, spouse, and dependent roles), AcroForm widget field & appearance extraction, inline key-value extraction, rotated text normalization (`0°/90°/180°/270°`), header/footer repetition, and document-wide propagation.
    - **Layer 3 (Optional local ONNX NER):** Plugs into Apache-2.0 `Mozilla/smart-pii-redactor-v1-onnx` (`model_q4.onnx`, SHA-256 verified) on non-tabular blocks for `PERSON` and `STREET_ADDRESS`, paired with a verified financial-institution allowlist and legal-entity suffix guard.
 3. **Tax-figure protection:** Dollar amounts, share counts, percentages, non-DOB trade dates, U.S. state codes (in state/address context), IRS form titles and tax years, W-2 Box 12/14 codes, Form 8949 codes, valid CUSIPs/ISINs, and employer/payer names and EINs (by default) are protected from automated removal.
-4. **Raster burn + rebuilt clean text layer:** Each page is rendered via `pdfjs-dist` (with local `wasmUrl` for CCITT G4 / JBIG2 / JPEG2000 scans), redacted with opaque labelled bars (`[SSN]`, `[NAME]`, `[ADDR]`, `[ACCT]`, `[BARCODE]`), and written into a brand-new `pdf-lib` PDF with no original content streams, XMP `/Metadata`, AcroForm fields, annotations, or `CreationDate`/`ModDate` timestamps (`Producer` is set to `tach-redact`). Invisible (`Tr=3`, zero-opacity) and image-occluded text tokens are dropped and never copied into the rebuilt text layer or `--text-out`.
+4. **Raster burn + rebuilt clean text layer:** Each page is rendered via `pdfjs-dist` (with local `wasmUrl` in Node and preloaded SHA-256-verified WASM decoders in Browser for CCITT G4 / JBIG2 / JPEG2000 scans; missing decoders on JPX/JBIG2 pages fail closed with `IMAGE_DECODE_FAILED`), redacted with opaque labelled bars (`[SSN]`, `[NAME]`, `[ADDR]`, `[ACCT]`, `[BARCODE]`), and written into a brand-new `pdf-lib` PDF with no original content streams, XMP `/Metadata`, AcroForm fields, annotations, or `CreationDate`/`ModDate` timestamps (`Producer` is set to `tach-redact`). Render-mode-3/7 (`Tr=3`), zero-opacity (`ca=0`), and later opaque image or white-out rectangle occluded tokens are filtered per word token before rebuilding the text layer or `--text-out`.
 5. **Offline local OCR & post-burn pixel verification:** Uses `tesseract.js-core` WASM with SHA-256-verified `tessdata_fast` v4.1.0 `eng.traineddata` for scanned/hybrid/vector-outlined pages and for post-burn OCR verification on the re-encoded output PDF bytes.
 6. **Fail-closed assurance & output withholding:** Re-reads the rebuilt PDF text layer and Flate-decoded content streams, checks per-page form identifier floors across every page, verifies bar opacity on re-encoded pages, and checks for unprotected residual patterns or suspicious digit runs. Blocked jobs withhold output files/bytes unless `--allow-unverified` (or `allowUnverified: true`) is explicitly passed.
 
 ## Honest Scope & Limits
 
-- **Supported identifiers:** SSN, ITIN, masked SSN, names (taxpayer, spouse, dependent, recipient), street addresses & ZIP+4 suffixes, label-anchored DOB, label-anchored account/routing/checking/savings/customer numbers, label-anchored driver's license / passport / state ID numbers, emails, phone numbers, 1D/2D barcodes, and opt-in EINs.
-- **Not reliably covered automatically:** Unlabeled arbitrary ID numbers, handwritten notes or signatures, low-resolution/blurry scans, and unusual custom form layouts.
-- **Inspect every redacted page before sharing.** Even when all automated checks pass (`verified`), visual inspection remains essential.
+- **Supported identifiers:** SSN, ITIN, masked SSN, names (taxpayer, spouse, dependent, recipient, preparer), street addresses & ZIP+4 suffixes, label-anchored DOB, label-anchored account/routing/checking/savings/customer numbers, label-anchored driver's license / passport / state ID numbers, emails, phone numbers, 1D / USPS IMb / 2D barcodes (QR, PDF417), and opt-in EINs.
+- **Not reliably covered automatically:** Unlabeled arbitrary ID numbers, handwritten notes or signatures, low-resolution/blurry scans, complex non-standard barcodes, and unusual custom form layouts.
+- **Inspect every redacted page before sharing.** Even when all automated checks pass (`verified` / `CHECKS PASSED`), visual inspection remains essential.
 
 ## Quick Start (CLI)
 
@@ -68,8 +68,8 @@ Neither the CLI nor the browser worker downloads models at runtime. Install `onn
 | Flag | Description |
 | --- | --- |
 | `-o, --out <path>` | Output PDF file or directory (required; must differ from input and cannot be inside input directory) |
-| `--report-json` | Emit JSON summary to stdout (neutral `file-N` IDs, counts, normalized boxes, OCR & assurance status) |
-| `--include-filenames` | Include original input basenames in `--report-json` output (omitted by default to avoid echoing PII filenames) |
+| `--report-json` | Emit JSON summary to stdout (neutral `file-N` / `output-N.pdf` IDs, counts, normalized boxes, OCR & assurance status) |
+| `--include-filenames` | Include original input/output filenames in `--report-json` and stdout (omitted by default to avoid echoing PII filenames) |
 | `--text-out <path>` | Write line-preserving redacted plain text file or directory |
 | `--redact-ein` | Also redact employer/payer EINs (kept visible by default so forms stay distinguishable) |
 | `--no-ner` | Disable optional local ONNX NER layer (adds `NER_DISABLED` review reason) |
@@ -80,6 +80,7 @@ Neither the CLI nor the browser worker downloads models at runtime. Install `onn
 | `--accept-review` | Exit `0` (instead of `3`) when assurance level is `review` |
 | `--allow-unverified` | Write output files even when assurance level is `blocked` (still exits `1`) |
 | `--keep-filenames` | Preserve relative input paths in directory mode instead of privacy-safe `redacted-N.pdf` names |
+| `--force` | Allow overwriting an already-existing output PDF or `--text-out` file (refused by default) |
 | `-h, --help` | Show CLI usage and exit `0` |
 
 ### CLI Exit Codes

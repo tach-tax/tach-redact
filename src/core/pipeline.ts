@@ -1,6 +1,6 @@
 import { computeAssurance } from './assurance.ts';
 import { runSelfAudit, verifyOutputPixels } from './audit.ts';
-import { burnAndRebuildPdf, type BurnedPageSurface } from './burn.ts';
+import { burnAndRebuildPdf, isOpaqueRedactionBar, type BurnedPageSurface } from './burn.ts';
 import { bboxIou, normalizeBBox } from './geometry.ts';
 import { detectNerSpans } from './ner.ts';
 import { enrichPagesWithOcr } from './ocr.ts';
@@ -222,7 +222,7 @@ export async function redactPdf(
   if (acc1.found + acc2.found !== acc1.burned + acc2.burned + acc1.rejected + acc2.rejected + acc1.unverified + acc2.unverified) {
     throw new Error('Redaction candidate conservation violated across protection passes.');
   }
-  const rejectedProtectedCount = prePropClean.rejectedCount + postPropClean.rejectedCount;
+  let rejectedProtectedCount = prePropClean.rejectedCount + postPropClean.rejectedCount;
   let finalSpans = deduplicateSpans([...prePropClean.accepted, ...postPropClean.accepted]);
 
   let burned = await burnAndRebuildPdf(
@@ -263,13 +263,7 @@ export async function redactPdf(
       const sx = rendered.scaleX ?? rendered.scale;
       const sy = rendered.scaleY ?? rendered.scale;
       for (const bar of barsByPage.get(pi) ?? []) {
-        const ink = rendered.surface.sampleInkRatio(
-          Math.floor(bar.x * sx),
-          Math.floor(bar.y * sy),
-          Math.max(2, Math.ceil(bar.w * sx)),
-          Math.max(2, Math.ceil(bar.h * sy)),
-        );
-        if (ink < 0.50) {
+        if (!isOpaqueRedactionBar(rendered.surface, bar.x * sx, bar.y * sy, bar.w * sx, bar.h * sy)) {
           barsOk = false;
         }
       }
@@ -294,24 +288,29 @@ export async function redactPdf(
     unverifiedPixelPages = firstClosure.unverifiedPages;
     pixelIssues = firstClosure.issues;
     if (firstClosure.findings.length > 0) {
-      // Automatically re-burn ONCE with the newly caught output-pixel spans, then verify re-encoded bytes again.
-      pixelReburnCount = 1;
-      finalSpans = deduplicateSpans([...finalSpans, ...firstClosure.findings]);
-      burned = await burnAndRebuildPdf(
-        sourcePdfBytes,
-        pages,
-        finalSpans,
-        allProtected,
-        adapters.pdf,
-        adapters.canvas,
-        checkInk,
-      );
-      const secondEncoded = await renderEncodedSurfacesAndVerifyBars(burned.pdfBytes, burned.burnedBarsByPage, pages.length);
-      postEncodeBarsVerified = burned.visualBarsVerified && secondEncoded.barsOk;
-      const secondClosure = await verifyOutputPixels(secondEncoded.surfaces, finalSpans, redactEin, adapters.ocr);
-      residualPixelFindings = secondClosure.findings.length;
-      pixelIssues = secondClosure.issues;
-      unverifiedPixelPages = secondClosure.unverifiedPages;
+      // Apply protected-token conflict resolution to every re-burn candidate so re-burning never destroys protected tax figures!
+      const filteredReburn = enforceZeroCorruption(firstClosure.findings, allProtected, pageTokensByPage);
+      rejectedProtectedCount += filteredReburn.rejectedCount;
+      if (filteredReburn.accepted.length > 0) {
+        // Automatically re-burn ONCE with the newly caught output-pixel spans, then verify re-encoded bytes again.
+        pixelReburnCount = 1;
+        finalSpans = deduplicateSpans([...finalSpans, ...filteredReburn.accepted]);
+        burned = await burnAndRebuildPdf(
+          sourcePdfBytes,
+          pages,
+          finalSpans,
+          allProtected,
+          adapters.pdf,
+          adapters.canvas,
+          checkInk,
+        );
+        const secondEncoded = await renderEncodedSurfacesAndVerifyBars(burned.pdfBytes, burned.burnedBarsByPage, pages.length);
+        postEncodeBarsVerified = burned.visualBarsVerified && secondEncoded.barsOk;
+        const secondClosure = await verifyOutputPixels(secondEncoded.surfaces, finalSpans, redactEin, adapters.ocr);
+        residualPixelFindings = secondClosure.findings.length;
+        pixelIssues = secondClosure.issues;
+        unverifiedPixelPages = secondClosure.unverifiedPages;
+      }
     }
   }
 
@@ -356,6 +355,8 @@ export async function redactPdf(
 
   const publicBoxes = toPublicBoxes(finalSpans, pages);
 
+  const mergedDecodeErrorPages = [...new Set([...imageDecodeErrorPages, ...burned.imageDecodeFailedPages])].sort((a, b) => a - b);
+
   const assurance = computeAssurance({
     formTypesDetected,
     formsByPage,
@@ -363,7 +364,7 @@ export async function redactPdf(
     countsByCategory: counts,
     totalRedactions,
     imageOnlyUnscannedPages: ocrOutcome.imageOnlyUnscannedPages,
-    imageDecodeErrorPages,
+    imageDecodeErrorPages: mergedDecodeErrorPages,
     nerStatus,
     rejectedProtectedCount,
     coverage,

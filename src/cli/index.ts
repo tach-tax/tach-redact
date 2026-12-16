@@ -1,11 +1,12 @@
 import './ortEnv.ts';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { redactPdf } from '../core/pipeline.ts';
 import type { OcrMode, PipelineAdapters, RedactResult } from '../core/types.ts';
 import { NodeCanvasAdapter } from './canvasAdapter.ts';
 import { isSameRealPathOrInode, writeFileAtomic } from './fsSafety.ts';
 import { NodeTesseractOcrAdapter, resolveOcrDataPath } from './ocrAdapter.ts';
 import { NodeOnnxNerAdapter, resolveModelPaths } from './onnxAdapter.ts';
+import { canSafelyLoadOrtInCurrentThread } from './ortEnv.ts';
 import { NodePdfJsAdapter } from './pdfjsAdapter.ts';
 
 export interface NodeRedactOptions {
@@ -40,20 +41,27 @@ export async function createNodeAdapters(options: {
   // so Node and Browser behave identically when `ocrMode: 'never'` and OCR assets are available.
   const needsOcrAdapter = options.ocrMode !== 'never' || options.verifyOutputPixels !== false;
   const ocrDataResolved = needsOcrAdapter ? resolveOcrDataPath(options.ocrDataPath) : null;
+  // Parity with browser worker: never construct a throwing OCR adapter when eng.traineddata is absent;
+  // let pipeline.ts emit a structured `blocked` result (`OCR_UNAVAILABLE`) for `ocrMode: 'always'`.
   const ocr =
-    needsOcrAdapter && (ocrDataResolved !== null || options.ocrMode === 'always')
+    needsOcrAdapter && ocrDataResolved !== null
       ? new NodeTesseractOcrAdapter(options.ocrDataPath)
       : undefined;
   let ner: NodeOnnxNerAdapter | undefined;
   let nerWarning: string | undefined;
 
   if (options.enableNer) {
-    const resolved = resolveModelPaths(options.modelDir);
-    if (resolved !== null) {
-      ner = await NodeOnnxNerAdapter.load(resolved.modelPath, resolved.tokenizerPath);
-    } else {
+    if (!canSafelyLoadOrtInCurrentThread()) {
       nerWarning =
-        'Local ONNX NER model not found (set TACH_REDACT_MODEL_DIR or --model-dir, or pass --no-ner to run deterministic + 2D layout rules only).';
+        'ONNX NER disabled inside worker_thread because ORT_DISABLE_TELEMETRY=1 was not inherited from the parent process.';
+    } else {
+      const resolved = resolveModelPaths(options.modelDir);
+      if (resolved !== null) {
+        ner = await NodeOnnxNerAdapter.load(resolved.modelPath, resolved.tokenizerPath);
+      } else {
+        nerWarning =
+          'Local ONNX NER model not found (set TACH_REDACT_MODEL_DIR or --model-dir, or pass --no-ner to run deterministic + 2D layout rules only).';
+      }
     }
   }
 
@@ -107,14 +115,25 @@ export async function redactPdfBufferNode(
 export async function redactPdfFile(
   inputPath: string,
   outputPath: string,
-  options: NodeRedactOptions & { readonly textOutPath?: string } = {},
+  options: NodeRedactOptions & { readonly textOutPath?: string; readonly force?: boolean } = {},
   sharedAdapters?: PipelineAdapters,
 ): Promise<{ readonly result: RedactResult; readonly written: boolean }> {
   if (isSameRealPathOrInode(inputPath, outputPath)) {
-    throw new Error('Refusing to overwrite input PDF: --out path must differ from input path.');
+    throw new Error('Refusing to overwrite input PDF: output path must differ from input path.');
   }
-  if (options.textOutPath !== undefined && isSameRealPathOrInode(inputPath, options.textOutPath)) {
-    throw new Error('Refusing to overwrite input PDF: --text-out path must differ from input path.');
+  if (
+    options.textOutPath !== undefined &&
+    (isSameRealPathOrInode(inputPath, options.textOutPath) || isSameRealPathOrInode(outputPath, options.textOutPath))
+  ) {
+    throw new Error('Refusing to write colliding paths: text output path must differ from input and output PDF paths.');
+  }
+  if (options.force === false) {
+    if (existsSync(outputPath)) {
+      throw new Error('Refusing to overwrite existing output PDF without --force.');
+    }
+    if (options.textOutPath !== undefined && existsSync(options.textOutPath)) {
+      throw new Error('Refusing to overwrite existing text output without --force.');
+    }
   }
 
   const raw = readFileSync(inputPath);

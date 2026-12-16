@@ -37,10 +37,14 @@ function escapeRegExp(s: string): string {
 
 const AUDIT_PATTERN_CATS = new Set(['SSN', 'ITIN', 'EMAIL', 'DOB', 'ACCOUNT_NUMBER', 'PHONE']);
 const AUDIT_SPATIAL_CATS = new Set(['SSN', 'ITIN', 'ACCOUNT_NUMBER', 'DOB', 'NAME', 'STREET_ADDRESS']);
-const AUDIT_PIXEL_SPATIAL_CATS = new Set(['SSN', 'ITIN', 'ACCOUNT_NUMBER', 'DOB']);
+const AUDIT_PIXEL_SPATIAL_CATS = new Set(['SSN', 'ITIN', 'ACCOUNT_NUMBER', 'DOB', 'NAME', 'STREET_ADDRESS']);
 
 const SUSPICIOUS_IDENTITY_LABEL_RE =
-  /\b(?:spouse(?:'s|s)?\s+name|dependent(?:'s|s)?\s+name|taxpayer(?:'s|s)?\s+name|employee(?:'s|s)?\s+name|recipient(?:'s|s)?\s+name|driver'?s?\s+licen[cs]e|passport(?:\s+(?:no\.?|number))?|state\s+id|customer\s+(?:no\.?|number|id)|date\s+of\s+birth|d\.?o\.?b\.?)\s*[:#]?\s*(.+)$/i;
+  /\b(?:spouse(?:'s|s)?\s+name|dependent(?:'s|s)?\s+name|taxpayer(?:'s|s)?\s+name|employee(?:'s|s)?\s+name|recipient(?:'s|s)?\s+name|preparer(?:'s|s)?\s+name|driver'?s?\s+licen[cs]e|passport(?:\s+(?:no\.?|number))?|(?<!employer(?:'s|s)?\s+)state\s+id|customer\s+(?:no\.?|number|id)|date\s+of\s+birth|birth\s*date|birthdate|d\.?o\.?b\.?|birth)\s*[:#]?\s*(.+)$/i;
+const PROTECTED_DATE_LINE_RE =
+  /\b(?:date\s+(?:acquired|sold)|acquired|sold|trade\s+date|settlement\s+date|pay\s+date|maturity|issued|effective|rev\.?|revised|incorporated|formed|box\s+1[bc]|cost\s+basis|holding\s+period)\b/i;
+const BIRTH_ERA_DATE_RE =
+  /\b(?:(?:0?[1-9]|1[0-2])[/-](?:0?[1-9]|[12]\d|3[01])[/-](19\d{2}|200\d|201[0-5])|(19\d{2}|200\d|201[0-5])-(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])|(?:0?[1-9]|[12]\d|3[01])\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+(19\d{2}|200\d|201[0-5])|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(?:0?[1-9]|[12]\d|3[01]),?\s+(19\d{2}|200\d|201[0-5]))\b/i;
 
 function detectSuspiciousResidualContent(
   outPages: readonly PageData[],
@@ -63,7 +67,10 @@ function detectSuspiciousResidualContent(
           rhs.length >= 2 &&
           !rhs.includes('[REDACTED:') &&
           !BAR_PLACEHOLDER_RE.test(rhs) &&
-          !/^(?:n\/a|none|see\s+instructions|optional|required|box\b|line\b)/i.test(rhs) &&
+          !/^(?:n\/a|none|see\s+instructions|optional|required|box\b|line\b|and\s+(?:address|middle|initial|zip)|address\b)/i.test(rhs) &&
+          !/\b(?:employee(?:'s|s)?\s+name|recipient(?:'s|s)?\s+name|taxpayer(?:'s|s)?\s+name|spouse(?:'s|s)?\s+name|dependent(?:'s|s)?\s+name|preparer(?:'s|s)?\s+name|first\s+name|last\s+name|street\s+address|zip\s+code|social\s+security)\b/i.test(
+            rhs,
+          ) &&
           !CURRENCY_OR_NUMERIC_RE.test(rhs) &&
           !isTaxFormBoilerplate(rhs)
         ) {
@@ -72,8 +79,9 @@ function detectSuspiciousResidualContent(
         }
       }
 
-      // 2. Unprotected 8-17 digit sequence (account/routing/ID/SSN-like run)
+      // 2. Unprotected 8-17 digit sequence (account/routing/ID/SSN-like run), excluding ISO/slash dates and W-2 employer state IDs.
       const isOmbLine = /\bomb\b/i.test(lower);
+      const isEmployerStateIdLine = /\bemployer(?:'s|s)?\s+state\s+id\b/i.test(lower) || /\bbox\s*15\b/i.test(lower);
       for (const tok of line.tokens) {
         const raw = tok.str.trim().replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
         if (raw.length < 8) continue;
@@ -82,10 +90,47 @@ function detectSuspiciousResidualContent(
         if (isValidCusip(raw) || isValidIsin(raw)) continue;
         if (!redactEin && /^\d{2}-\d{7}$/.test(raw)) continue;
         if (isOmbLine && /^1545-\d{4}$/.test(raw)) continue;
+        if (isEmployerStateIdLine) continue;
+        // Never flag ISO dates (2025-04-17) or slash dates (04/17/2025) as suspicious digit sequences.
+        if (/^\d{4}-\d{2}-\d{2}$/.test(raw) || /^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(raw)) continue;
         if (/^\d{8,17}$/.test(raw) || (/^\d+(?:-\d+)+$/.test(raw) && digitsOnly(raw).length >= 8 && digitsOnly(raw).length <= 17)) {
           count += 1;
           issues.push(`Unprotected ${digitsOnly(raw).length}-digit sequence remained visible on page ${page.pageIndex + 1}.`);
         }
+      }
+
+      // 3. Grouped space-separated 10-19 digit sequences (e.g. "1234 5678 9012" account/card numbers)
+      if (!isOmbLine && !isEmployerStateIdLine) {
+        let runDigits = 0;
+        let runCount = 0;
+        for (let ti = 0; ti < line.tokens.length; ti += 1) {
+          const tok = line.tokens[ti]!;
+          const raw = tok.str.trim().replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
+          const isGroupPart = /^\d{3,5}$/.test(raw);
+          const prev = ti > 0 ? line.tokens[ti - 1]! : undefined;
+          const tightGap = prev !== undefined && Math.abs(tok.x - (prev.x + prev.w)) <= Math.max(prev.fontSize * 1.8, 16);
+          if (isGroupPart && (runCount === 0 || tightGap)) {
+            runDigits += raw.length;
+            runCount += 1;
+          } else {
+            if (runCount >= 3 && runDigits >= 10 && runDigits <= 19) {
+              count += 1;
+              issues.push(`Unprotected grouped ${runDigits}-digit sequence remained visible on page ${page.pageIndex + 1}.`);
+            }
+            runDigits = isGroupPart ? raw.length : 0;
+            runCount = isGroupPart ? 1 : 0;
+          }
+        }
+        if (runCount >= 3 && runDigits >= 10 && runDigits <= 19) {
+          count += 1;
+          issues.push(`Unprotected grouped ${runDigits}-digit sequence remained visible on page ${page.pageIndex + 1}.`);
+        }
+      }
+
+      // 4. Standalone birth-era dates (1900-2015) outside protected trade/acquisition/form-revision contexts
+      if (!text.includes('[REDACTED:DOB]') && !PROTECTED_DATE_LINE_RE.test(text) && BIRTH_ERA_DATE_RE.test(text)) {
+        count += 1;
+        issues.push(`Unresolved birth-era date remained visible on page ${page.pageIndex + 1}.`);
       }
     }
   }
@@ -611,13 +656,19 @@ export async function runSelfAudit(
     barStraddleClean &&
     unscannedPageCount === 0;
 
+  const hasUnresolvedReviewCondition =
+    !pixelVerificationRun ||
+    unverifiedPixelPages.length > 0 ||
+    residualSuspiciousCount > 0 ||
+    protectedTokensPreserved < protectedTokensExpected;
+
   const verdict: AuditVerdict = !checksClean
     ? 'fail'
-    : !pixelVerificationRun || unverifiedPixelPages.length > 0
+    : hasUnresolvedReviewCondition
       ? 'unverified'
       : 'pass';
 
-  // `passed` is strictly equivalent to `verdict === 'pass'` (never true on unverified runs).
+  // `passed` is strictly equivalent to `verdict === 'pass'` (never true on unverified runs or unresolved suspicious/preservation drops).
   const passed = verdict === 'pass';
 
   return {

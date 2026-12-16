@@ -9,6 +9,7 @@ import {
   EXPECTED_NER_MODEL_Q4_SHA256,
   EXPECTED_NER_TOKENIZER_SHA256,
   EXPECTED_ORT_WASM_SHA256S,
+  EXPECTED_PDFJS_WASM_SHA256S,
   EXPECTED_TESSERACT_WASM_SHA256,
 } from '../core/tesseractTsv.ts';
 import type {
@@ -110,12 +111,28 @@ async function handleInit(req: InitWorkerRequest): Promise<void> {
     ocrAdapter = null;
   }
 
+  let pdfjsWasmWarning: string | undefined;
   if (req.pdfjsWasmAssets !== undefined) {
     const map = new Map<string, Uint8Array>();
+    const rejected: string[] = [];
     for (const [name, buf] of Object.entries(req.pdfjsWasmAssets)) {
-      map.set(name, new Uint8Array(buf));
+      const expected = EXPECTED_PDFJS_WASM_SHA256S[name];
+      if (expected === undefined) {
+        rejected.push(`unrecognized pdf.js WASM asset "${name}"`);
+        continue;
+      }
+      const bytes = new Uint8Array(buf);
+      try {
+        await verifyAssetDigest(bytes, expected, `pdf.js WASM (${name})`);
+        map.set(name, bytes);
+      } catch (err) {
+        rejected.push(err instanceof Error ? err.message : String(err));
+      }
     }
-    pdfAdapter.setPreloadedWasmAssets(map);
+    pdfAdapter.setPreloadedWasmAssets(map.size > 0 ? map : undefined);
+    if (rejected.length > 0) {
+      pdfjsWasmWarning = `Rejected unverified pdf.js WASM assets: ${rejected.join('; ')}`;
+    }
   } else {
     pdfAdapter.setPreloadedWasmAssets(undefined);
   }
@@ -170,6 +187,7 @@ async function handleInit(req: InitWorkerRequest): Promise<void> {
     ...(nerWarning !== undefined ? { nerWarning } : {}),
     ocrReady: ocrAdapter !== null,
     ...(ocrWarning !== undefined ? { ocrWarning } : {}),
+    ...(pdfjsWasmWarning !== undefined ? { pdfjsWasmWarning } : {}),
   });
 }
 

@@ -23,11 +23,12 @@
 | `@protobufjs/base64` | 1.1.2 | BSD-3-Clause |
 | `@protobufjs/codegen` | 2.0.5 | BSD-3-Clause |
 | `@protobufjs/eventemitter` | 1.1.1 | BSD-3-Clause |
-| `@protobufjs/fetch` | 1.1.2 | BSD-3-Clause |
+| `@protobufjs/fetch` | 1.1.1 | BSD-3-Clause |
 | `@protobufjs/float` | 1.0.2 | BSD-3-Clause |
 | `@protobufjs/path` | 1.1.2 | BSD-3-Clause |
 | `@protobufjs/pool` | 1.1.0 | BSD-3-Clause |
 | `@protobufjs/utf8` | 1.1.2 | BSD-3-Clause |
+| `@types/node` (type defs via `protobufjs`) | 25.5.0 | MIT |
 | `flatbuffers` | 25.9.23 | Apache-2.0 |
 | `guid-typescript` | 1.0.9 | ISC |
 | `long` | 5.3.2 | Apache-2.0 |
@@ -36,6 +37,7 @@
 | `platform` | 1.3.6 | MIT |
 | `protobufjs` | 7.6.6 | BSD-3-Clause |
 | `tslib` | 1.14.1 | 0BSD |
+| `undici-types` (type defs via `@types/node`) | 7.18.2 | MIT |
 
 ## Optional Locally Downloaded Models & Language Data (Not Bundled in npm Package)
 

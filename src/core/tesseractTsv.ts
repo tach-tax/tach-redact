@@ -29,6 +29,14 @@ export const EXPECTED_ORT_WASM_SHA256S: ReadonlySet<string> = new Set([
   'ca319e9539cd0f1e291cf56074760121eaf39650f5dbf84b6e52c07f4b2944ec', // ort-wasm-simd-threaded.asyncify.wasm
 ]);
 
+/** Pinned SHA-256 digests of pdfjs-dist@5.6.205 / 6.x decoder WASM binaries. */
+export const EXPECTED_PDFJS_WASM_SHA256S: Readonly<Record<string, string>> = {
+  'jbig2.wasm': 'e6bee67724a7b5436fe8162638e3708cfc8d52b6342db69a49715e30ff27cfdc',
+  'openjpeg.wasm': '004a0e62db930ba9ff2a22212f4554d0bb57a0635a8287caf70f98117cee14ba',
+  'qcms_bg.wasm': '663d86126d5f5fcb1c61490f94353e2a8375660b8c5498ab3ebab5a34b08800e',
+  'quickjs-eval.wasm': '7bcacc9f22cacf7e9b23866d2a6d1639693d40c7f144e41b7c69ed37ba9cbe8f',
+};
+
 const TAX_OCR_KEYWORDS = new Set<string>([
   'form', 'w-2', 'w2', '1099', '1099-b', '1099-div', '1099-int', '1099-nec', '1099-sa', '5498-sa',
   '1040', 'ssn', 'tin', 'ein', 'wages', 'tax', 'box', 'recipient', 'employee', 'employer',

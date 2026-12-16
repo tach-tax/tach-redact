@@ -129,6 +129,7 @@ export interface RawTextItem {
   readonly widgetCategory?: 'SSN' | 'COMB9';
   readonly invisibleText?: boolean;
   readonly occludedByLaterPaint?: boolean;
+  readonly paintOpIndex?: number;
 }
 
 export function isInverted180Angle(angleDeg?: number): boolean {
@@ -256,9 +257,10 @@ export function splitRawTextItemsToWordTokens(
         wordW = box.w;
         wordH = box.h;
       } else {
+        const pieceWeight = (cumW[piece.endOffset] ?? totalWeight) - (cumW[piece.offset] ?? 0);
         wordX = item.x + item.w * fracStart;
         wordY = item.y;
-        wordW = Math.max(item.w * fracWidth, Math.min(item.fontSize * 0.42 * piece.word.length, Math.max(item.w, 4)));
+        wordW = Math.max(item.w * fracWidth, Math.min(item.fontSize * 0.72 * pieceWeight, Math.max(item.w, 4)));
         wordH = Math.max(item.h, item.fontSize, 6);
       }
 
@@ -278,6 +280,7 @@ export function splitRawTextItemsToWordTokens(
         ...(item.widgetCategory !== undefined ? { widgetCategory: item.widgetCategory } : {}),
         ...(item.invisibleText === true ? { invisibleText: true } : {}),
         ...(item.occludedByLaterPaint === true ? { occludedByLaterPaint: true } : {}),
+        ...(item.paintOpIndex !== undefined ? { paintOpIndex: item.paintOpIndex } : {}),
         ...(isSubSpanSplit ? { isSubSpanSplit: true } : {}),
       });
       tokenIndex += 1;

@@ -234,6 +234,8 @@ export interface PdfOpsLike {
   readonly setTextRenderingMode?: number;
   readonly showText?: number;
   readonly showSpacedText?: number;
+  readonly nextLineShowText?: number;
+  readonly nextLineSetSpacingShowText?: number;
   readonly paintImageXObject: number;
   readonly paintInlineImageXObject: number;
   readonly paintImageMaskXObject: number;
@@ -584,14 +586,16 @@ export interface TextOpVisibilityRecord {
   readonly invisible: boolean;
 }
 
-export interface OpaqueImagePaintRecord {
+export interface OpaqueCoverPaintRecord {
   readonly opIndex: number;
   readonly bbox: BBox;
+  readonly kind: 'image' | 'rect';
 }
 
 export interface OperatorVisibilityAnalysis {
   readonly textOps: readonly TextOpVisibilityRecord[];
-  readonly opaqueImagePaints: readonly OpaqueImagePaintRecord[];
+  readonly opaqueImagePaints: readonly OpaqueCoverPaintRecord[];
+  readonly opaqueCovers: readonly OpaqueCoverPaintRecord[];
   readonly imageObjIds: readonly string[];
 }
 
@@ -642,8 +646,58 @@ export function analyzeOperatorListVisibility(
   let leading = 0;
 
   const textOps: TextOpVisibilityRecord[] = [];
-  const opaqueImagePaints: OpaqueImagePaintRecord[] = [];
+  const opaqueImagePaints: OpaqueCoverPaintRecord[] = [];
+  const opaqueCovers: OpaqueCoverPaintRecord[] = [];
   const imageObjIds: string[] = [];
+
+  const fillOps = new Set<number>();
+  for (const op of [
+    ops.fill,
+    ops.eoFill,
+    ops.fillStroke,
+    ops.eoFillStroke,
+    ops.closeFillStroke,
+    ops.closeEOFillStroke,
+  ]) {
+    if (op !== undefined) fillOps.add(op);
+  }
+
+  const pushFilledSubpath = (
+    opIndex: number,
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number,
+    m: readonly number[],
+  ): void => {
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return;
+    const a = m[0] ?? 1;
+    const b = m[1] ?? 0;
+    const c = m[2] ?? 0;
+    const d = m[3] ?? 1;
+    const e = m[4] ?? 0;
+    const f = m[5] ?? 0;
+    const xs = [
+      a * minX + c * minY + e,
+      a * maxX + c * minY + e,
+      a * minX + c * maxY + e,
+      a * maxX + c * maxY + e,
+    ];
+    const ys = [
+      b * minX + d * minY + f,
+      b * maxX + d * minY + f,
+      b * minX + d * maxY + f,
+      b * maxX + d * maxY + f,
+    ];
+    const bx = Math.min(...xs);
+    const by = Math.min(...ys);
+    const bw = Math.max(...xs) - bx;
+    const bh = Math.max(...ys) - by;
+    // Ignore hairlines / thin rules (< 5pt tall or < 6pt wide); record solid cover rects (e.g. white-out / redaction boxes).
+    if (bw >= 6 && bh >= 5) {
+      opaqueCovers.push({ opIndex, bbox: { x: bx, y: by, w: bw, h: bh }, kind: 'rect' });
+    }
+  };
 
   for (let i = 0; i < fnArray.length; i += 1) {
     const fn = fnArray[i];
@@ -732,10 +786,25 @@ export function analyzeOperatorListVisibility(
       textMatrix = [...lineMatrix];
     } else if (
       (ops.showText !== undefined && fn === ops.showText) ||
-      (ops.showSpacedText !== undefined && fn === ops.showSpacedText)
+      (ops.showSpacedText !== undefined && fn === ops.showSpacedText) ||
+      (ops.nextLineShowText !== undefined && fn === ops.nextLineShowText) ||
+      (ops.nextLineSetSpacingShowText !== undefined && fn === ops.nextLineSetSpacingShowText)
     ) {
+      if (
+        (ops.nextLineShowText !== undefined && fn === ops.nextLineShowText) ||
+        (ops.nextLineSetSpacingShowText !== undefined && fn === ops.nextLineSetSpacingShowText)
+      ) {
+        lineMatrix = mulMatrix(lineMatrix, [1, 0, 0, 1, 0, -leading]);
+        textMatrix = [...lineMatrix];
+      }
       const args = argsArray[i];
-      const text = Array.isArray(args) ? extractGlyphRunText(args[0]) : '';
+      const textArg =
+        ops.nextLineSetSpacingShowText !== undefined && fn === ops.nextLineSetSpacingShowText && Array.isArray(args)
+          ? args[2]
+          : Array.isArray(args)
+            ? args[0]
+            : undefined;
+      const text = extractGlyphRunText(textArg);
       const trimmed = text.trim();
       if (trimmed.length > 0) {
         const fullM = mulMatrix(mulMatrix(viewportTransform, state.ctm), textMatrix);
@@ -749,6 +818,60 @@ export function analyzeOperatorListVisibility(
           originY: fullM[5],
           invisible: isInvisibleMode || isTransparent,
         });
+      }
+    } else if (fn === ops.constructPath && state.fillAlpha > 0.5) {
+      const args = argsArray[i];
+      if (Array.isArray(args) && args.length >= 2 && typeof args[0] === 'number' && fillOps.has(args[0])) {
+        const rawData = args[1];
+        const maybeBuf = Array.isArray(rawData) ? rawData[0] : rawData;
+        if (maybeBuf !== null && maybeBuf !== undefined && isNumericBufferLike(maybeBuf) && maybeBuf.length > 0) {
+          const m = mulMatrix(viewportTransform, state.ctm);
+          let minX = Number.POSITIVE_INFINITY;
+          let minY = Number.POSITIVE_INFINITY;
+          let maxX = Number.NEGATIVE_INFINITY;
+          let maxY = Number.NEGATIVE_INFINITY;
+          const addPt = (px: number, py: number): void => {
+            if (px < minX) minX = px;
+            if (px > maxX) maxX = px;
+            if (py < minY) minY = py;
+            if (py > maxY) maxY = py;
+          };
+          let j = 0;
+          while (j < maybeBuf.length) {
+            const cmd = maybeBuf[j];
+            j += 1;
+            if (cmd === 0) {
+              pushFilledSubpath(i, minX, minY, maxX, maxY, m);
+              minX = Number.POSITIVE_INFINITY;
+              minY = Number.POSITIVE_INFINITY;
+              maxX = Number.NEGATIVE_INFINITY;
+              maxY = Number.NEGATIVE_INFINITY;
+              if (j + 1 >= maybeBuf.length) break;
+              addPt(maybeBuf[j] ?? 0, maybeBuf[j + 1] ?? 0);
+              j += 2;
+            } else if (cmd === 1) {
+              if (j + 1 >= maybeBuf.length) break;
+              addPt(maybeBuf[j] ?? 0, maybeBuf[j + 1] ?? 0);
+              j += 2;
+            } else if (cmd === 2) {
+              if (j + 5 >= maybeBuf.length) break;
+              addPt(maybeBuf[j] ?? 0, maybeBuf[j + 1] ?? 0);
+              addPt(maybeBuf[j + 2] ?? 0, maybeBuf[j + 3] ?? 0);
+              addPt(maybeBuf[j + 4] ?? 0, maybeBuf[j + 5] ?? 0);
+              j += 6;
+            } else if (cmd === 3) {
+              if (j + 3 >= maybeBuf.length) break;
+              addPt(maybeBuf[j] ?? 0, maybeBuf[j + 1] ?? 0);
+              addPt(maybeBuf[j + 2] ?? 0, maybeBuf[j + 3] ?? 0);
+              j += 4;
+            } else if (cmd === 4) {
+              // closePath
+            } else {
+              break;
+            }
+          }
+          pushFilledSubpath(i, minX, minY, maxX, maxY, m);
+        }
       }
     } else if (fn === ops.paintImageXObject || fn === ops.paintInlineImageXObject) {
       if (fn === ops.paintImageXObject) {
@@ -769,14 +892,17 @@ export function analyzeOperatorListVisibility(
         const w = maxX - minX;
         const h = maxY - minY;
         if (w >= 2 && h >= 2) {
-          opaqueImagePaints.push({
+          const rec: OpaqueCoverPaintRecord = {
             opIndex: i,
             bbox: { x: minX, y: minY, w, h },
-          });
+            kind: 'image',
+          };
+          opaqueImagePaints.push(rec);
+          opaqueCovers.push(rec);
         }
       }
     }
   }
 
-  return { textOps, opaqueImagePaints, imageObjIds };
+  return { textOps, opaqueImagePaints, opaqueCovers, imageObjIds };
 }

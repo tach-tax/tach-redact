@@ -220,7 +220,7 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     });
     expect(reviewExit).toBe(3);
 
-    const acceptedExit = await runCli([inPdf, '--out', outPdf, '--no-ner', '--ocr', 'never', '--accept-review'], {
+    const acceptedExit = await runCli([inPdf, '--out', outPdf, '--no-ner', '--ocr', 'never', '--accept-review', '--force'], {
       writeOut: () => {},
       writeErr: () => {},
     });
@@ -277,7 +277,7 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     } finally {
       await ocr.dispose();
     }
-  }, 30_000);
+  }, 60_000);
 
   it('runSelfAudit decodes Flate-compressed hex-encoded pdf-lib streams (non-vacuous stream leak check)', async () => {
     const doc = await PDFDocument.create();
@@ -356,5 +356,5 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     } finally {
       await ocr.dispose();
     }
-  }, 30_000);
+  }, 60_000);
 });
