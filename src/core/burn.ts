@@ -111,7 +111,8 @@ export function toWinAnsiSafe(input: string): string {
 
 /**
  * Verifies a redaction bar is genuinely opaque dark ink while accounting for its centered white tag label:
- * checks both overall bar ink (>= 0.50) AND the top/bottom solid border strips outside the white label (>= 0.85).
+ * checks overall ink (>= 0.50), top/bottom solid border strips (>= 0.80), AND rejects any wide
+ * horizontal white band across the bar interior (e.g. a 25px unredacted white stripe through a bar).
  */
 export function isOpaqueRedactionBar(
   surface: CanvasSurface,
@@ -120,20 +121,114 @@ export function isOpaqueRedactionBar(
   pw: number,
   ph: number,
 ): boolean {
-  const x = Math.floor(px);
-  const y = Math.floor(py);
-  const w = Math.max(2, Math.ceil(pw));
-  const h = Math.max(2, Math.ceil(ph));
+  const rawX = Math.max(0, Math.floor(px));
+  const rawY = Math.max(0, Math.floor(py));
+  const rawW = Math.max(2, Math.min(surface.width - rawX, Math.ceil(px + pw) - rawX));
+  const rawH = Math.max(2, Math.min(surface.height - rawY, Math.ceil(py + ph) - rawY));
+  if (rawW <= 0 || rawH <= 0) return false;
+
+  // Inset by 1px when the bar is large enough so sub-pixel float fillRect antialiasing on the outer
+  // 1px rim never drags a 3-4px border strip below 0.80 on a genuinely solid opaque bar.
+  const inset = rawW >= 8 && rawH >= 8 ? 1 : 0;
+  const x = rawX + inset;
+  const y = rawY + inset;
+  const w = Math.max(2, rawW - inset * 2);
+  const h = Math.max(2, rawH - inset * 2);
+
   const totalInk = surface.sampleInkRatio(x, y, w, h);
   if (h < 10 || w < 26) {
     // Narrow/short bars omit the centered white tag text, so the bar itself must be solid dark ink.
     return totalInk >= 0.78;
   }
   if (totalInk < 0.50) return false;
-  const bandH = Math.max(2, Math.floor(h * 0.22));
+  const bandH = Math.max(2, Math.floor(h * 0.16));
   const topInk = surface.sampleInkRatio(x, y, w, bandH);
   const botInk = surface.sampleInkRatio(x, y + h - bandH, w, bandH);
-  return topInk >= 0.82 && botInk >= 0.82;
+  if (topInk < 0.80 || botInk < 0.80) return false;
+
+  // Reject bars with a hollow/white horizontal band slicing through the interior (real centered white
+  // tag text has dark background gaps between glyphs, whereas a hollow white band has < 12% dark pixels
+  // across >= 4 consecutive rows / >= 12% of bar height).
+  const luma = surface.readLuma?.();
+  if (luma !== undefined) {
+    const maxAllowedLightRows = Math.max(4, Math.floor(h * 0.12));
+    let consecutiveLightRows = 0;
+    for (let ry = y; ry < y + h; ry += 1) {
+      const rowOffset = ry * luma.width;
+      let darkPx = 0;
+      for (let rx = x; rx < x + w; rx += 1) {
+        if ((luma.data[rowOffset + rx] ?? 255) <= INK_LUMA_THRESHOLD) darkPx += 1;
+      }
+      const rowInk = darkPx / w;
+      if (rowInk < 0.12) {
+        consecutiveLightRows += 1;
+        if (consecutiveLightRows >= maxAllowedLightRows) return false;
+      } else {
+        consecutiveLightRows = 0;
+      }
+    }
+  } else {
+    const midH = Math.max(2, Math.floor(h * 0.24));
+    const midY = y + Math.floor((h - midH) * 0.5);
+    if (surface.sampleInkRatio(x, midY, w, midH) < 0.30) return false;
+  }
+
+  return true;
+}
+
+/**
+ * Merges overlapping bars on a page into clean union rectangles (preventing two overlapping bars from
+ * painting a white tag label across each other's top/bottom border strips) and splits tiny touching
+ * vertical edge overlaps cleanly between adjacent lines.
+ */
+function resolveOverlappingRasterBars(
+  entries: readonly { readonly bar: RasterBBox; readonly label: string }[],
+): { bar: RasterBBox; label: string }[] {
+  const merged: { bar: RasterBBox; label: string }[] = [];
+  for (const e of entries) {
+    let curBar = e.bar;
+    let curLabel = e.label;
+    let didMerge = true;
+    while (didMerge) {
+      didMerge = false;
+      for (let i = 0; i < merged.length; i += 1) {
+        const other = merged[i]!;
+        const inter = bboxOverlapArea(curBar, other.bar);
+        if (inter <= 0) continue;
+        const minArea = Math.max(1, Math.min(curBar.w * curBar.h, other.bar.w * other.bar.h));
+        const vOverlap = Math.min(curBar.y + curBar.h, other.bar.y + other.bar.h) - Math.max(curBar.y, other.bar.y);
+        const minH = Math.max(1, Math.min(curBar.h, other.bar.h));
+        if (inter / minArea >= 0.25 || vOverlap / minH >= 0.45) {
+          curBar = asRasterBBox(bboxUnion([curBar, other.bar]));
+          if (curLabel !== other.label && curLabel === '[NAME]') curLabel = other.label;
+          merged.splice(i, 1);
+          didMerge = true;
+          break;
+        }
+      }
+    }
+    merged.push({ bar: curBar, label: curLabel });
+  }
+
+  // Partition any minor (< 25%) vertical border touch between vertically adjacent bars so neither bar's
+  // border strip is clipped by the adjacent bar.
+  for (let i = 0; i < merged.length; i += 1) {
+    for (let j = i + 1; j < merged.length; j += 1) {
+      const a = merged[i]!;
+      const b = merged[j]!;
+      if (!bboxIntersects(a.bar, b.bar, 0)) continue;
+      const top = a.bar.y <= b.bar.y ? a : b;
+      const bot = top === a ? b : a;
+      const overlapY = top.bar.y + top.bar.h - bot.bar.y;
+      if (overlapY > 0 && overlapY < Math.min(top.bar.h, bot.bar.h) * 0.4) {
+        const splitY = top.bar.y + top.bar.h - overlapY * 0.5;
+        top.bar = asRasterBBox({ x: top.bar.x, y: top.bar.y, w: top.bar.w, h: Math.max(2, splitY - top.bar.y) });
+        const botEnd = bot.bar.y + bot.bar.h;
+        bot.bar = asRasterBBox({ x: bot.bar.x, y: splitY, w: bot.bar.w, h: Math.max(2, botEnd - splitY) });
+      }
+    }
+  }
+  return merged;
 }
 
 function drawRasterBar(surface: CanvasSurface, bar: RasterBBox, scaleX: number, scaleY: number, label: string): boolean {
@@ -636,7 +731,7 @@ export async function burnAndRebuildPdf(
       );
     };
 
-    const pageBurnedBars: RasterBBox[] = [];
+    const rawRasterBars: { readonly bar: RasterBBox; readonly label: string }[] = [];
     for (let bi = 0; bi < paddedBars.length; bi += 1) {
       const entry = paddedBars[bi]!;
       let targetBar: RasterBBox = toRaster(entry.bar);
@@ -655,18 +750,38 @@ export async function burnAndRebuildPdf(
         if (straddling.length > 0) barStraddleClean = false;
       }
 
-      pageBurnedBars.push(targetBar);
-      if (!drawRasterBar(surface, targetBar, scaleX, scaleY, CATEGORY_BAR_TAG[entry.span.category])) {
+      rawRasterBars.push({ bar: targetBar, label: CATEGORY_BAR_TAG[entry.span.category] });
+    }
+
+    const finalRasterBars = resolveOverlappingRasterBars(rawRasterBars);
+    const pageBurnedBars: RasterBBox[] = [];
+    for (const item of finalRasterBars) {
+      pageBurnedBars.push(item.bar);
+      if (!drawRasterBar(surface, item.bar, scaleX, scaleY, item.label)) {
         visualBarsVerified = false;
       }
     }
     burnedBarsByPage.set(page.pageIndex, pageBurnedBars);
 
-    // Straighten mildly tilted scans (1.2..8 deg) AFTER burning redaction bars.
+    // Straighten mildly tilted scans (1.2..8 deg) AFTER burning redaction bars, and rotate recorded
+    // bar boxes around page center by the exact same angle so post-encode opacity checks match.
     if (isScannedPage && rotDeg === 0 && surface.rotateInPlace !== undefined) {
       const skewDeg = estimatePageSkewDegrees(page.tokens);
       if (Math.abs(skewDeg) >= 1.2) {
         surface.rotateInPlace(-skewDeg);
+        const rad = (-skewDeg * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const cx = pageWidth * 0.5;
+        const cy = pageHeight * 0.5;
+        const rotatedBars = pageBurnedBars.map((b) => {
+          const bx = b.x + b.w * 0.5 - cx;
+          const by = b.y + b.h * 0.5 - cy;
+          const ncx = bx * cos - by * sin + cx;
+          const ncy = bx * sin + by * cos + cy;
+          return asRasterBBox({ x: ncx - b.w * 0.5, y: ncy - b.h * 0.5, w: b.w, h: b.h });
+        });
+        burnedBarsByPage.set(page.pageIndex, rotatedBars);
       }
     }
 

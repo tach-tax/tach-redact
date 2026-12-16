@@ -376,8 +376,13 @@ function detect1040ExpectedPersonRows(
     if (line === undefined) return false;
     const t = line.text.trim();
     if (t.length < 2) return false;
-    // Reject another header line (e.g. "If joint return, spouse's first name..." or "Home address...")
-    if (/\b(?:first\s+name|last\s+name|social\s+security|home\s+address|city,\s*town|dependents:|filing\s+status|wages,\s*salaries)\b/i.test(t)) {
+    // Reject another header line (e.g. "If joint return, spouse's first name...", "Home address...", "Income", "Attach Form...")
+    if (
+      /\b(?:first\s+name|last\s+name|social\s+security|home\s+address|city,\s*town|dependents:|filing\s+status|wages,\s*salaries|attach\s+form|standard\s+deduction|sign\s+here|refund)\b/i.test(
+        t,
+      ) ||
+      /^\s*(?:income|deductions|tax\s+and\s+credits|payments|refund|amount\s+you\s+owe)\s*$/i.test(t)
+    ) {
       return false;
     }
     return /[A-Za-z0-9]/.test(t);
@@ -393,13 +398,29 @@ function detect1040ExpectedPersonRows(
         rows.push({ role: 'taxpayer', yMin: next!.y - 6, yMax: next!.y + next!.h + 6, requireTin: true });
       }
     } else if (/\btaxpayer(?:'s|s)?\s+name\s*:/i.test(txt)) {
-      rows.push({ role: 'taxpayer', yMin: line.y - 6, yMax: line.y + line.h + 6, requireTin: false });
+      // Allow inline taxpayer SSN on the same line OR immediately following line (before spouse/dependents/wages).
+      const nextLine = lines[i + 1];
+      const nextIsTaxpayerTin =
+        nextLine !== undefined &&
+        nextLine.y - (line.y + line.h) <= 28 &&
+        !/\b(?:spouse|dependent|home\s+address|1a\s+wages|wages)\b/i.test(nextLine.text) &&
+        /\b(?:ssn|social\s+security|tin)\b/i.test(nextLine.text);
+      const yMax = nextIsTaxpayerTin ? nextLine!.y + nextLine!.h + 6 : line.y + line.h + 6;
+      rows.push({ role: 'taxpayer', yMin: line.y - 6, yMax, requireTin: false });
     }
 
     if (/\bspouse(?:'s|s)?\s+(?:first\s+name|name)\b/i.test(txt)) {
       if (/\bspouse(?:'s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
         isJoint = true;
-        rows.push({ role: 'spouse', yMin: line.y - 6, yMax: line.y + line.h + 6, requireTin: false });
+        // Include an immediately following spouse-SSN line in the spouse row band and enforce requireTin: true
+        // so a dependent SSN elsewhere on the page can never mask a missing spouse SSN!
+        const nextLine = lines[i + 1];
+        const nextIsSpouseTin =
+          nextLine !== undefined &&
+          nextLine.y - (line.y + line.h) <= 28 &&
+          /\bspouse(?:'s|s)?\s+(?:ssn|social\s+security|tin)\b/i.test(nextLine.text);
+        const yMax = nextIsSpouseTin ? nextLine!.y + nextLine!.h + 6 : line.y + line.h + 6;
+        rows.push({ role: 'spouse', yMin: line.y - 6, yMax, requireTin: true });
       } else {
         const next = lines[i + 1];
         if (isPopulatedDataLine(next)) {
@@ -444,23 +465,37 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
     const lines = groupTokensIntoLines(page.tokens);
     const pageText = page.tokens.map((t) => t.str).join(' ');
 
-    // Locate vertical header anchors for each form signature on this page so multiple distinct
-    // forms stacked on one page (e.g. W-2 + 1099-INT) get independent vertical regions.
+    // Locate vertical header anchors for each form signature on this page so BOTH distinct stacked forms
+    // (e.g. W-2 + 1099-INT) AND repeated stacked instances of the same form (e.g. two W-2s on one page)
+    // get independent vertical regions.
     const headerHits: { readonly label: string; readonly y: number }[] = [];
-    const seenLabels = new Set<string>();
+    const lastYByLabel = new Map<string, number>();
+    const has1040OnPage = FORM_SIGNATURES.some((s) => s.label === '1040' && s.re.test(pageText));
     for (const line of lines) {
       for (const sig of FORM_SIGNATURES) {
-        if (seenLabels.has(sig.label)) continue;
-        if (sig.re.test(line.text)) {
-          seenLabels.add(sig.label);
-          headerHits.push({ label: sig.label, y: line.y });
+        if (!sig.re.test(line.text)) continue;
+        // Never treat instructional cross-references ("Attach Copy B of Form W-2", "Form(s) W-2", "See Form 1099-INT")
+        // as standalone form instances on the page.
+        if (
+          /\b(?:attach\s+(?:copy|form)|retain\s+copy|copy\s+[a-z0-9]\s+of\s+form|form\(s\)\s*w-?2|total\s+amount\s+from\s+form|see\s+instructions\s+for\s+form)\b/i.test(
+            line.text,
+          )
+        ) {
+          continue;
         }
+        const prevY = lastYByLabel.get(sig.label);
+        if (prevY !== undefined && Math.abs(line.y - prevY) < 110) continue;
+        lastYByLabel.set(sig.label, line.y);
+        headerHits.push({ label: sig.label, y: line.y });
       }
     }
     // Fallback for multi-line signatures (e.g. "Wage and Tax\nStatement")
     for (const label of detectFormTypesForPage(page)) {
-      if (!seenLabels.has(label)) {
-        seenLabels.add(label);
+      if (!lastYByLabel.has(label)) {
+        if (label === 'W-2' && has1040OnPage && /\bform\(s\)\s*w-?2\b/i.test(pageText) && !/\bwage\s+and\s+tax\s+statement\b/i.test(pageText)) {
+          continue;
+        }
+        lastYByLabel.set(label, 0);
         headerHits.push({ label, y: 0 });
       }
     }
@@ -1060,6 +1095,15 @@ function resolveAnchorValue(
       const trimmedB = b.text.trim();
       // Never strip ZIP code off a City, State ZIP line and mistake "SAN FRANCISCO, CA" for a person name!
       if (CITY_STATE_ZIP_RE.test(trimmedB)) {
+        break;
+      }
+      // Never treat numbered tax lines ("1a Wages, salaries, tips", "35a Refund") or tax-section headers as person names!
+      if (
+        /^\s*\d{1,2}[a-z]?\s+[A-Za-z]/i.test(trimmedB) ||
+        /\b(?:wages|salaries|tips|refund|taxable\s+income|adjusted\s+gross|standard\s+deduction|federal\s+income\s+tax|interest\s+income|dividends|withheld|total\s+tax|amount\s+you\s+owe|overpaid|attach\s+form|routing\s+number)\b/i.test(
+          trimmedB,
+        )
+      ) {
         break;
       }
       // If a row already contains a redaction placeholder (e.g. during self-audit on rebuilt output),

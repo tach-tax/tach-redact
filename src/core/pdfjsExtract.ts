@@ -207,8 +207,16 @@ async function detectWasmCodecPages(pdfBytes: Uint8Array): Promise<readonly Wasm
 
     for (const p of pages) {
       const acc = { jpx: false, jbig2: false };
-      const res = ctx.lookupMaybe(p.node.get(PDFName.of('Resources')), PDFDict);
-      inspectDict(res, new Set<unknown>(), acc);
+      const seen = new Set<unknown>();
+      // Walk both the page's own /Resources AND inherited /Parent /Resources up the Pages tree.
+      let node: PDFDict | undefined = p.node;
+      let depth = 0;
+      while (node !== undefined && depth < 16) {
+        const res = ctx.lookupMaybe(node.get(PDFName.of('Resources')), PDFDict);
+        inspectDict(res, seen, acc);
+        node = ctx.lookupMaybe(node.get(PDFName.of('Parent')), PDFDict);
+        depth += 1;
+      }
       out.push(acc);
     }
     return out;

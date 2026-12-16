@@ -29,6 +29,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli/cli.ts';
 import { NodeCanvasAdapter, NodePdfJsAdapter, redactPdfBufferNode, redactPdfFile } from '../src/cli/index.ts';
 import { NodeTesseractOcrAdapter } from '../src/cli/ocrAdapter.ts';
+import { runSelfAudit } from '../src/core/audit.ts';
+import { isOpaqueRedactionBar } from '../src/core/burn.ts';
 import { detectBarcodeRegions, findUnexplainedGlyphClusters, buildInkMask, INK_LUMA_THRESHOLD } from '../src/core/inkMap.ts';
 import { detectPatternSpans } from '../src/core/patterns.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
@@ -1008,5 +1010,285 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(missingOcrRes.report.assurance.level).toBe('blocked');
     expect(missingOcrRes.withheld).toBe(true);
     expect(missingOcrRes.pdfBytes.byteLength).toBe(0);
+  });
+
+  it('detects PDF417 stacked barcodes (start/stop white gaps at X=1.1-1.44pt), 10pt wide-bar 1D full extent, and 90-deg rotated 1D & IMb without false-firing on large text', () => {
+    const scale = 2; // 144 DPI
+    const w = 1100;
+    const h = 900;
+    const c = createCanvas(w, h);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#000000';
+
+    // 1. Structurally faithful PDF417 (X=1.2pt, 14 rows, rowH=3.6pt, start=81111113, data codewords, stop=711311121)
+    const drawPdf417 = (x0Pt: number, y0Pt: number, xPt: number, rows: number): void => {
+      const rowHPt = xPt * 3;
+      const start = [8, 1, 1, 1, 1, 1, 1, 3];
+      const stop = [7, 1, 1, 3, 1, 1, 1, 2, 1];
+      for (let r = 0; r < rows; r += 1) {
+        let curX = x0Pt;
+        const yPx = Math.round((y0Pt + r * rowHPt) * scale);
+        const hPx = Math.max(2, Math.round(rowHPt * scale));
+        for (let k = 0; k < start.length; k += 1) {
+          if (k % 2 === 0) ctx.fillRect(Math.round(curX * scale), yPx, Math.max(1, Math.round(start[k]! * xPt * scale)), hPx);
+          curX += start[k]! * xPt;
+        }
+        // 5 17-module codewords (4 bars + 4 spaces each)
+        for (let cw = 0; cw < 5; cw += 1) {
+          const seed = (r * 31 + cw * 17 + 5) % 4;
+          const widths = seed === 0 ? [3, 1, 2, 2, 3, 2, 2, 2] : seed === 1 ? [2, 3, 1, 2, 2, 3, 2, 2] : seed === 2 ? [1, 2, 4, 1, 2, 3, 2, 2] : [2, 1, 2, 3, 1, 2, 4, 2];
+          for (let k = 0; k < widths.length; k += 1) {
+            if (k % 2 === 0) ctx.fillRect(Math.round(curX * scale), yPx, Math.max(1, Math.round(widths[k]! * xPt * scale)), hPx);
+            curX += widths[k]! * xPt;
+          }
+        }
+        for (let k = 0; k < stop.length; k += 1) {
+          if (k % 2 === 0) ctx.fillRect(Math.round(curX * scale), yPx, Math.max(1, Math.round(stop[k]! * xPt * scale)), hPx);
+          curX += stop[k]! * xPt;
+        }
+      }
+    };
+    drawPdf417(40, 40, 1.2, 14);
+    drawPdf417(40, 130, 1.44, 14);
+
+    // 2. 1D barcode with a 10pt wide bar near x=54.5pt (must cover ENTIRE x=40..256pt!)
+    const bars1D: readonly [number, number][] = [
+      [41.5, 4.5], [47, 2], [50, 1.5], [54.5, 10], [74.5, 4.5], [83, 3], [87.5, 3], [92, 1.5],
+      [97.5, 7.5], [106, 2], [109, 1.5], [112, 3], [116, 2], [119, 6], [126.5, 3], [130.5, 2],
+      [133.5, 6], [140.5, 3.5], [146.5, 1.5], [151, 1.5], [153.5, 2], [156.5, 1.5],
+    ];
+    for (const [xPt, wPt] of bars1D) {
+      ctx.fillRect(Math.round(xPt * scale), Math.round(230 * scale), Math.round(wPt * scale), Math.round(43 * scale));
+    }
+
+    // 3. 90-degree rotated 1D barcode (horizontal bars stacked vertically at x=350..390pt, y=40..170pt)
+    let ryPt = 40;
+    for (let i = 0; i < 20; i += 1) {
+      const hPt = i % 4 === 0 ? 4.0 : 1.8;
+      ctx.fillRect(Math.round(350 * scale), Math.round(ryPt * scale), Math.round(40 * scale), Math.round(hPt * scale));
+      ryPt += hPt + (i % 3 === 0 ? 4.5 : 2.2);
+    }
+
+    // 4. 90-degree rotated USPS IMb (65 horizontal bars stacked vertically at x=450..462pt, y=40..255pt)
+    const imbXCenter = 456;
+    for (let i = 0; i < 65; i += 1) {
+      const state = i % 4;
+      const leftPt = state === 1 || state === 3 ? imbXCenter - 5.2 : imbXCenter - 1.8;
+      const wPt = state === 0 ? 3.6 : state === 3 ? 10.4 : 7.0;
+      ctx.fillRect(Math.round(leftPt * scale), Math.round((40 + i * 3.3) * scale), Math.round(wPt * scale), Math.round(1.4 * scale));
+    }
+
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+    const luma = new Uint8Array(w * h);
+    for (let i = 0, p = 0; p < luma.length; i += 4, p += 1) {
+      luma[p] = (77 * rgba[i]! + 150 * rgba[i + 1]! + 29 * rgba[i + 2]!) >> 8;
+    }
+    const analysis = findUnexplainedGlyphClusters({ data: luma, width: w, height: h }, w / scale, h / scale, [], scale, scale);
+
+    expect(analysis.barcodeBoxes.some((b) => b.y >= 30 && b.y <= 50 && b.x <= 45 && b.w >= 130)).toBe(true); // PDF417 X=1.2
+    expect(analysis.barcodeBoxes.some((b) => b.y >= 120 && b.y <= 140 && b.x <= 45 && b.w >= 150)).toBe(true); // PDF417 X=1.44
+    const full1D = analysis.barcodeBoxes.find((b) => b.y >= 220 && b.y <= 240);
+    expect(full1D).toBeDefined();
+    expect(full1D!.x).toBeLessThanOrEqual(43);
+    expect(full1D!.x + full1D!.w).toBeGreaterThanOrEqual(156);
+    expect(analysis.barcodeBoxes.some((b) => b.x >= 340 && b.x <= 360 && b.h >= 80)).toBe(true); // Rotated 1D
+    expect(analysis.barcodeBoxes.some((b) => b.x >= 445 && b.x <= 465 && b.h >= 180)).toBe(true); // Rotated IMb
+  });
+
+  it('rejects box-only re-burn findings over protected amounts, rejects bars with a 25px white center stripe, enforces per-page protected token counts, and spares 1a Wages / 35a Refund under real OCR', async () => {
+    // 1. Box-only finding (empty tokenIndices, like output_closure) overlapping a protected dollar amount MUST be rejected
+    const protTok: PageToken = { str: '$1,250.00', x: 200, y: 100, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 5 };
+    const protPage: PageData = { pageIndex: 0, width: 612, height: 792, tokens: [protTok], rawCharCount: 9, isImageOnly: false, ocrUsed: false };
+    const protSpans = detectProtectedSpans(protPage);
+    expect(protSpans.length).toBe(1);
+    const filtered = enforceZeroCorruption(
+      [
+        {
+          id: 'out_p0_0',
+          page: 0,
+          category: 'SSN',
+          bbox: { x: 200, y: 100, w: 50, h: 12 },
+          confidence: 0.95,
+          source: 'output_closure',
+          tokenIndices: [],
+          value: '900-00-1234',
+        },
+      ],
+      protSpans,
+      new Map([[0, [protTok]]]),
+    );
+    expect(filtered.accepted).toHaveLength(0);
+    expect(filtered.rejectedCount).toBe(1);
+
+    // 2. A 180x55 bar with a 25px solid white horizontal band across its center MUST fail isOpaqueRedactionBar
+    const canvasAdapter = await NodeCanvasAdapter.create();
+    const surf = canvasAdapter.createSurface(300, 120);
+    surf.drawRedactionBar(20, 20, 180, 55, '[NAME]');
+    expect(isOpaqueRedactionBar(surf, 20, 20, 180, 55)).toBe(true);
+    // Punch a 25px white band across the middle of the bar
+    surf.ctx.fillStyle = '#ffffff';
+    surf.ctx.fillRect(20, 35, 180, 25);
+    expect(isOpaqueRedactionBar(surf, 20, 20, 180, 55)).toBe(false);
+
+    // 3. Per-page protectedTokensPreserved: a token on page 1 must NOT satisfy a dropped token on page 2
+    const doc2 = await PDFDocument.create();
+    const f2 = await doc2.embedFont(StandardFonts.Helvetica);
+    const pg1 = doc2.addPage([612, 792]);
+    pg1.drawText('$1,250.00', { x: 40, y: 700, size: 11, font: f2 });
+    const pg2 = doc2.addPage([612, 792]);
+    pg2.drawText('Page 2 text only', { x: 40, y: 700, size: 11, font: f2 });
+    const out2Bytes = new Uint8Array(await doc2.save());
+    const audit2 = await runSelfAudit(
+      out2Bytes,
+      [],
+      [{ str: '$1,250.00', x: 40, y: 80, w: 50, h: 12, fontSize: 11, page: 1, tokenIndex: 0 }],
+      false,
+      new NodePdfJsAdapter(),
+      { visualBarsVerified: true, barStraddleClean: true, pixelVerificationRun: true },
+    );
+    expect(audit2.protectedTokensPreserved).toBe(0);
+    expect(audit2.protectedTokensExpected).toBe(1);
+    expect(audit2.passed).toBe(false);
+
+    // 4. Real output-OCR on realistic 1040 must NOT re-burn "1a Wages, salaries, tips" or "35a Refund" as [REDACTED:NAME]
+    const doc1040 = await PDFDocument.create();
+    const p = doc1040.addPage([612, 792]);
+    const f = await doc1040.embedFont(StandardFonts.Helvetica);
+    const draw = (y: number, txt: string) => p.drawText(txt, { x: 40, y, size: 10, font: f });
+    draw(750, 'Form 1040 U.S. Individual Income Tax Return 2025');
+    draw(732, 'Your first name and middle initial  Last name    Your social security number');
+    draw(714, 'Jordan Q                             Quillfeather 900 00 1234');
+    draw(696, "If joint return, spouse's first name Last name    Spouse's social security number");
+    draw(678, 'Marigold T                           Thackeray    900001235');
+    draw(660, 'Dependents: (1) First name Last name (2) SSN (3) Relationship');
+    draw(642, 'Wren Quillfeather                    900-00-1236 Daughter');
+    draw(624, '1a Wages, salaries, tips ............ 125,000.');
+    draw(606, '35a Refund ......................... 2,310.');
+    const res1040Ocr = await redactPdfBufferNode(new Uint8Array(await doc1040.save()), {
+      enableNer: false,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(res1040Ocr.redactedText).toContain('Wages');
+    expect(res1040Ocr.redactedText).toContain('Refund');
+    expect(res1040Ocr.redactedText).toContain('125,000.');
+    expect(res1040Ocr.redactedText).toContain('2,310.');
+    expect(res1040Ocr.redactedText).not.toContain('Jordan');
+    expect(res1040Ocr.redactedText).not.toContain('Wren');
+  }, 45_000);
+
+  it('catches inline spouse missing SSN even when dependent SSN is present, and tracks stacked same-page W-2s independently', async () => {
+    // 1. Inline spouse row + dependent SSN (missing spouse SSN) MUST trigger EXPECTED_IDENTIFIER_MISSING
+    const docJoin = await PDFDocument.create();
+    const pj = docJoin.addPage([612, 792]);
+    const fj = await docJoin.embedFont(StandardFonts.Helvetica);
+    pj.drawText('Form 1040 U.S. Individual Income Tax Return 2025', { x: 40, y: 750, size: 11, font: fj });
+    pj.drawText('Filing Status: Married filing jointly', { x: 40, y: 730, size: 10, font: fj });
+    pj.drawText('Taxpayer Name: Alex Example   SSN: 900-00-1234', { x: 40, y: 710, size: 10, font: fj });
+    pj.drawText('Spouse Name: Sample, Jane', { x: 40, y: 690, size: 10, font: fj });
+    pj.drawText('Dependents:', { x: 40, y: 660, size: 10, font: fj });
+    pj.drawText('Riley Example   900-00-5678', { x: 40, y: 642, size: 10, font: fj });
+    const resJoin = await redactPdfBufferNode(new Uint8Array(await docJoin.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(resJoin.report.assurance.level).not.toBe('verified');
+    expect(resJoin.report.assurance.reasons.some((r) => r.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(true);
+
+    // 2. Two stacked W-2s on the same page (top complete, bottom bare) MUST record 2 instances and flag bottom W-2
+    const docTwoW2 = await PDFDocument.create();
+    const p2 = docTwoW2.addPage([612, 792]);
+    const f2 = await docTwoW2.embedFont(StandardFonts.Helvetica);
+    p2.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 11, font: f2 });
+    p2.drawText('Employee SSN: 900-00-1234', { x: 40, y: 720, size: 10, font: f2 });
+    p2.drawText('Employee Name: Alex Example', { x: 40, y: 700, size: 10, font: f2 });
+    p2.drawText('742 Evergreen Terrace', { x: 40, y: 680, size: 10, font: f2 });
+    p2.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 340, size: 11, font: f2 });
+    p2.drawText('Box 1 Wages: $60,000.00', { x: 40, y: 320, size: 10, font: f2 });
+    const resTwoW2 = await redactPdfBufferNode(new Uint8Array(await docTwoW2.save()), {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+    });
+    expect(resTwoW2.report.formsByPage?.filter((fi) => fi.formTypes.includes('W-2')).length).toBe(2);
+    expect(resTwoW2.report.assurance.reasons.some((r) => r.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(true);
+  });
+
+  it('refuses direct API redactPdfFile overwrite when force is omitted, sanitizes --ocr and unknown-flag errors, warns on stale text-only output, and detects inherited /Parent /Resources JPX', async () => {
+    const dir = makeTempDir('tach-redact-r3-fs-');
+    const doc = await PDFDocument.create();
+    const p = doc.addPage([612, 792]);
+    const f = await doc.embedFont(StandardFonts.Helvetica);
+    p.drawText('Form W-2 2025  SSN: 900-00-1234  Name: Alex Example', { x: 40, y: 740, size: 11, font: f });
+    const bytes = new Uint8Array(await doc.save());
+
+    const inPath = join(dir, 'in.pdf');
+    const outPath = join(dir, 'existing.pdf');
+    writeFileSync(inPath, bytes);
+    writeFileSync(outPath, 'preexisting');
+
+    // 1. Direct API redactPdfFile MUST refuse overwriting existing file when force is omitted
+    await expect(
+      redactPdfFile(inPath, outPath, { enableNer: false, ocrMode: 'never', verifyOutputPixels: false }),
+    ).rejects.toThrow(/--force/i);
+    expect(readFileSync(outPath, 'utf8')).toBe('preexisting');
+
+    // With explicit force: true it succeeds
+    const forced = await redactPdfFile(inPath, outPath, {
+      enableNer: false,
+      ocrMode: 'never',
+      verifyOutputPixels: false,
+      force: true,
+    });
+    expect(forced.written).toBe(true);
+
+    // 2. Invalid --ocr value and unknown flag MUST NOT echo PII filenames
+    const errOcr: string[] = [];
+    expect(
+      await runCli([inPath, '--out', join(dir, 'o1.pdf'), '--ocr', 'SECRET_NAME_900-00-1234.pdf'], {
+        writeOut: () => {},
+        writeErr: (l) => errOcr.push(l),
+      }),
+    ).toBe(2);
+    expect(errOcr.join('\n')).not.toContain('SECRET_NAME');
+
+    const errFlag: string[] = [];
+    expect(
+      await runCli([inPath, '--out', join(dir, 'o2.pdf'), '--SECRET_FLAG_900-00-1234'], {
+        writeOut: () => {},
+        writeErr: (l) => errFlag.push(l),
+      }),
+    ).toBe(2);
+    expect(errFlag.join('\n')).not.toContain('SECRET_FLAG');
+
+    // 3. Blocked forced rerun with stale text-only destination MUST emit stale-output warning
+    const staleTxt = join(dir, 'stale.txt');
+    writeFileSync(staleTxt, 'old text');
+    const staleOut: string[] = [];
+    const staleErr: string[] = [];
+    const staleCode = await runCli(
+      [
+        inPath,
+        '--out',
+        join(dir, 'nonexistent-out.pdf'),
+        '--text-out',
+        staleTxt,
+        '--force',
+        '--no-ner',
+        '--ocr',
+        'always',
+        '--ocr-data',
+        join(dir, 'missing-eng.traineddata'),
+        '--no-pixel-verify',
+        '--report-json',
+      ],
+      { writeOut: (l) => staleOut.push(l), writeErr: (l) => staleErr.push(l) },
+    );
+    expect(staleCode).toBe(1);
+    expect(JSON.parse(staleOut.join('\n')).staleOutputPresent).toBe(true);
+    expect(staleErr.join('\n')).toMatch(/previously written output file/i);
   });
 });

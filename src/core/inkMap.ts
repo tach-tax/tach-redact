@@ -559,17 +559,27 @@ export function detect1DBarcodeRegions(
   }
   const stdBars: BarSeg[] = [];
   const postalBars: BarSeg[] = [];
+  const horizStdBars: BarSeg[] = [];
+  const horizPostalBars: BarSeg[] = [];
 
   for (const c of comps) {
     const wPt = c.width / scaleX;
     const hPt = c.height / scaleY;
-    // Standard 1D vertical bar segment (0.3..8.5pt wide including 3x-4x wide bars, 12..90pt tall)
-    if (wPt >= 0.3 && wPt <= 8.5 && hPt >= 12 && hPt <= 90 && hPt >= wPt * 1.8 && c.fillRatio >= 0.70) {
+    // Standard 1D vertical bar segment (0.3..14pt wide including 4x wide bars, 12..90pt tall)
+    if (wPt >= 0.3 && wPt <= 14.0 && hPt >= 12 && hPt <= 90 && hPt >= wPt * 1.5 && c.fillRatio >= 0.70) {
       stdBars.push({ x: c.minX / scaleX, y: c.minY / scaleY, w: wPt, h: hPt });
     }
     // USPS IMb / POSTNET 4-state vertical bars (0.4..3.0pt wide, 2.8..13.5pt tall: tracker/ascender/descender/full)
     if (wPt >= 0.4 && wPt <= 3.0 && hPt >= 2.8 && hPt <= 13.5 && hPt >= wPt * 1.6 && c.fillRatio >= 0.70) {
       postalBars.push({ x: c.minX / scaleX, y: c.minY / scaleY, w: wPt, h: hPt });
+    }
+    // 90/270-degree rotated 1D horizontal bar segment (12..90pt wide, 0.3..14pt tall)
+    if (hPt >= 0.3 && hPt <= 14.0 && wPt >= 12 && wPt <= 90 && wPt >= hPt * 1.5 && c.fillRatio >= 0.70) {
+      horizStdBars.push({ x: c.minX / scaleX, y: c.minY / scaleY, w: wPt, h: hPt });
+    }
+    // 90/270-degree rotated USPS IMb / POSTNET horizontal bars (2.8..13.5pt wide, 0.4..3.0pt tall)
+    if (hPt >= 0.4 && hPt <= 3.0 && wPt >= 2.8 && wPt <= 13.5 && wPt >= hPt * 1.6 && c.fillRatio >= 0.70) {
+      horizPostalBars.push({ x: c.minX / scaleX, y: c.minY / scaleY, w: wPt, h: hPt });
     }
   }
 
@@ -677,6 +687,119 @@ export function detect1DBarcodeRegions(
       for (let k = 1; k < group.length; k += 1) {
         const cPrev = group[k - 1]!.x + group[k - 1]!.w * 0.5;
         const cCur = group[k]!.x + group[k]!.w * 0.5;
+        const p = cCur - cPrev;
+        if (p > 0.5) pitches.push(p);
+      }
+      if (pitches.length < 24) continue;
+      const meanPitch = pitches.reduce((acc, v) => acc + v, 0) / pitches.length;
+      const variance = pitches.reduce((acc, v) => acc + (v - meanPitch) * (v - meanPitch), 0) / pitches.length;
+      const cv = Math.sqrt(variance) / Math.max(0.1, meanPitch);
+      if (cv <= 0.35 && meanPitch >= 2.0 && meanPitch <= 5.2) {
+        results.push({ x: minX, y: minY, w: totalW, h: totalH });
+      }
+    }
+  }
+
+  // Pass 3: 90/270-degree rotated 1D horizontal-bar barcodes
+  if (horizStdBars.length >= 10) {
+    horizStdBars.sort((a, b) => (Math.abs(a.x - b.x) > 4 ? a.x - b.x : a.y - b.y));
+    const visited = new Uint8Array(horizStdBars.length);
+
+    for (let i = 0; i < horizStdBars.length; i += 1) {
+      if (visited[i] === 1) continue;
+      visited[i] = 1;
+      const group: BarSeg[] = [horizStdBars[i]!];
+      const queue: number[] = [i];
+
+      while (queue.length > 0) {
+        const idx = queue.pop()!;
+        const cur = horizStdBars[idx]!;
+        const maxGap = Math.min(14.0, Math.max(8.5, cur.w * 0.28));
+        for (let j = 0; j < horizStdBars.length; j += 1) {
+          if (visited[j] === 1) continue;
+          const cand = horizStdBars[j]!;
+          if (Math.abs(cand.x - cur.x) > 4.0 || Math.abs(cand.w - cur.w) > Math.max(5, cur.w * 0.30)) continue;
+          const vGap = Math.max(0, Math.max(cand.y - (cur.y + cur.h), cur.y - (cand.y + cand.h)));
+          if (vGap <= maxGap) {
+            visited[j] = 1;
+            group.push(cand);
+            queue.push(j);
+          }
+        }
+      }
+
+      if (group.length < 10) continue;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      let barHeightSum = 0;
+      for (const b of group) {
+        if (b.x < minX) minX = b.x;
+        if (b.y < minY) minY = b.y;
+        if (b.x + b.w > maxX) maxX = b.x + b.w;
+        if (b.y + b.h > maxY) maxY = b.y + b.h;
+        barHeightSum += b.h;
+      }
+      const totalW = maxX - minX;
+      const totalH = maxY - minY;
+      const fillFrac = barHeightSum / Math.max(1, totalH);
+      const barsPerInch = group.length / Math.max(0.25, totalH / 72);
+      if (totalH >= 30 && totalW >= 12 && fillFrac >= 0.18 && fillFrac <= 0.85 && barsPerInch >= 8) {
+        results.push({ x: minX, y: minY, w: totalW, h: totalH });
+      }
+    }
+  }
+
+  // Pass 4: 90/270-degree rotated USPS IMb / POSTNET horizontal bars
+  if (horizPostalBars.length >= 28) {
+    horizPostalBars.sort((a, b) => a.y - b.y);
+    const visited = new Uint8Array(horizPostalBars.length);
+
+    for (let i = 0; i < horizPostalBars.length; i += 1) {
+      if (visited[i] === 1) continue;
+      visited[i] = 1;
+      const group: BarSeg[] = [horizPostalBars[i]!];
+      const queue: number[] = [i];
+
+      while (queue.length > 0) {
+        const idx = queue.pop()!;
+        const cur = horizPostalBars[idx]!;
+        for (let j = 0; j < horizPostalBars.length; j += 1) {
+          if (visited[j] === 1) continue;
+          const cand = horizPostalBars[j]!;
+          const hOverlap = Math.min(cur.x + cur.w, cand.x + cand.w) - Math.max(cur.x, cand.x);
+          if (hOverlap < 2.0) continue;
+          const vGap = Math.max(0, Math.max(cand.y - (cur.y + cur.h), cur.y - (cand.y + cand.h)));
+          if (vGap <= 4.8) {
+            visited[j] = 1;
+            group.push(cand);
+            queue.push(j);
+          }
+        }
+      }
+
+      if (group.length < 28) continue;
+      group.sort((a, b) => a.y - b.y);
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const b of group) {
+        if (b.x < minX) minX = b.x;
+        if (b.y < minY) minY = b.y;
+        if (b.x + b.w > maxX) maxX = b.x + b.w;
+        if (b.y + b.h > maxY) maxY = b.y + b.h;
+      }
+      const totalW = maxX - minX;
+      const totalH = maxY - minY;
+      const barsPerInch = group.length / Math.max(0.25, totalH / 72);
+      if (totalH < 65 || totalW < 6.5 || totalW > 16.5 || barsPerInch < 14 || barsPerInch > 34) continue;
+
+      const pitches: number[] = [];
+      for (let k = 1; k < group.length; k += 1) {
+        const cPrev = group[k - 1]!.y + group[k - 1]!.h * 0.5;
+        const cCur = group[k]!.y + group[k]!.h * 0.5;
         const p = cCur - cPrev;
         if (p > 0.5) pitches.push(p);
       }
@@ -836,27 +959,48 @@ export function detectBarcodeRegions(
       highHRowFrac >= 0.65 &&
       highVColFrac >= 0.60;
 
-    // Stacked 2D barcode (PDF417): wide aspect, continuous start/stop bars (very few empty columns),
-    // dense multi-row vertical transitions (rejects single lines of large scanned text!).
+    // Stacked 2D barcode (PDF417 & wide 2D module grids): wide aspect, dense horizontal transitions (>= 16/in,
+    // cleanly above scanned text lines <= 11.4/in), allowing start/stop full-height white gaps (and grid-rule-stripped
+    // start/stop vertical bars, emptyColFrac <= 0.28) and stacked-row vertical transitions (>= 3.5/in across X=0.6-1.5pt).
     const isPdf417Stacked =
       aspect > 1.35 &&
       twPt >= 40 &&
       thPt >= 16 &&
-      fillRatio >= 0.34 &&
-      fillRatio <= 0.76 &&
-      emptyRowFrac <= 0.05 &&
-      emptyColFrac <= 0.04 &&
-      meanHTransPerIn >= 22 &&
-      meanVTransPerIn >= 10 &&
-      highHRowFrac >= 0.72 &&
-      highVColFrac >= 0.50;
+      fillRatio >= 0.30 &&
+      fillRatio <= 0.78 &&
+      emptyRowFrac <= 0.12 &&
+      emptyColFrac <= 0.28 &&
+      meanHTransPerIn >= 16 &&
+      meanVTransPerIn >= 3.5 &&
+      highHRowFrac >= 0.65 &&
+      highVColFrac >= 0.30;
 
     if (isQrOrMatrix || isPdf417Stacked) {
+      let bx = tMinX / scaleX;
+      const by = tMinY / scaleY;
+      let bxEnd = (tMaxX + 1) / scaleX;
+      const bhPt = th / scaleY;
+      // For PDF417, absorb any immediately adjacent same-height start/stop vertical bar (e.g. 8-module start
+      // or 7-module stop bar detached when removeGridRules strips inner 1-module vertical bars).
+      if (isPdf417Stacked) {
+        for (const other of coarseComps) {
+          if (other === c) continue;
+          const ox0 = (other.minX * cellPx) / scaleX;
+          const oy0 = (other.minY * cellPx) / scaleY;
+          const ox1 = Math.min(width, (other.maxX + 1) * cellPx) / scaleX;
+          const oy1 = Math.min(height, (other.maxY + 1) * cellPx) / scaleY;
+          const ow = ox1 - ox0;
+          const oh = oy1 - oy0;
+          if (ow > 24 || Math.abs(oy0 - by) > 8 || Math.abs(oh - bhPt) > Math.max(8, bhPt * 0.25)) continue;
+          if (ox1 <= bx + 4 && bx - ox1 <= 18) bx = Math.min(bx, ox0);
+          if (ox0 >= bxEnd - 4 && ox0 - bxEnd <= 18) bxEnd = Math.max(bxEnd, ox1);
+        }
+      }
       barcodes.push({
-        x: tMinX / scaleX,
-        y: tMinY / scaleY,
-        w: tw / scaleX,
-        h: th / scaleY,
+        x: bx,
+        y: by,
+        w: bxEnd - bx,
+        h: bhPt,
       });
     }
   }

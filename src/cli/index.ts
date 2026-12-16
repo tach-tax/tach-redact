@@ -127,7 +127,7 @@ export async function redactPdfFile(
   ) {
     throw new Error('Refusing to write colliding paths: text output path must differ from input and output PDF paths.');
   }
-  if (options.force === false) {
+  if (options.force !== true) {
     if (existsSync(outputPath)) {
       throw new Error('Refusing to overwrite existing output PDF without --force.');
     }

@@ -30,6 +30,23 @@ function digitsOnly(s: string): string {
 const BARE_ZIP_OR_SHORT_NUM_RE = /^\d{4,5}(?:-\d{4})?$/;
 const CURRENCY_OR_NUMERIC_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$/;
 const BAR_PLACEHOLDER_RE = /^\[?(?:REDACTED:)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN|EMAIL|PHONE|BARCODE)\]?$/i;
+const BAR_TAG_WORDS = ['SSN', 'ITIN', 'NAME', 'ADDR', 'DOB', 'ACCT', 'EIN', 'EMAIL', 'PHONE', 'BARCODE'] as const;
+
+function isOcrBarTagArtifact(trimmed: string): boolean {
+  if (BAR_PLACEHOLDER_RE.test(trimmed)) return true;
+  if (trimmed !== trimmed.toUpperCase()) return false;
+  // Tesseract frequently reads white ALL-CAPS "[NAME]" / "[SSN]" labels on black bars as "INAME]", "lNAME", "[NAME", "ISSN]", etc.
+  const stripped = trimmed.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '').toUpperCase();
+  if (stripped.length < 3 || stripped.length > 9) return false;
+  for (const tag of BAR_TAG_WORDS) {
+    if (stripped === tag) return true;
+    if (stripped.length >= 4 && boundedLevenshtein(stripped, tag, 1) <= 1) return true;
+    // Handle leading/trailing bracket misread as I/L/J/1 around a 3-7 letter bar tag (e.g. "INAMEI", "ISSN", "LADDRL")
+    if (stripped.length === tag.length + 1 && (stripped.endsWith(tag) || stripped.startsWith(tag))) return true;
+    if (stripped.length === tag.length + 2 && stripped.slice(1, -1) === tag) return true;
+  }
+  return false;
+}
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
@@ -420,7 +437,7 @@ export async function verifyOutputPixels(
     const tokens: PageToken[] = [];
     for (const w of words) {
       const trimmed = w.text.trim();
-      if (trimmed.length === 0 || BAR_PLACEHOLDER_RE.test(trimmed)) continue;
+      if (trimmed.length === 0 || isOcrBarTagArtifact(trimmed)) continue;
       const x = Math.max(0, w.x0 * scaleToPtX);
       const y = Math.max(0, w.y0 * scaleToPtY);
       const width = Math.max(2, (w.x1 - w.x0) * scaleToPtX);
@@ -621,17 +638,18 @@ export async function runSelfAudit(
     issues.push(`${unscannedPageCount} page(s) requiring OCR were not scanned; manual review required.`);
   }
 
+  // Match expected protected tokens strictly per page so a token on page 1 can never mask a drop on page 2.
   const outTokenCounts = new Map<string, number>();
   for (const page of outPages) {
     for (const tok of page.tokens) {
-      const key = tok.str.trim();
+      const key = `${page.pageIndex}\0${tok.str.trim()}`;
       outTokenCounts.set(key, (outTokenCounts.get(key) ?? 0) + 1);
     }
   }
   const targetProtectedTokens = opts.expectedPreservedProtectedTokens ?? visibleInputProtectedTokens;
   let protectedTokensPreserved = 0;
   for (const tok of targetProtectedTokens) {
-    const key = tok.str.trim();
+    const key = `${tok.page}\0${tok.str.trim()}`;
     const count = outTokenCounts.get(key) ?? 0;
     if (count > 0) {
       protectedTokensPreserved += 1;

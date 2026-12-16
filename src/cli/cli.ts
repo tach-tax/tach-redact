@@ -133,12 +133,12 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     } else if (arg === '--ocr') {
       const val = argv[i + 1];
       if (val !== 'auto' && val !== 'always' && val !== 'never') {
-        throw new CliUsageError(`Invalid --ocr value "${val ?? ''}". Expected auto, always, or never.`);
+        throw new CliUsageError('Invalid --ocr value. Expected auto, always, or never.');
       }
       ocrMode = val;
       i += 1;
     } else if (arg.startsWith('-')) {
-      throw new CliUsageError(`Unknown flag: ${arg}`);
+      throw new CliUsageError('Unknown CLI flag. Run with --help to see supported options.');
     } else if (input.length === 0) {
       input = arg;
     } else {
@@ -367,7 +367,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           managed.adapters,
         );
         const assurance = result.report.assurance;
-        const staleOutputPresent = !written && existsSync(job.outputPath);
+        const staleOutputPresent =
+          !written &&
+          (existsSync(job.outputPath) || (job.textOutPath !== undefined && existsSync(job.textOutPath)));
         if (staleOutputPresent) {
           io.writeErr(`Warning: ${publicOutputFile} was blocked and not updated; a previously written output file remains on disk.`);
         }

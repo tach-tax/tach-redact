@@ -5,7 +5,7 @@ import {
   hasLegalEntitySuffix,
   isAmbiguousBrandPhrase,
 } from './financialBrands.ts';
-import { bboxFromToken, bboxIntersects, bboxUnion, detectTabularLineIndices, groupTokensIntoLines } from './geometry.ts';
+import { bboxFromToken, bboxIntersects, bboxOverlapArea, bboxUnion, detectTabularLineIndices, groupTokensIntoLines } from './geometry.ts';
 import type { PageData, PageToken, ProtectedKind, ProtectedSpan, ProtectionTier, RedactionSpan } from './types.ts';
 
 const US_STATE_CODES = new Set<string>([
@@ -756,8 +756,22 @@ export function enforceZeroCorruption(
     const overlapsProtectedToken = cand.tokenIndices.some((idx) => blockedTokenSet.has(idx));
 
     if (!overlapsProtectedToken) {
-      // Box-only overlap NEVER rejects an identifier; accept it (bar padding clamps in burn.ts).
-      // Record review flag only if the candidate's own base box physically overlaps a HARD protected box.
+      // Output-pixel re-burn (and other box-only findings with empty tokenIndices) must NEVER bypass
+      // protection: reject any box-only candidate that materially overlaps a protected span!
+      if (cand.tokenIndices.length === 0) {
+        const overlapsProtectedBox = activeProt.some((p) => {
+          const inter = bboxOverlapArea(cand.bbox, p.bbox);
+          if (inter <= 0) return false;
+          const minArea = Math.max(1, Math.min(cand.bbox.w * cand.bbox.h, p.bbox.w * p.bbox.h));
+          return inter / minArea >= 0.20;
+        });
+        if (overlapsProtectedBox) {
+          rejected += 1;
+          continue;
+        }
+      }
+      // For token-backed candidates whose tokens are distinct from protected tokens, box-only proximity
+      // never suppresses a real identifier (bar padding clamps in burn.ts); record review if base boxes touch.
       if (hardActiveProt.some((p) => bboxIntersects(cand.bbox, p.bbox, 0))) unverified += 1;
       else burned += 1;
       accepted.push(cand);

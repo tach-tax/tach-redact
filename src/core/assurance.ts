@@ -108,7 +108,21 @@ function checkFormFloors(input: AssuranceInput): { readonly messages: string[]; 
         if (floor === undefined) continue;
         const missingForForm: string[] = [];
         const minTins = formType === '1040' && inst.minTins !== undefined ? inst.minTins : 1;
-        if (floor.requireTin && tin < minTins) {
+        // On a joint Form 1040, exclude TINs inside dependent rows when checking the taxpayer+spouse minTins floor
+        // so a taxpayer SSN + dependent SSN can never mask a missing spouse SSN!
+        const depRows =
+          formType === '1040' && inst.expectedPersonRows !== undefined
+            ? inst.expectedPersonRows.filter((r) => r.role === 'dependent')
+            : [];
+        const effectiveTin =
+          minTins > 1 && depRows.length > 0
+            ? regionBoxes.filter(
+                (b) =>
+                  (b.category === 'SSN' || b.category === 'ITIN') &&
+                  !depRows.some((dr) => b.bbox.y + b.bbox.h >= dr.yMin && b.bbox.y <= dr.yMax),
+              ).length
+            : tin;
+        if (floor.requireTin && effectiveTin < minTins) {
           missingForForm.push(minTins > 1 ? `SSN/ITIN (expected >= ${minTins})` : 'SSN/ITIN');
         }
         if (floor.requireName && name < 1) missingForForm.push('NAME');

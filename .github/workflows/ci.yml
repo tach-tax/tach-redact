@@ -33,6 +33,8 @@ jobs:
           fi
           echo "$EXPECTED  $DEST" | sha256sum -c -
           echo "TACH_REDACT_OCR_DATA=$DEST" >> "$GITHUB_ENV"
+      - name: Install strace for zero-network syscall verification
+        run: sudo apt-get update && sudo apt-get install -y strace
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
