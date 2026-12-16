@@ -343,7 +343,7 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
         `--user-data-dir=${userDataDir}`,
         'about:blank',
       ],
-      { stdio: ['ignore', 'ignore', 'pipe'] },
+      { stdio: ['ignore', 'ignore', 'pipe'], detached: true },
     );
 
     const browserWsUrl = await new Promise<string>((resolveWs, rejectWs) => {
@@ -404,14 +404,26 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
         chromeProc!.once('exit', () => r());
         setTimeout(r, 1500);
       });
-      chromeProc.kill('SIGKILL');
+      if (chromeProc.pid !== undefined) {
+        try {
+          process.kill(-chromeProc.pid, 'SIGKILL');
+        } catch {
+          chromeProc.kill('SIGKILL');
+        }
+      } else {
+        chromeProc.kill('SIGKILL');
+      }
       await exitPromise;
     }
     if (server !== null) {
       await new Promise<void>((r) => server!.close(() => r()));
     }
     if (tmpDir.length > 0) {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      try {
+        rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+      } catch {
+        // Best-effort cleanup of temp Chromium profile directory on CI runners.
+      }
     }
   });
 
