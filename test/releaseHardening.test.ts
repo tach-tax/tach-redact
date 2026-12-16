@@ -2204,6 +2204,30 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(multiRes.report.countsByCategory.BARCODE).toBe(3);
     expect(multiRes.report.assurance.level).toBe('verified');
 
+    // 2b. 288 DPI scanned W-2 with a compact 0.42pt-module (57.54x12.6pt) PDF417 MUST be detected via complementary 288 DPI pass (avoids 288->300 DPI resampling phase aliasing)
+    const scan288Src = await PDFDocument.create();
+    const s288p = scan288Src.addPage([612, 792]);
+    const s288f = await scan288Src.embedFont(StandardFonts.Helvetica);
+    s288p.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font: s288f });
+    s288p.drawText('Employee SSN: 900-00-1234', { x: 40, y: 700, size: 11, font: s288f });
+    s288p.drawText('Employee Name: Alex Example', { x: 40, y: 676, size: 11, font: s288f });
+    s288p.drawText('Employee Address: 123 Main Street', { x: 40, y: 652, size: 11, font: s288f });
+    s288p.drawText('Box 1 Wages: $125,000.00', { x: 40, y: 620, size: 11, font: s288f });
+    drawPdf417(s288p, 72, 697, 792, 0.42, 4, 3.15, 6, 0); // 137 * 0.42 = 57.54pt x 12.6pt
+    const ren288 = await pdf.renderPageToSurface(new Uint8Array(await scan288Src.save()), 0, 288, 4096, canvas, false);
+    const scan288Doc = await PDFDocument.create();
+    const s288out = scan288Doc.addPage([612, 792]);
+    s288out.drawImage(await scan288Doc.embedPng(await ren288.surface.toPngBytes()), { x: 0, y: 0, width: 612, height: 792 });
+    const res288 = await redactPdfBufferNode(new Uint8Array(await scan288Doc.save()), {
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(res288.report.countsByCategory.BARCODE).toBe(1);
+    expect(res288.report.assurance.level).toBe('verified');
+    expect(res288.report.selfAudit.passed).toBe(true);
+    expect(res288.redactedText).toContain('$125,000.00');
+
     // 3. Exact 2D geometric union containment in verifyOutputPixels (no double-counting overlapping bars, no thin-bar bypass)
     const surface = canvas.createSurface(1200, 700);
     const bp = { pageIndex: 0, surface, pageWidth: 432, pageHeight: 252, scaleX: 200 / 72, scaleY: 200 / 72, dpi: 200 };
@@ -2255,5 +2279,5 @@ describe('Release hardening regressions (v0.3.0)', () => {
       new Map([[0, [{ x: 100, y: 29, w: 60, h: 12 }]]]),
     );
     expect(fullRes.findings.some((f) => f.value === 'Example')).toBe(false);
-  }, 90_000);
+  }, 120_000);
 });

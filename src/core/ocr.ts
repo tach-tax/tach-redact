@@ -61,28 +61,42 @@ function mergeHighResPdf417(
     return { barcodeBoxes: existingBarcodes, unexplainedClusters: existingClusters, addedCount: 0 };
   }
   const merged = [...existingBarcodes];
-  const added: RasterBBox[] = [];
+  const touched: RasterBBox[] = [];
+  let addedCount = 0;
   for (const box of detected) {
     const rb = asRasterBBox(box);
-    const dup = merged.some((existing) => {
+    const dupIdx = merged.findIndex((existing) => {
       const inter = bboxOverlapArea(rb, existing);
       if (inter <= 0) return false;
       const minArea = Math.max(1, Math.min(rb.w * rb.h, existing.w * existing.h));
       return inter / minArea >= 0.40;
     });
-    if (!dup) {
+    if (dupIdx < 0) {
       merged.push(rb);
-      added.push(rb);
+      touched.push(rb);
+      addedCount += 1;
+    } else {
+      // Union-expand overlapping boxes so a partial lower-res box never clips a full high-res detection.
+      const existing = merged[dupIdx]!;
+      const x0 = Math.min(existing.x, rb.x);
+      const y0 = Math.min(existing.y, rb.y);
+      const x1 = Math.max(existing.x + existing.w, rb.x + rb.w);
+      const y1 = Math.max(existing.y + existing.h, rb.y + rb.h);
+      if (x0 < existing.x || y0 < existing.y || x1 > existing.x + existing.w || y1 > existing.y + existing.h) {
+        const expanded = asRasterBBox({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+        merged[dupIdx] = expanded;
+        touched.push(expanded);
+      }
     }
   }
-  if (added.length === 0) {
+  if (touched.length === 0) {
     return { barcodeBoxes: existingBarcodes, unexplainedClusters: existingClusters, addedCount: 0 };
   }
   const filteredClusters = existingClusters.filter((uc) => {
     const ucArea = Math.max(1, uc.w * uc.h);
-    return !added.some((ab) => bboxOverlapArea(uc, ab) / ucArea >= 0.40);
+    return !touched.some((ab) => bboxOverlapArea(uc, ab) / ucArea >= 0.40);
   });
-  return { barcodeBoxes: merged, unexplainedClusters: filteredClusters, addedCount: added.length };
+  return { barcodeBoxes: merged, unexplainedClusters: filteredClusters, addedCount };
 }
 
 function isUntrustedToken(t: PageToken): boolean {
@@ -413,32 +427,34 @@ export async function enrichPagesWithOcr(
     const needsOcrAuto = hasPagePreSignal || unexplainedClusterBoxes.length > 0 || ocrRegions.length > 0;
     const needsOcr = ocrMode === 'always' ? true : ocrMode === 'never' ? false : needsOcrAuto;
 
-    // On pages that will not take the 300 DPI OCR render path below, run a targeted 288 DPI
-    // structural PDF417 pass whenever raster images, unexplained ink, or barcodes are present so
-    // compact (0.40-0.55 pt module) PDF417 symbols lost at 144 DPI are still caught with zero cost
-    // on plain text-only digital pages.
+    // On pages that will not take the 300 DPI OCR render path below, run complementary 288 DPI
+    // and 300 DPI structural PDF417 passes whenever raster images, unexplained ink, or barcodes
+    // are present so compact PDF417 symbols lost at 144 DPI or aliased at a single DPI are caught
+    // with zero cost on plain text-only digital pages.
     if (
       (!needsOcr || ocrAdapter === undefined) &&
       pdfBytes.byteLength > 0 &&
       (page.hasRasterImages === true || unexplainedClusterBoxes.length > 0 || barcodeBoxes.length > 0)
     ) {
-      const hiResRendered = await pdfAdapter.renderPageToSurface(
-        pdfBytes,
-        page.pageIndex,
-        HIGH_RES_PDF417_DPI,
-        OCR_MAX_DIM_PX,
-        canvasAdapter,
-        false,
-      );
-      const hiResMerged = mergeHighResPdf417(
-        hiResRendered.surface,
-        hiResRendered.scaleX ?? hiResRendered.scale,
-        hiResRendered.scaleY ?? hiResRendered.scale,
-        barcodeBoxes,
-        unexplainedClusterBoxes,
-      );
-      barcodeBoxes = hiResMerged.barcodeBoxes;
-      unexplainedClusterBoxes = hiResMerged.unexplainedClusters;
+      for (const hiResDpi of [HIGH_RES_PDF417_DPI, OCR_RENDER_DPI]) {
+        const hiResRendered = await pdfAdapter.renderPageToSurface(
+          pdfBytes,
+          page.pageIndex,
+          hiResDpi,
+          OCR_MAX_DIM_PX,
+          canvasAdapter,
+          false,
+        );
+        const hiResMerged = mergeHighResPdf417(
+          hiResRendered.surface,
+          hiResRendered.scaleX ?? hiResRendered.scale,
+          hiResRendered.scaleY ?? hiResRendered.scale,
+          barcodeBoxes,
+          unexplainedClusterBoxes,
+        );
+        barcodeBoxes = hiResMerged.barcodeBoxes;
+        unexplainedClusterBoxes = hiResMerged.unexplainedClusters;
+      }
     }
 
     if (!needsOcr) {
@@ -520,8 +536,9 @@ export async function enrichPagesWithOcr(
       false,
     );
 
-    // Reuse the 300 DPI OCR render surface to catch compact PDF417 symbols (0.40-0.55 pt modules
-    // or lightly skewed scans) whose 1-module guard runs blur at the 144 DPI ink-map scan.
+    // Reuse the 300 DPI OCR render surface AND run a complementary 288 DPI pass on raster/scanned
+    // pages so compact PDF417 symbols (0.40-0.55 pt modules or lightly skewed scans) are caught
+    // without 288<->300 DPI resampling phase aliasing.
     const hiResOcrMerged = mergeHighResPdf417(
       rendered.surface,
       rendered.scaleX ?? rendered.scale,
@@ -531,6 +548,32 @@ export async function enrichPagesWithOcr(
     );
     barcodeBoxes = hiResOcrMerged.barcodeBoxes;
     unexplainedClusterBoxes = hiResOcrMerged.unexplainedClusters;
+
+    if (
+      pdfBytes.byteLength > 0 &&
+      (page.hasRasterImages === true ||
+        page.isImageOnly ||
+        unexplainedClusterBoxes.length > 0 ||
+        barcodeBoxes.length > 0)
+    ) {
+      const hiRes288Rendered = await pdfAdapter.renderPageToSurface(
+        pdfBytes,
+        page.pageIndex,
+        HIGH_RES_PDF417_DPI,
+        OCR_MAX_DIM_PX,
+        canvasAdapter,
+        false,
+      );
+      const hiRes288Merged = mergeHighResPdf417(
+        hiRes288Rendered.surface,
+        hiRes288Rendered.scaleX ?? hiRes288Rendered.scale,
+        hiRes288Rendered.scaleY ?? hiRes288Rendered.scale,
+        barcodeBoxes,
+        unexplainedClusterBoxes,
+      );
+      barcodeBoxes = hiRes288Merged.barcodeBoxes;
+      unexplainedClusterBoxes = hiRes288Merged.unexplainedClusters;
+    }
 
     const isPureRasterScan =
       page.tokens.length === 0 && page.hasOpaqueAnnotations !== true && page.hasVectorOutlinedText !== true;
