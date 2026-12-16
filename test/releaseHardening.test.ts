@@ -29,10 +29,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli/cli.ts';
 import { NodeCanvasAdapter, NodePdfJsAdapter, redactPdfBufferNode, redactPdfFile } from '../src/cli/index.ts';
 import { NodeTesseractOcrAdapter } from '../src/cli/ocrAdapter.ts';
-import { runSelfAudit } from '../src/core/audit.ts';
+import { runSelfAudit, verifyOutputPixels } from '../src/core/audit.ts';
 import { isOpaqueRedactionBar } from '../src/core/burn.ts';
 import { detectBarcodeRegions, findUnexplainedGlyphClusters, buildInkMask, INK_LUMA_THRESHOLD } from '../src/core/inkMap.ts';
 import { detectPatternSpans } from '../src/core/patterns.ts';
+import { detectWasmCodecPages } from '../src/core/pdfjsExtract.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { detectProtectedSpans, enforceZeroCorruption } from '../src/core/protect.ts';
 import type { PageData, PageToken } from '../src/core/types.ts';
@@ -143,7 +144,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       expect(res.redactedText, `Leaked "${leaked}" into redactedText`).not.toContain(leaked);
     }
     expect(outText).toContain('$125,000.00');
-  }, 30_000);
+  });
 
   it('redacts ABA routing number and phone on a /Rotate 180 page instead of reversing reading order', async () => {
     const doc = await PDFDocument.create();
@@ -166,7 +167,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(outText).not.toContain('900-00-1234');
     expect(res.redactedText).not.toContain('021000021');
     expect(outText).toContain('$82,000.00');
-  }, 30_000);
+  });
 
   it('never redacts Form 1099-B 2025 or any other IRS form title + tax year as an SSN', async () => {
     const doc = await PDFDocument.create();
@@ -224,7 +225,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       const { accepted } = enforceZeroCorruption(pats, prot, new Map([[0, p.tokens]]));
       expect(accepted.filter((s) => s.category === 'SSN' || s.category === 'ITIN'), `ocrUsed=${ocrUsed}`).toHaveLength(0);
     }
-  }, 30_000);
+  });
 
   it('enforces form identifier floors per page across all pages so page 1 W-2 never masks an unredacted page 2 W-2 or 1099-INT', async () => {
     for (const page2Heading of ['Form W-2 Wage and Tax Statement 2025', 'Form 1099-INT Interest Income 2025']) {
@@ -330,7 +331,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(resB.redactedText).not.toContain('Marigold');
     expect(resB.redactedText).not.toContain('Quillfeather');
     expect(outTextB).toContain('88,400.00');
-  }, 30_000);
+  });
 
   it('scales /UserUnit text advance widths consistently with viewport coordinates', async () => {
     const pdf = new NodePdfJsAdapter();
@@ -403,7 +404,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(blocked.withheld).toBe(true);
     expect(blocked.pdfBytes.byteLength).toBe(0);
     expect(blocked.redactedText).toBe('');
-  }, 30_000);
+  });
 
   it('detects 1D barcodes before grid-rule removal and detects PDF417/QR 2D barcodes without false-firing on grid lines', () => {
     const scale = 2; // 144 DPI
@@ -583,7 +584,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     } finally {
       await ocr.dispose();
     }
-  }, 30_000);
+  });
 
   it('never misclassifies unformatted 9-digit tax amounts ("1a Wages 123456789") as SSN/ITIN and never spills DL/customer anchors into tax years or dollars', async () => {
     // 1. Bare 9-digit wage amounts on Form 1040 must NOT become SSN/ITIN
@@ -1290,5 +1291,440 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(staleCode).toBe(1);
     expect(JSON.parse(staleOut.join('\n')).staleOutputPresent).toBe(true);
     expect(staleErr.join('\n')).toMatch(/previously written output file/i);
+
+    // 4. Inherited /Parent /Resources JPX XObject MUST be detected by detectWasmCodecPages
+    const jpxDoc = await PDFDocument.create();
+    const jpxPage = jpxDoc.addPage([200, 200]);
+    const jpxStream = jpxDoc.context.stream(new Uint8Array([0x00, 0x00, 0x00, 0x0c]), {
+      Type: 'XObject',
+      Subtype: 'Image',
+      Width: 2,
+      Height: 2,
+      BitsPerComponent: 8,
+      ColorSpace: 'DeviceGray',
+      Filter: 'JPXDecode',
+    });
+    const jpxRef = jpxDoc.context.register(jpxStream);
+    const parentRes = jpxDoc.context.obj({ XObject: jpxDoc.context.obj({ Im0: jpxRef }) });
+    const pagesNode = jpxDoc.catalog.Pages();
+    pagesNode.set(PDFName.of('Resources'), parentRes);
+    jpxPage.node.delete(PDFName.of('Resources'));
+    const jpxBytes = new Uint8Array(await jpxDoc.save());
+    const codecReqs = await detectWasmCodecPages(jpxBytes);
+    expect(codecReqs[0]?.jpx).toBe(true);
   });
+
+  it('retains scanned-page barcodes despite OCR hallucinations, downgrades suppressed barcodes to review, and scopes box-only protection veto to output_closure', async () => {
+    // 1. Box-only protection veto MUST reject output_closure over protected amounts, NEVER BARCODE
+    const protPage: PageData = {
+      pageIndex: 0,
+      width: 400,
+      height: 200,
+      tokens: [
+        { str: '$1,250.00', x: 50, y: 100, w: 60, h: 12, fontSize: 10, page: 0, tokenIndex: 0 },
+      ],
+      rawCharCount: 9,
+      isImageOnly: false,
+      ocrUsed: false,
+    };
+    const protSpans = detectProtectedSpans(protPage);
+    const tokMap = new Map<number, readonly PageToken[]>([[0, protPage.tokens]]);
+    const bcClean = enforceZeroCorruption(
+      [
+        {
+          id: 'bc_0',
+          page: 0,
+          category: 'BARCODE',
+          bbox: { x: 45, y: 95, w: 80, h: 25 },
+          confidence: 0.92,
+          source: 'barcode',
+          tokenIndices: [],
+        },
+        {
+          id: 'oc_0',
+          page: 0,
+          category: 'NAME',
+          bbox: { x: 48, y: 98, w: 64, h: 16 },
+          confidence: 0.9,
+          source: 'output_closure',
+          tokenIndices: [],
+        },
+      ],
+      protSpans,
+      tokMap,
+    );
+    expect(bcClean.accepted.map((s) => s.id)).toEqual(['bc_0']);
+    expect(bcClean.accounting.rejected).toBe(1);
+
+    // 2. Scanned W-2 with PDF417 where OCR hallucinates 2 gibberish words inside the barcode MUST keep the barcode
+    const srcDoc = await PDFDocument.create();
+    const sp = srcDoc.addPage([612, 792]);
+    const font = await srcDoc.embedFont(StandardFonts.Helvetica);
+    sp.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font });
+    sp.drawText('Employee SSN: 900-00-1234', { x: 40, y: 700, size: 11, font });
+    sp.drawText('Employee Name: Alex Example', { x: 40, y: 676, size: 11, font });
+    sp.drawText('Employee Address: 123 Main Street', { x: 40, y: 652, size: 11, font });
+    sp.drawText('Box 1 Wages: $125,000.00', { x: 40, y: 620, size: 11, font });
+    // Draw a realistic PDF417-shaped stacked 2D barcode at (50, yTop=400, w=110pt, h=24pt)
+    const mod = 1.0;
+    const bx = 50;
+    const byPdf = 792 - 400 - 24;
+    const startRuns = [8, 1, 1, 1, 1, 1, 1, 3];
+    let curX = bx;
+    for (let i = 0; i < startRuns.length; i += 1) {
+      if (i % 2 === 0) sp.drawRectangle({ x: curX, y: byPdf, width: startRuns[i]! * mod, height: 24, color: rgb(0, 0, 0) });
+      curX += startRuns[i]! * mod;
+    }
+    for (let r = 0; r < 8; r += 1) {
+      let rx = curX;
+      for (let c = 0; c < 68; c += 1) {
+        if (((r * 13 + c * 7 + (r ^ c)) % 3) !== 0) {
+          sp.drawRectangle({ x: rx, y: byPdf + r * 3, width: mod, height: 3, color: rgb(0, 0, 0) });
+        }
+        rx += mod;
+      }
+    }
+    const stopRuns = [7, 1, 1, 3, 1, 1, 1, 2, 1];
+    let sx = curX + 68 * mod;
+    for (let i = 0; i < stopRuns.length; i += 1) {
+      if (i % 2 === 0) sp.drawRectangle({ x: sx, y: byPdf, width: stopRuns[i]! * mod, height: 24, color: rgb(0, 0, 0) });
+      sx += stopRuns[i]! * mod;
+    }
+
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
+    const rendered = await pdf.renderPageToSurface(new Uint8Array(await srcDoc.save()), 0, 200, 4096, canvas, false);
+    const scanDoc = await PDFDocument.create();
+    const scanPage = scanDoc.addPage([612, 792]);
+    scanPage.drawImage(await scanDoc.embedPng(await rendered.surface.toPngBytes()), { x: 0, y: 0, width: 612, height: 792 });
+    const scanBytes = new Uint8Array(await scanDoc.save());
+
+    const makeWord = (text: string, xPt: number, yPt: number, wPt: number, hPt: number, conf = 94) => ({
+      text,
+      confidence: conf,
+      x0: (xPt * 300) / 72,
+      y0: (yPt * 300) / 72,
+      x1: ((xPt + wPt) * 300) / 72,
+      y1: ((yPt + hPt) * 300) / 72,
+    });
+    const baseWords = [
+      makeWord('Form', 40, 40, 30, 12),
+      makeWord('W-2', 75, 40, 25, 12),
+      makeWord('Wage', 105, 40, 35, 12),
+      makeWord('900-00-1234', 120, 82, 70, 12),
+      makeWord('Employee', 40, 106, 55, 12),
+      makeWord('Name:', 100, 106, 35, 12),
+      makeWord('Alex', 140, 106, 25, 12),
+      makeWord('Example', 170, 106, 45, 12),
+      makeWord('123', 130, 130, 20, 12),
+      makeWord('Main', 155, 130, 25, 12),
+      makeWord('Street', 185, 130, 35, 12),
+      makeWord('$125,000.00', 110, 162, 65, 12),
+    ];
+
+    // Case 2a: 2 hallucinated OCR words inside the PDF417 MUST NOT drop the barcode and MUST NOT leak into redactedText
+    const hallucinatingOcr = {
+      async recognizePage() {
+        return [...baseWords, makeWord('Pata', 65, 404, 24, 10, 42), makeWord('tah', 96, 404, 20, 10, 38)];
+      },
+    };
+    const resKeep = await redactPdf(scanBytes, { pdf, canvas, ocr: hallucinatingOcr }, {
+      ocrMode: 'auto',
+      enableNer: false,
+      verifyOutputPixels: false,
+    });
+    expect(resKeep.report.countsByCategory.BARCODE).toBeGreaterThanOrEqual(1);
+    expect(resKeep.redactedText).not.toContain('Pata');
+    expect(resKeep.redactedText).not.toContain('tah');
+    expect(resKeep.redactedText).toContain('$125,000.00');
+
+    // Case 2b: If >= 4 high-confidence prose words suppress a barcode candidate, assurance MUST NOT be verified!
+    const proseOverrideOcr = {
+      async recognizePage() {
+        return [
+          ...baseWords,
+          makeWord('Compensation', 54, 402, 24, 10, 95),
+          makeWord('Statement', 80, 402, 22, 10, 95),
+          makeWord('Summary', 104, 402, 20, 10, 95),
+          makeWord('Report', 126, 402, 20, 10, 95),
+        ];
+      },
+    };
+    const resSupp = await redactPdf(scanBytes, { pdf, canvas, ocr: proseOverrideOcr }, {
+      ocrMode: 'auto',
+      enableNer: false,
+      verifyOutputPixels: false,
+    });
+    expect(resSupp.report.assurance.level).not.toBe('verified');
+    expect(resSupp.report.assurance.reasons.some((r) => r.code === 'UNREAD_REGIONS')).toBe(true);
+  });
+
+  it('catches joined label/value OCR tokens in verifyOutputPixels without stripping digits, and preserves protected amounts during L-shaped bar merges', async () => {
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
+
+    // 1. verifyOutputPixels MUST catch SSN:900-00-1234, DOB:04/17/1986, ACCT:000123456789, PHONE:555-010-4477
+    const surface = canvas.createSurface(400, 220);
+    const barMap = new Map([[0, [{ x: 15, y: 15, w: 200, h: 150 }]]]);
+    const joinedOcr = {
+      async recognizePage() {
+        return [];
+      },
+      async recognizePng() {
+        return [
+          { text: 'SSN:900-00-1234', confidence: 95, x0: 20, y0: 20, x1: 180, y1: 38 },
+          { text: 'DOB:04/17/1986', confidence: 95, x0: 20, y0: 50, x1: 180, y1: 68 },
+          { text: 'ACCT:000123456789', confidence: 95, x0: 20, y0: 80, x1: 180, y1: 98 },
+          { text: 'PHONE:555-010-4477', confidence: 95, x0: 20, y0: 110, x1: 180, y1: 128 },
+          { text: 'INAME]', confidence: 80, x0: 20, y0: 140, x1: 90, y1: 156 },
+        ];
+      },
+    };
+    const verified = await verifyOutputPixels(
+      [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 220, scaleX: 1, scaleY: 1, dpi: 200 }],
+      [],
+      false,
+      joinedOcr,
+      barMap,
+    );
+    expect(verified.findings.length).toBe(4);
+    expect(verified.findings.map((f) => f.category).sort()).toEqual(['ACCOUNT_NUMBER', 'DOB', 'PHONE', 'SSN']);
+
+    // 2. Two overlapping L-shaped OCR findings around $1,250.00 MUST NOT merge across $1,250.00
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([400, 240]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    page.drawText('Tax statement - Income summary', { x: 40, y: 195, font, size: 12 });
+    page.drawText('$1,250.00', { x: 105, y: 107, font, size: 10 });
+    const srcBytes = new Uint8Array(await doc.save());
+
+    let calls = 0;
+    const lShapeOcr = {
+      async recognizePage() {
+        return [];
+      },
+      async recognizePng(_b: Uint8Array, _psm: number, dpi: number) {
+        const w = (text: string, l: number, t: number, width: number, height: number) => ({
+          text,
+          confidence: 99,
+          x0: (l * dpi) / 72,
+          x1: ((l + width) * dpi) / 72,
+          y0: (t * dpi) / 72,
+          y1: ((t + height) * dpi) / 72,
+        });
+        return calls++ === 0
+          ? [w('900-00-1234', 100, 100, 100, 20), w('900-00-1235', 170, 112, 110, 20)]
+          : [w('Summary', 90, 50, 52, 10)];
+      },
+    };
+    const mergedRes = await redactPdf(srcBytes, { pdf, canvas, ocr: lShapeOcr }, {
+      ocrMode: 'never',
+      enableNer: false,
+      verifyOutputPixels: true,
+    });
+    expect(mergedRes.report.selfAudit.visualBarsVerified).toBe(true);
+    expect(mergedRes.report.selfAudit.protectedTokensPreserved).toBe(1);
+    const outRen = await pdf.renderPageToSurface(mergedRes.pdfBytes, 0, 200, 4096, canvas, false);
+    const sx = outRen.scaleX ?? outRen.scale;
+    const sy = outRen.scaleY ?? outRen.scale;
+    // $1,250.00 at PDF y=107 (top-down y=123..133, x=105..150) must stay legible (well below 100% black bar ink!)
+    const amtInk = outRen.surface.sampleInkRatio(105 * sx, 123 * sy, 45 * sx, 10 * sy);
+    expect(amtInk).toBeLessThan(0.55);
+
+    // 3. Visually occluded protected token count MUST fail runSelfAudit passed verdict
+    const occludedAudit = await runSelfAudit(
+      mergedRes.pdfBytes,
+      [],
+      [{ str: '$1,250.00', x: 105, y: 123, w: 45, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
+      false,
+      pdf,
+      {
+        visualBarsVerified: true,
+        barStraddleClean: true,
+        pixelVerificationRun: true,
+        visuallyOccludedProtectedCount: 1,
+      },
+    );
+    expect(occludedAudit.passed).toBe(false);
+    expect(occludedAudit.protectedTokensPreserved).toBe(0);
+  });
+
+  it('detects compact 15pt PDF417 through its full right-edge stop pattern and 90-degree vertical PDF417 without false positives on 11pt dollar amounts', async () => {
+    const dpi = 200;
+    const scale = dpi / 72;
+    const c = createCanvas(Math.round(400 * scale), Math.round(300 * scale));
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.fillStyle = '#000000';
+
+    // 1. Compact 68.5 x 15pt horizontal PDF417 (including 1-module right-edge stop bars!)
+    const drawPdf417 = (oxPt: number, oyPt: number, modPt: number, rows: number, rowHPt: number, dataMods: number) => {
+      const totalHPt = rows * rowHPt;
+      const startRuns = [8, 1, 1, 1, 1, 1, 1, 3];
+      const stopRuns = [7, 1, 1, 3, 1, 1, 1, 2, 1];
+      let xPt = oxPt;
+      for (let i = 0; i < startRuns.length; i += 1) {
+        if (i % 2 === 0) ctx.fillRect(xPt * scale, oyPt * scale, startRuns[i]! * modPt * scale, totalHPt * scale);
+        xPt += startRuns[i]! * modPt;
+      }
+      for (let r = 0; r < rows; r += 1) {
+        let rxPt = xPt;
+        for (let col = 0; col < dataMods; col += 1) {
+          if (((r * 11 + col * 5 + (r ^ col)) % 3) !== 0) {
+            ctx.fillRect(rxPt * scale, (oyPt + r * rowHPt) * scale, modPt * scale, rowHPt * scale);
+          }
+          rxPt += modPt;
+        }
+      }
+      let sxPt = xPt + dataMods * modPt;
+      for (let i = 0; i < stopRuns.length; i += 1) {
+        if (i % 2 === 0) ctx.fillRect(sxPt * scale, oyPt * scale, stopRuns[i]! * modPt * scale, totalHPt * scale);
+        sxPt += stopRuns[i]! * modPt;
+      }
+      return { x0: oxPt, x1: sxPt, y0: oyPt, y1: oyPt + totalHPt };
+    };
+    const compact = drawPdf417(40, 40, 0.72, 5, 3.0, 60); // ~68.4 x 15pt
+
+    // 2. Vertical (90-degree rotated) PDF417 at (280, 30, w=20pt, h=82pt)
+    const vOx = 280;
+    const vOy = 30;
+    const vMod = 0.8;
+    const vRows = 6;
+    const vRowW = 3.2;
+    const vTotalW = vRows * vRowW;
+    const startRuns = [8, 1, 1, 1, 1, 1, 1, 3];
+    const stopRuns = [7, 1, 1, 3, 1, 1, 1, 2, 1];
+    let yPt = vOy;
+    for (let i = 0; i < startRuns.length; i += 1) {
+      if (i % 2 === 0) ctx.fillRect(vOx * scale, yPt * scale, vTotalW * scale, startRuns[i]! * vMod * scale);
+      yPt += startRuns[i]! * vMod;
+    }
+    for (let r = 0; r < vRows; r += 1) {
+      let ryPt = yPt;
+      for (let col = 0; col < 64; col += 1) {
+        if (((r * 11 + col * 5 + (r ^ col)) % 3) !== 0) {
+          ctx.fillRect((vOx + r * vRowW) * scale, ryPt * scale, vRowW * scale, vMod * scale);
+        }
+        ryPt += vMod;
+      }
+    }
+    let syPt = yPt + 64 * vMod;
+    for (let i = 0; i < stopRuns.length; i += 1) {
+      if (i % 2 === 0) ctx.fillRect(vOx * scale, syPt * scale, vTotalW * scale, stopRuns[i]! * vMod * scale);
+      syPt += stopRuns[i]! * vMod;
+    }
+
+    // 3. Normal 11pt dollar amount control text (MUST NOT trigger barcode!)
+    ctx.font = `${Math.round(11 * scale)}px Helvetica, sans-serif`;
+    ctx.fillText('$125,000.00', 40 * scale, 180 * scale);
+
+    const img = ctx.getImageData(0, 0, c.width, c.height);
+    const lumaData = new Uint8Array(c.width * c.height);
+    for (let i = 0; i < lumaData.length; i += 1) {
+      lumaData[i] = Math.round(0.299 * img.data[i * 4]! + 0.587 * img.data[i * 4 + 1]! + 0.114 * img.data[i * 4 + 2]!);
+    }
+    const analysis = findUnexplainedGlyphClusters(
+      { width: c.width, height: c.height, data: lumaData },
+      400,
+      300,
+      [],
+      scale,
+      scale,
+    );
+    const compactBox = analysis.barcodeBoxes.find((b) => b.x < 100 && b.y < 80);
+    expect(compactBox).toBeDefined();
+    // Full right-edge stop pattern must be covered (within 1pt of true x1)
+    expect(compactBox!.x + compactBox!.w).toBeGreaterThanOrEqual(compact.x1 - 1.5);
+    const verticalBox = analysis.barcodeBoxes.find((b) => b.x > 250);
+    expect(verticalBox).toBeDefined();
+    expect(verticalBox!.y + verticalBox!.h).toBeGreaterThanOrEqual(syPt - 1.5);
+    // Dollar amount at y ~ 168..185 must have ZERO barcode detections
+    expect(analysis.barcodeBoxes.filter((b) => b.y > 150 && b.x < 200)).toHaveLength(0);
+  });
+
+  it('enforces tight 14-16pt Form 1040 roles, missing taxpayer SSN, 100pt stacked W-2s, and ignores trailing form footers', async () => {
+    const makeDoc = async (lines: readonly string[], gap: number): Promise<Uint8Array> => {
+      const d = await PDFDocument.create();
+      const p = d.addPage([612, 792]);
+      const font = await d.embedFont(StandardFonts.Helvetica);
+      lines.forEach((line, i) => p.drawText(line, { x: 50, y: 740 - i * gap, font, size: 11 }));
+      return new Uint8Array(await d.save());
+    };
+    const j = [
+      'Form 1040 2025',
+      'Filing status: Married filing jointly',
+      'Taxpayer Name: Alex Example',
+      'SSN: 900-00-1234',
+      'Spouse Name: SAMPLE, JANE',
+      'Dependent SSN: 900-00-1236',
+    ];
+    const w = [
+      'Form W-2 Wage and Tax Statement 2025',
+      'Employee Name: Alex Example',
+      'Employee SSN: 900-00-1234',
+      'Employee Address: 123 Main Street',
+      'Box 1 Wages: $125,000.00',
+    ];
+
+    const run = (bytes: Uint8Array) =>
+      redactPdfBufferNode(bytes, { enableNer: false, ocrMode: 'never', verifyOutputPixels: false });
+
+    // Tight 16pt & 14pt MFJ missing spouse SSN -> EXPECTED_IDENTIFIER_MISSING
+    for (const gap of [16, 14]) {
+      const r = await run(await makeDoc(j, gap));
+      expect(r.report.assurance.reasons.some((x) => x.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(true);
+    }
+    // Missing taxpayer SSN with spouse + dependent SSNs present -> EXPECTED_IDENTIFIER_MISSING
+    const rMissingMain = await run(
+      await makeDoc([...j.slice(0, 3), j[4]!, 'Spouse SSN: 900-00-1235', j[5]!], 24),
+    );
+    expect(rMissingMain.report.assurance.reasons.some((x) => x.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(true);
+    // 100pt stacked W-2s where second lacks SSN -> EXPECTED_IDENTIFIER_MISSING
+    const rCompact = await run(await makeDoc([...w, w[0]!, w[1]!, w[3]!, w[4]!], 20));
+    expect(rCompact.report.assurance.reasons.some((x) => x.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(true);
+    // Valid joint 1040 (explicit Spouse SSN + generic SSN) & W-2 with trailing Form W-2 footer -> NO EXPECTED_IDENTIFIER_MISSING
+    const rGeneric = await run(await makeDoc([...j.slice(0, 5), 'SSN: 900-00-1235', j[5]!], 24));
+    expect(rGeneric.report.assurance.reasons.some((x) => x.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(false);
+    const rFooter = await run(await makeDoc([...w, 'Box 12 Code DD $5,000.00', 'Form W-2 2025'], 24));
+    expect(rFooter.report.assurance.reasons.some((x) => x.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(false);
+  });
+
+  it('passes bar straddle on split ZIP+4 under forced OCR and verifies bar opacity on 3-degree skewed scans', async () => {
+    // 1. Split ZIP+4 ("80301" + "-4455") under forced OCR MUST NOT fail barStraddleClean
+    const zDoc = await PDFDocument.create();
+    const zp = zDoc.addPage([612, 792]);
+    const zf = await zDoc.embedFont(StandardFonts.Helvetica);
+    zp.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font: zf });
+    zp.drawText('Employee SSN: 900-00-1234', { x: 40, y: 710, size: 10, font: zf });
+    zp.drawText('Employee Name: Alex Example', { x: 40, y: 690, size: 10, font: zf });
+    zp.drawText('Employee Address: 123 Main Street', { x: 40, y: 670, size: 10, font: zf });
+    zp.drawText('Bellweather, CO 80301-4455', { x: 40, y: 650, size: 10, font: zf });
+    zp.drawText('Box 1 Wages: $125,000.00', { x: 40, y: 620, size: 10, font: zf });
+    const zRes = await redactPdfBufferNode(new Uint8Array(await zDoc.save()), {
+      enableNer: false,
+      ocrMode: 'always',
+      verifyOutputPixels: true,
+    });
+    expect(zRes.report.selfAudit.barStraddleClean).toBe(true);
+    expect(zRes.report.selfAudit.visualBarsVerified).toBe(true);
+    expect(zRes.report.assurance.level).not.toBe('blocked');
+
+    // 2. 3-degree skewed scanned W-2 MUST verify rotated bar opacity cleanly without VISUAL_BAR_FAILED
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
+    const rendered = await pdf.renderPageToSurface(new Uint8Array(await zDoc.save()), 0, 200, 4096, canvas, false);
+    rendered.surface.rotateInPlace?.(3);
+    const skewDoc = await PDFDocument.create();
+    const sp = skewDoc.addPage([612, 792]);
+    sp.drawImage(await skewDoc.embedPng(await rendered.surface.toPngBytes()), { x: 0, y: 0, width: 612, height: 792 });
+    const skewRes = await redactPdfBufferNode(new Uint8Array(await skewDoc.save()), {
+      enableNer: false,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(skewRes.report.selfAudit.visualBarsVerified).toBe(true);
+    expect(skewRes.report.selfAudit.barStraddleClean).toBe(true);
+    expect(skewRes.report.assurance.level).not.toBe('blocked');
+  }, 60_000);
 });

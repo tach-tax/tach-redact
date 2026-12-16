@@ -246,6 +246,7 @@ export async function redactPdf(
   const renderEncodedSurfacesAndVerifyBars = async (
     encodedPdfBytes: Uint8Array,
     barsByPage: ReadonlyMap<number, readonly import('./geometry.ts').RasterBBox[]>,
+    skewByPage: ReadonlyMap<number, number>,
     pageCount: number,
   ): Promise<{ readonly surfaces: BurnedPageSurface[]; readonly barsOk: boolean }> => {
     const surfaces: BurnedPageSurface[] = [];
@@ -262,8 +263,9 @@ export async function redactPdf(
       );
       const sx = rendered.scaleX ?? rendered.scale;
       const sy = rendered.scaleY ?? rendered.scale;
+      const angleDeg = skewByPage.get(pi) ?? 0;
       for (const bar of barsByPage.get(pi) ?? []) {
-        if (!isOpaqueRedactionBar(rendered.surface, bar.x * sx, bar.y * sy, bar.w * sx, bar.h * sy)) {
+        if (!isOpaqueRedactionBar(rendered.surface, bar.x * sx, bar.y * sy, bar.w * sx, bar.h * sy, angleDeg)) {
           barsOk = false;
         }
       }
@@ -282,9 +284,20 @@ export async function redactPdf(
 
   if (shouldVerifyPixels && adapters.ocr !== undefined) {
     pixelVerificationRun = true;
-    const firstEncoded = await renderEncodedSurfacesAndVerifyBars(burned.pdfBytes, burned.burnedBarsByPage, pages.length);
+    const firstEncoded = await renderEncodedSurfacesAndVerifyBars(
+      burned.pdfBytes,
+      burned.burnedBarsByPage,
+      burned.burnedSkewByPage,
+      pages.length,
+    );
     postEncodeBarsVerified = burned.visualBarsVerified && firstEncoded.barsOk;
-    const firstClosure = await verifyOutputPixels(firstEncoded.surfaces, finalSpans, redactEin, adapters.ocr);
+    const firstClosure = await verifyOutputPixels(
+      firstEncoded.surfaces,
+      finalSpans,
+      redactEin,
+      adapters.ocr,
+      burned.burnedBarsByPage,
+    );
     unverifiedPixelPages = firstClosure.unverifiedPages;
     pixelIssues = firstClosure.issues;
     if (firstClosure.findings.length > 0) {
@@ -304,9 +317,20 @@ export async function redactPdf(
           adapters.canvas,
           checkInk,
         );
-        const secondEncoded = await renderEncodedSurfacesAndVerifyBars(burned.pdfBytes, burned.burnedBarsByPage, pages.length);
+        const secondEncoded = await renderEncodedSurfacesAndVerifyBars(
+          burned.pdfBytes,
+          burned.burnedBarsByPage,
+          burned.burnedSkewByPage,
+          pages.length,
+        );
         postEncodeBarsVerified = burned.visualBarsVerified && secondEncoded.barsOk;
-        const secondClosure = await verifyOutputPixels(secondEncoded.surfaces, finalSpans, redactEin, adapters.ocr);
+        const secondClosure = await verifyOutputPixels(
+          secondEncoded.surfaces,
+          finalSpans,
+          redactEin,
+          adapters.ocr,
+          burned.burnedBarsByPage,
+        );
         residualPixelFindings = secondClosure.findings.length;
         pixelIssues = secondClosure.issues;
         unverifiedPixelPages = secondClosure.unverifiedPages;
@@ -330,6 +354,7 @@ export async function redactPdf(
       pixelIssues,
       unverifiedPixelPages,
       expectedPreservedProtectedTokens: burned.expectedPreservedProtectedTokens,
+      visuallyOccludedProtectedCount: burned.visuallyOccludedProtectedCount,
     },
   );
 

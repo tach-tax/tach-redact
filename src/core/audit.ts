@@ -30,20 +30,26 @@ function digitsOnly(s: string): string {
 const BARE_ZIP_OR_SHORT_NUM_RE = /^\d{4,5}(?:-\d{4})?$/;
 const CURRENCY_OR_NUMERIC_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$/;
 const BAR_PLACEHOLDER_RE = /^\[?(?:REDACTED:)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN|EMAIL|PHONE|BARCODE)\]?$/i;
-const BAR_TAG_WORDS = ['SSN', 'ITIN', 'NAME', 'ADDR', 'DOB', 'ACCT', 'EIN', 'EMAIL', 'PHONE', 'BARCODE'] as const;
+const BAR_EXPLICIT_PLACEHOLDER_RE = /^\[(?:REDACTED:)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN|EMAIL|PHONE|BARCODE)\]$/i;
+const BAR_TAG_ARTIFACT_RE =
+  /^[[\({|!ILJl1]?(?:REDACTED:)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN|EMAIL|PHONE|BARCODE)[\]\)}|!ILJl1]?$/;
+const BAR_BRACKETED_TAG_LETTERS_RE =
+  /^[ILJ]?(?:REDACTED)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN|EMAIL|PHONE|BARCODE)[ILJ]?$/;
+const BRACKETED_ALPHA_BAR_LABEL_RE = /^\[[A-Za-z]{3,10}\]$/;
 
-function isOcrBarTagArtifact(trimmed: string): boolean {
+function isOcrBarTagArtifact(trimmed: string, insideBurnedBar: boolean): boolean {
+  // Any token with ':', '@', '-', '/', or 2+ digits (e.g. "SSN:900-00-1234", "DOB:04/17/1986",
+  // "ACCT:000123456789", "PHONE:555-010-4477") can NEVER be a burned bar label artifact.
+  if (/[:@/-]/.test(trimmed) || /\d{2,}/.test(trimmed)) return false;
+  if (BAR_EXPLICIT_PLACEHOLDER_RE.test(trimmed)) return true;
+  if (!insideBurnedBar) return false;
   if (BAR_PLACEHOLDER_RE.test(trimmed)) return true;
-  if (trimmed !== trimmed.toUpperCase()) return false;
-  // Tesseract frequently reads white ALL-CAPS "[NAME]" / "[SSN]" labels on black bars as "INAME]", "lNAME", "[NAME", "ISSN]", etc.
-  const stripped = trimmed.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '').toUpperCase();
-  if (stripped.length < 3 || stripped.length > 9) return false;
-  for (const tag of BAR_TAG_WORDS) {
-    if (stripped === tag) return true;
-    if (stripped.length >= 4 && boundedLevenshtein(stripped, tag, 1) <= 1) return true;
-    // Handle leading/trailing bracket misread as I/L/J/1 around a 3-7 letter bar tag (e.g. "INAMEI", "ISSN", "LADDRL")
-    if (stripped.length === tag.length + 1 && (stripped.endsWith(tag) || stripped.startsWith(tag))) return true;
-    if (stripped.length === tag.length + 2 && stripped.slice(1, -1) === tag) return true;
+  // Inside an already-verified opaque burned bar, Tesseract may misread tiny white "[ADDR]" / "[NAME]" / "[SSN]"
+  // bar tags as "[anor]", "INAME]", "1NAME", "L_issn]", "[NAME", "ISSN]", etc.
+  if (BAR_TAG_ARTIFACT_RE.test(trimmed) || BRACKETED_ALPHA_BAR_LABEL_RE.test(trimmed)) return true;
+  if (/[[\]]/.test(trimmed)) {
+    const letters = trimmed.replace(/[^A-Za-z]/g, '').toUpperCase();
+    if (BAR_BRACKETED_TAG_LETTERS_RE.test(letters)) return true;
   }
   return false;
 }
@@ -394,6 +400,7 @@ export async function verifyOutputPixels(
   approvedSpans: readonly RedactionSpan[],
   redactEin: boolean,
   ocrAdapter: OcrAdapter,
+  burnedBarsByPage?: ReadonlyMap<number, readonly import('./types.ts').BBox[]>,
 ): Promise<OutputPixelVerificationResult> {
   const findings: RedactionSpan[] = [];
   const issues: string[] = [];
@@ -434,14 +441,22 @@ export async function verifyOutputPixels(
     const scaleToPtX = bp.pageWidth / Math.max(1, verifySurface.width);
     const scaleToPtY = bp.pageHeight / Math.max(1, verifySurface.height);
 
+    const pageBars = burnedBarsByPage?.get(bp.pageIndex);
     const tokens: PageToken[] = [];
     for (const w of words) {
       const trimmed = w.text.trim();
-      if (trimmed.length === 0 || isOcrBarTagArtifact(trimmed)) continue;
+      if (trimmed.length === 0) continue;
       const x = Math.max(0, w.x0 * scaleToPtX);
       const y = Math.max(0, w.y0 * scaleToPtY);
       const width = Math.max(2, (w.x1 - w.x0) * scaleToPtX);
       const height = Math.max(6, (w.y1 - w.y0) * scaleToPtY);
+      const cx = x + width * 0.5;
+      const cy = y + height * 0.5;
+      const insideBurnedBar =
+        pageBars === undefined
+          ? true
+          : pageBars.some((b) => cx >= b.x - 4 && cx <= b.x + b.w + 4 && cy >= b.y - 4 && cy <= b.y + b.h + 4);
+      if (isOcrBarTagArtifact(trimmed, insideBurnedBar)) continue;
       tokens.push({
         str: trimmed,
         x,
@@ -535,6 +550,7 @@ export interface SelfAuditOptions {
   readonly pixelIssues?: readonly string[];
   readonly unverifiedPixelPages?: readonly number[];
   readonly expectedPreservedProtectedTokens?: readonly PageToken[];
+  readonly visuallyOccludedProtectedCount?: number;
 }
 
 /**
@@ -657,6 +673,13 @@ export async function runSelfAudit(
     }
   }
   const protectedTokensExpected = targetProtectedTokens.length;
+  const visuallyOccluded = Math.max(0, opts.visuallyOccludedProtectedCount ?? 0);
+  if (visuallyOccluded > 0) {
+    protectedTokensPreserved = Math.max(0, protectedTokensPreserved - visuallyOccluded);
+    issues.push(
+      `${visuallyOccluded} protected tax token(s) were visually occluded by a burned redaction bar.`,
+    );
+  }
   if (protectedTokensPreserved < protectedTokensExpected) {
     issues.push(
       `${protectedTokensExpected - protectedTokensPreserved} protected tax token(s) were not preserved in the rebuilt output text layer.`,

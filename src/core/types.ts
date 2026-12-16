@@ -215,6 +215,7 @@ export interface ExpectedPersonRow {
   readonly yMin: number;
   readonly yMax: number;
   readonly requireTin: boolean;
+  readonly requireName?: boolean;
 }
 
 export interface PageFormInstance {

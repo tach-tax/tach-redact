@@ -755,10 +755,31 @@ export function enforceZeroCorruption(
 
     const overlapsProtectedToken = cand.tokenIndices.some((idx) => blockedTokenSet.has(idx));
 
+    const emitByVisualLineIfOverlapsProt = (
+      span: RedactionSpan,
+      tokensForSpan: readonly PageToken[],
+      idSuffixBase: string,
+    ): RedactionSpan[] => {
+      if (tokensForSpan.length > 1 && activeProt.some((p) => bboxIntersects(span.bbox, p.bbox, 0))) {
+        const visualLines = groupTokensIntoLines(tokensForSpan);
+        if (visualLines.length > 1) {
+          return visualLines.map((vl, li) => ({
+            ...span,
+            id: `${idSuffixBase}_l${li}`,
+            bbox: bboxUnion(vl.tokens.map(bboxFromToken)),
+            tokenIndices: vl.tokens.map((t) => t.tokenIndex),
+            value: vl.tokens.map((t) => t.str).join(' ').trim(),
+          }));
+        }
+      }
+      return [span];
+    };
+
     if (!overlapsProtectedToken) {
-      // Output-pixel re-burn (and other box-only findings with empty tokenIndices) must NEVER bypass
-      // protection: reject any box-only candidate that materially overlaps a protected span!
-      if (cand.tokenIndices.length === 0) {
+      // Output-pixel re-burn (box-only findings with empty tokenIndices) must NEVER bypass
+      // protection: reject any output_closure box that materially overlaps a protected span.
+      // Scoped strictly to output_closure so detected BARCODE or manual boxes are never silently vetoed.
+      if (cand.tokenIndices.length === 0 && cand.source === 'output_closure') {
         const overlapsProtectedBox = activeProt.some((p) => {
           const inter = bboxOverlapArea(cand.bbox, p.bbox);
           if (inter <= 0) return false;
@@ -770,11 +791,18 @@ export function enforceZeroCorruption(
           continue;
         }
       }
+      const pageTokens = pageTokensByPage.get(cand.page) ?? [];
+      const tokenByIdx = new Map<number, PageToken>();
+      for (const t of pageTokens) tokenByIdx.set(t.tokenIndex, t);
+      const candTokens = cand.tokenIndices
+        .map((idx) => tokenByIdx.get(idx))
+        .filter((t): t is PageToken => t !== undefined);
+      const splitSpans = emitByVisualLineIfOverlapsProt(cand, candTokens, cand.id);
       // For token-backed candidates whose tokens are distinct from protected tokens, box-only proximity
       // never suppresses a real identifier (bar padding clamps in burn.ts); record review if base boxes touch.
-      if (hardActiveProt.some((p) => bboxIntersects(cand.bbox, p.bbox, 0))) unverified += 1;
+      if (splitSpans.some((s) => hardActiveProt.some((p) => bboxIntersects(s.bbox, p.bbox, 0)))) unverified += 1;
       else burned += 1;
-      accepted.push(cand);
+      for (const s of splitSpans) accepted.push(s);
       continue;
     }
 
@@ -805,13 +833,16 @@ export function enforceZeroCorruption(
       for (const r of runs) {
         const runVal = r.tokens.map((t) => t.str).join(' ').trim();
         if (cand.category === 'STREET_ADDRESS' && r.precededByState && BARE_ZIP_RE.test(runVal)) continue;
-        accepted.push({
+        const baseSpan: RedactionSpan = {
           ...cand,
           id: runs.length === 1 ? cand.id : `${cand.id}_s${emitted}`,
           bbox: bboxUnion(r.tokens.map(bboxFromToken)),
           tokenIndices: r.tokens.map((t) => t.tokenIndex),
           value: runVal,
-        });
+        };
+        for (const s of emitByVisualLineIfOverlapsProt(baseSpan, r.tokens, baseSpan.id)) {
+          accepted.push(s);
+        }
         emitted += 1;
       }
       if (emitted > 0) {

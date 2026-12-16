@@ -120,7 +120,71 @@ export function isOpaqueRedactionBar(
   py: number,
   pw: number,
   ph: number,
+  angleDeg = 0,
 ): boolean {
+  if (Math.abs(angleDeg) >= 0.5) {
+    const luma = surface.readLuma?.();
+    if (luma !== undefined) {
+      const inset = pw >= 8 && ph >= 8 ? 1 : 0;
+      const w = Math.max(2, Math.floor(pw - inset * 2));
+      const h = Math.max(2, Math.floor(ph - inset * 2));
+      const cx = px + pw * 0.5;
+      const cy = py + ph * 0.5;
+      const rad = (angleDeg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const bandH = Math.max(2, Math.floor(h * 0.16));
+      const maxAllowedLightRows = Math.max(4, Math.floor(h * 0.12));
+      let totalDark = 0;
+      let totalSampled = 0;
+      let topDark = 0;
+      let topSampled = 0;
+      let botDark = 0;
+      let botSampled = 0;
+      let consecutiveLightRows = 0;
+      for (let iy = 0; iy < h; iy += 1) {
+        const v = iy - h * 0.5 + 0.5;
+        let rowDark = 0;
+        let rowSampled = 0;
+        for (let ix = 0; ix < w; ix += 1) {
+          const u = ix - w * 0.5 + 0.5;
+          const sx = Math.round(cx + u * cos - v * sin);
+          const sy = Math.round(cy + u * sin + v * cos);
+          if (sx < 0 || sx >= luma.width || sy < 0 || sy >= luma.height) continue;
+          rowSampled += 1;
+          totalSampled += 1;
+          const isDark = (luma.data[sy * luma.width + sx] ?? 255) <= INK_LUMA_THRESHOLD;
+          if (isDark) {
+            rowDark += 1;
+            totalDark += 1;
+          }
+          if (iy < bandH) {
+            topSampled += 1;
+            if (isDark) topDark += 1;
+          } else if (iy >= h - bandH) {
+            botSampled += 1;
+            if (isDark) botDark += 1;
+          }
+        }
+        if (rowSampled > 0) {
+          if (rowDark / rowSampled < 0.12) {
+            consecutiveLightRows += 1;
+            if (h >= 10 && w >= 26 && consecutiveLightRows >= maxAllowedLightRows) return false;
+          } else {
+            consecutiveLightRows = 0;
+          }
+        }
+      }
+      if (totalSampled === 0) return false;
+      const totalInk = totalDark / totalSampled;
+      if (h < 10 || w < 26) return totalInk >= 0.78;
+      if (totalInk < 0.50) return false;
+      if (topSampled > 0 && topDark / topSampled < 0.80) return false;
+      if (botSampled > 0 && botDark / botSampled < 0.80) return false;
+      return true;
+    }
+  }
+
   const rawX = Math.max(0, Math.floor(px));
   const rawY = Math.max(0, Math.floor(py));
   const rawW = Math.max(2, Math.min(surface.width - rawX, Math.ceil(px + pw) - rawX));
@@ -183,6 +247,7 @@ export function isOpaqueRedactionBar(
  */
 function resolveOverlappingRasterBars(
   entries: readonly { readonly bar: RasterBBox; readonly label: string }[],
+  rasterProtected: readonly RasterBBox[] = [],
 ): { bar: RasterBBox; label: string }[] {
   const merged: { bar: RasterBBox; label: string }[] = [];
   for (const e of entries) {
@@ -199,7 +264,18 @@ function resolveOverlappingRasterBars(
         const vOverlap = Math.min(curBar.y + curBar.h, other.bar.y + other.bar.h) - Math.max(curBar.y, other.bar.y);
         const minH = Math.max(1, Math.min(curBar.h, other.bar.h));
         if (inter / minArea >= 0.25 || vOverlap / minH >= 0.45) {
-          curBar = asRasterBBox(bboxUnion([curBar, other.bar]));
+          const union = asRasterBBox(bboxUnion([curBar, other.bar]));
+          // Never merge two overlapping bars into a larger bounding rectangle if the merged hull would
+          // visually cover a protected tax amount that neither individual bar covered!
+          const unionOccludesProtected = rasterProtected.some((p) => {
+            const pArea = Math.max(1, p.w * p.h);
+            const unionCov = bboxOverlapArea(union, p) / pArea;
+            if (unionCov < 0.05) return false;
+            const prevCov = Math.max(bboxOverlapArea(curBar, p), bboxOverlapArea(other.bar, p)) / pArea;
+            return unionCov > prevCov + 0.02;
+          });
+          if (unionOccludesProtected) continue;
+          curBar = union;
           if (curLabel !== other.label && curLabel === '[NAME]') curLabel = other.label;
           merged.splice(i, 1);
           didMerge = true;
@@ -228,6 +304,18 @@ function resolveOverlappingRasterBars(
       }
     }
   }
+
+  // For any bars that intentionally remain unmerged (e.g. L-shaped overlap around a protected amount),
+  // omit their white tag text so both paint 100% solid opaque black without label interference.
+  for (let i = 0; i < merged.length; i += 1) {
+    for (let j = i + 1; j < merged.length; j += 1) {
+      if (bboxOverlapArea(merged[i]!.bar, merged[j]!.bar) > 0) {
+        merged[i]!.label = '';
+        merged[j]!.label = '';
+      }
+    }
+  }
+
   return merged;
 }
 
@@ -465,6 +553,8 @@ export interface BurnOutput {
   readonly barStraddleClean: boolean;
   readonly burnedSurfaces: readonly BurnedPageSurface[];
   readonly burnedBarsByPage: ReadonlyMap<number, readonly RasterBBox[]>;
+  readonly burnedSkewByPage: ReadonlyMap<number, number>;
+  readonly visuallyOccludedProtectedCount: number;
   readonly imageDecodeFailedPages: readonly number[];
 }
 
@@ -511,6 +601,8 @@ export async function burnAndRebuildPdf(
   let barStraddleClean = true;
   const burnedSurfaces: BurnedPageSurface[] = [];
   const burnedBarsByPage = new Map<number, RasterBBox[]>();
+  const burnedSkewByPage = new Map<number, number>();
+  let visuallyOccludedProtectedCount = 0;
   const imageDecodeFailedPages: number[] = [];
 
   for (const page of pages) {
@@ -735,6 +827,7 @@ export async function burnAndRebuildPdf(
     for (let bi = 0; bi < paddedBars.length; bi += 1) {
       const entry = paddedBars[bi]!;
       let targetBar: RasterBBox = toRaster(entry.bar);
+      const rawSpanBar: RasterBBox = toRaster(entry.span.bbox);
 
       if (preBurnGlyphMask !== undefined && preBurnLuma !== undefined && entry.span.category !== 'BARCODE') {
         const findStraddling = (bar: RasterBBox) =>
@@ -742,18 +835,31 @@ export async function burnAndRebuildPdf(
             .filter((compBox) => !isNeighborComponent(compBox));
         let straddling = findStraddling(targetBar);
         for (let attempt = 0; attempt < 2 && straddling.length > 0; attempt += 1) {
-          const extendedRaw = asRasterBBox(bboxExpand(bboxUnion([targetBar, ...straddling]), 0.5, pageWidth, pageHeight));
-          targetBar = clampBoxAwayFromProtected(extendedRaw, targetBar, rasterProtected, 0.5);
+          // Separate genuine clipped glyphs (overlapping the unpadded redacted span bbox) from adjacent
+          // unredacted neighbor glyphs merely grazed by BAR_PAD_PT (e.g. "80301" next to "-4455" ZIP+4).
+          const grazedNeighbors = straddling.filter((c) => bboxOverlapArea(c, rawSpanBar) <= 0);
+          const clippedOwn = straddling.filter((c) => bboxOverlapArea(c, rawSpanBar) > 0);
+          let nextBar = targetBar;
+          if (grazedNeighbors.length > 0) {
+            nextBar = clampBoxAwayFromProtected(nextBar, rawSpanBar, grazedNeighbors, 0.25);
+          }
+          if (clippedOwn.length > 0) {
+            const extendedRaw = asRasterBBox(bboxExpand(bboxUnion([nextBar, ...clippedOwn]), 0.5, pageWidth, pageHeight));
+            nextBar = clampBoxAwayFromProtected(extendedRaw, nextBar, [...rasterProtected, ...grazedNeighbors], 0.5);
+          }
+          targetBar = nextBar;
           paddedBars[bi] = { span: entry.span, bar: rotDeg === 0 ? targetBar : entry.bar };
           straddling = findStraddling(targetBar);
         }
-        if (straddling.length > 0) barStraddleClean = false;
+        // Ignore residual straddle exclusively against already-clamped adjacent unredacted neighbor glyphs outside rawSpanBar
+        const unresolvedOwn = straddling.filter((c) => bboxOverlapArea(c, rawSpanBar) > 0);
+        if (unresolvedOwn.length > 0) barStraddleClean = false;
       }
 
       rawRasterBars.push({ bar: targetBar, label: CATEGORY_BAR_TAG[entry.span.category] });
     }
 
-    const finalRasterBars = resolveOverlappingRasterBars(rawRasterBars);
+    const finalRasterBars = resolveOverlappingRasterBars(rawRasterBars, rasterProtected);
     const pageBurnedBars: RasterBBox[] = [];
     for (const item of finalRasterBars) {
       pageBurnedBars.push(item.bar);
@@ -763,12 +869,23 @@ export async function burnAndRebuildPdf(
     }
     burnedBarsByPage.set(page.pageIndex, pageBurnedBars);
 
-    // Straighten mildly tilted scans (1.2..8 deg) AFTER burning redaction bars, and rotate recorded
-    // bar boxes around page center by the exact same angle so post-encode opacity checks match.
+    // Verify no final painted bar visually occludes an expected preserved protected token (>= 20% area coverage).
+    for (const tok of expectedPreservedProtectedTokens) {
+      if (tok.page !== page.pageIndex) continue;
+      const tokRaster = toRaster(bboxFromToken(tok));
+      const tokArea = Math.max(1, tokRaster.w * tokRaster.h);
+      if (pageBurnedBars.some((b) => bboxOverlapArea(b, tokRaster) / tokArea >= 0.20)) {
+        visuallyOccludedProtectedCount += 1;
+      }
+    }
+
+    // Straighten mildly tilted scans (1.2..8 deg) AFTER burning redaction bars, and record both the rotated
+    // bar center and rotation angle so post-encode opacity verification samples the exact rotated bar frame.
     if (isScannedPage && rotDeg === 0 && surface.rotateInPlace !== undefined) {
       const skewDeg = estimatePageSkewDegrees(page.tokens);
       if (Math.abs(skewDeg) >= 1.2) {
         surface.rotateInPlace(-skewDeg);
+        burnedSkewByPage.set(page.pageIndex, -skewDeg);
         const rad = (-skewDeg * Math.PI) / 180;
         const cos = Math.cos(rad);
         const sin = Math.sin(rad);
@@ -823,6 +940,8 @@ export async function burnAndRebuildPdf(
     barStraddleClean,
     burnedSurfaces,
     burnedBarsByPage,
+    burnedSkewByPage,
+    visuallyOccludedProtectedCount,
     imageDecodeFailedPages,
   };
 }

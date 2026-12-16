@@ -114,12 +114,16 @@ function checkFormFloors(input: AssuranceInput): { readonly messages: string[]; 
           formType === '1040' && inst.expectedPersonRows !== undefined
             ? inst.expectedPersonRows.filter((r) => r.role === 'dependent')
             : [];
+        const boxCenterInRow = (b: PublicRedactionBox, row: { readonly yMin: number; readonly yMax: number }): boolean => {
+          const cy = b.bbox.y + b.bbox.h * 0.5;
+          return cy >= row.yMin && cy <= row.yMax;
+        };
         const effectiveTin =
-          minTins > 1 && depRows.length > 0
+          depRows.length > 0
             ? regionBoxes.filter(
                 (b) =>
                   (b.category === 'SSN' || b.category === 'ITIN') &&
-                  !depRows.some((dr) => b.bbox.y + b.bbox.h >= dr.yMin && b.bbox.y <= dr.yMax),
+                  !depRows.some((dr) => boxCenterInRow(b, dr)),
               ).length
             : tin;
         if (floor.requireTin && effectiveTin < minTins) {
@@ -129,14 +133,14 @@ function checkFormFloors(input: AssuranceInput): { readonly messages: string[]; 
         if (floor.requireStreetAddress && addr < 1) missingForForm.push('STREET_ADDRESS');
 
         // Form 1040 per-role person-row verification: taxpayer, spouse, and dependent rows must
-        // each be independently covered (taxpayer+dependent SSNs cannot satisfy spouse SSN; spouse
-        // NAME cannot satisfy taxpayer or dependent NAME).
+        // each be independently covered using vertical center matching so tight 14-16pt rows never
+        // borrow an adjacent row's SSN/NAME.
         if (formType === '1040' && inst.expectedPersonRows !== undefined) {
           for (const row of inst.expectedPersonRows) {
-            const rowBoxes = regionBoxes.filter((b) => b.bbox.y + b.bbox.h >= row.yMin && b.bbox.y <= row.yMax);
+            const rowBoxes = regionBoxes.filter((b) => boxCenterInRow(b, row));
             const hasRowName = rowBoxes.some((b) => b.category === 'NAME');
             const hasRowTin = rowBoxes.some((b) => b.category === 'SSN' || b.category === 'ITIN');
-            if (!hasRowName) {
+            if (row.requireName !== false && !hasRowName) {
               missingForForm.push(`${row.role} NAME`);
             }
             if (row.requireTin && !hasRowTin) {

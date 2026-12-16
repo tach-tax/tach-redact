@@ -513,7 +513,71 @@ export async function enrichPagesWithOcr(
     const scaleX = recognized.uprightWidth > 0 ? uprightPageW / recognized.uprightWidth : 1 / Math.max(rendered.scale, 1);
     const scaleY = recognized.uprightHeight > 0 ? uprightPageH / recognized.uprightHeight : 1 / Math.max(rendered.scale, 1);
 
-    const converted = ocrWordsToPageTokens(recognized.words, page.pageIndex, scaleX, scaleY);
+    const convertedRaw = ocrWordsToPageTokens(recognized.words, page.pageIndex, scaleX, scaleY);
+
+    // Map all raster-space ink regions once into upright coordinates before comparing against OCR tokens or storing on PageData.
+    const toUpright = (b: RasterBBox) => rotateBBoxToUpright(b, rendered.pageWidth, rendered.pageHeight, rotDeg);
+    const uprightBarcodes = barcodeBoxes.map(toUpright);
+    const uprightHandwriting = handwritingRegions.map(toUpright);
+    const uprightClusters = unexplainedClusterBoxes.map(toUpright);
+    const uprightOcrRegions = ocrRegions.map(toUpright);
+
+    // Only suppress a detected barcode box when full-page OCR overwhelmingly proves it is high-confidence
+    // prose text (>= 4 high-confidence >= 82% words with >= 20 alnum chars), NEVER on 2-word Tesseract
+    // barcode hallucinations (e.g. ["Pata", "tah"]). Any suppressed barcode forces manual review!
+    const filteredBarcodes: typeof uprightBarcodes = [];
+    let suppressedBarcodeCount = 0;
+    for (const bb of uprightBarcodes) {
+      const highConfProseWords = recognized.words.filter((w) => {
+        const trimmed = w.text.trim();
+        if (trimmed.length < 3 || w.confidence < 82) return false;
+        const alnum = trimmed.replace(/[^A-Za-z0-9]/g, '');
+        if (alnum.length < 3) return false;
+        const cx = ((w.x0 + w.x1) * 0.5) * scaleX;
+        const cy = ((w.y0 + w.y1) * 0.5) * scaleY;
+        return cx >= bb.x && cx <= bb.x + bb.w && cy >= bb.y && cy <= bb.y + bb.h;
+      });
+      const proseAlnumChars = highConfProseWords.reduce(
+        (acc, w) => acc + w.text.replace(/[^A-Za-z0-9]/g, '').length,
+        0,
+      );
+      if (highConfProseWords.length >= 4 && proseAlnumChars >= 20) {
+        suppressedBarcodeCount += 1;
+      } else {
+        filteredBarcodes.push(bb);
+      }
+    }
+    if (suppressedBarcodeCount > 0) {
+      warnings.push(
+        `Page ${page.pageIndex + 1} suppressed ${suppressedBarcodeCount} barcode candidate(s) due to overlapping high-confidence OCR text; manual review required.`,
+      );
+    }
+
+    // Strip hallucinated OCR tokens whose centers lie inside a kept barcode box so garbage OCR reads
+    // from barcode pixels (e.g. "Pata", "tah", "VT") neither leak into text-out nor drag OCR confidence.
+    const isInsideKeptBarcode = (x: number, y: number, w: number, h: number): boolean => {
+      if (filteredBarcodes.length === 0) return false;
+      const cx = x + w * 0.5;
+      const cy = y + h * 0.5;
+      return filteredBarcodes.some((bb) => cx >= bb.x && cx <= bb.x + bb.w && cy >= bb.y && cy <= bb.y + bb.h);
+    };
+    const cleanedWords =
+      filteredBarcodes.length > 0
+        ? recognized.words.filter(
+            (w) =>
+              !isInsideKeptBarcode(
+                w.x0 * scaleX,
+                w.y0 * scaleY,
+                Math.max(1, (w.x1 - w.x0) * scaleX),
+                Math.max(1, (w.y1 - w.y0) * scaleY),
+              ),
+          )
+        : recognized.words;
+    const converted =
+      cleanedWords.length === recognized.words.length
+        ? convertedRaw
+        : ocrWordsToPageTokens(cleanedWords, page.pageIndex, scaleX, scaleY);
+
     const ocrFailedOrBlank =
       converted.tokens.length === 0 ||
       (converted.charCount < 10 && converted.meanConf < OCR_MIN_CONFIDENCE_LOW_WORDS);
@@ -541,22 +605,6 @@ export async function enrichPagesWithOcr(
       }
     }
 
-    // Map all raster-space ink regions once into upright coordinates before comparing against OCR tokens or storing on PageData.
-    const toUpright = (b: RasterBBox) => rotateBBoxToUpright(b, rendered.pageWidth, rendered.pageHeight, rotDeg);
-    const uprightBarcodes = barcodeBoxes.map(toUpright);
-    const uprightHandwriting = handwritingRegions.map(toUpright);
-    const uprightClusters = unexplainedClusterBoxes.map(toUpright);
-    const uprightOcrRegions = ocrRegions.map(toUpright);
-
-    // Exclude any candidate barcode or handwriting box that full-page OCR actually read as text!
-    const filteredBarcodes = uprightBarcodes.filter((bb) => {
-      const wordsInside = converted.tokens.filter((t) => {
-        const cx = t.x + t.w * 0.5;
-        const cy = t.y + t.h * 0.5;
-        return cx >= bb.x && cx <= bb.x + bb.w && cy >= bb.y && cy <= bb.y + bb.h && /[A-Za-z0-9]{2,}/.test(t.str);
-      });
-      return wordsInside.length < 2;
-    });
     const unreadHandwriting = uprightHandwriting.filter((hr) => {
       const wordsInside = converted.tokens.filter((t) => {
         const cx = t.x + t.w * 0.5;
@@ -578,7 +626,10 @@ export async function enrichPagesWithOcr(
       glyphClusters: Math.max(inkGlyphClusters, explainedByText + explainedByOcr),
       explainedByText: majorityUntrusted ? 0 : explainedByText,
       explainedByOcr,
-      unexplained: (ocrFailedOrBlank ? Math.max(1, uprightClusters.length) : unreadClusters.length) + unreadHandwriting.length,
+      unexplained:
+        (ocrFailedOrBlank ? Math.max(1, uprightClusters.length) : unreadClusters.length) +
+        unreadHandwriting.length +
+        suppressedBarcodeCount,
       ocrMeanConf: converted.tokens.length > 0 ? Math.round(converted.meanConf * 10) / 10 : 0,
       ...(unreadHandwriting.length > 0 ? { unreadHandwritingRegions: unreadHandwriting.length } : {}),
     };

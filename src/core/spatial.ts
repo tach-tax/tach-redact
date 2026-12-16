@@ -368,8 +368,8 @@ const FULL_FORM_START_HEADER_RE =
 
 function detect1040ExpectedPersonRows(
   lines: readonly TextLine[],
-): { readonly rows: readonly { readonly role: 'taxpayer' | 'spouse' | 'dependent'; readonly yMin: number; readonly yMax: number; readonly requireTin: boolean }[]; readonly isJoint: boolean } {
-  const rows: { role: 'taxpayer' | 'spouse' | 'dependent'; yMin: number; yMax: number; requireTin: boolean }[] = [];
+): { readonly rows: readonly { readonly role: 'taxpayer' | 'spouse' | 'dependent'; readonly yMin: number; readonly yMax: number; readonly requireTin: boolean; readonly requireName?: boolean }[]; readonly isJoint: boolean } {
+  const rows: { role: 'taxpayer' | 'spouse' | 'dependent'; yMin: number; yMax: number; readonly requireTin: boolean; readonly requireName?: boolean }[] = [];
   let isJoint = false;
 
   const isPopulatedDataLine = (line: TextLine | undefined): boolean => {
@@ -395,7 +395,7 @@ function detect1040ExpectedPersonRows(
     if (/\byour\s+first\s+name\b/i.test(txt)) {
       const next = lines[i + 1];
       if (isPopulatedDataLine(next)) {
-        rows.push({ role: 'taxpayer', yMin: next!.y - 6, yMax: next!.y + next!.h + 6, requireTin: true });
+        rows.push({ role: 'taxpayer', yMin: next!.y - 2, yMax: next!.y + next!.h + 2, requireTin: true });
       }
     } else if (/\btaxpayer(?:'s|s)?\s+name\s*:/i.test(txt)) {
       // Allow inline taxpayer SSN on the same line OR immediately following line (before spouse/dependents/wages).
@@ -405,27 +405,40 @@ function detect1040ExpectedPersonRows(
         nextLine.y - (line.y + line.h) <= 28 &&
         !/\b(?:spouse|dependent|home\s+address|1a\s+wages|wages)\b/i.test(nextLine.text) &&
         /\b(?:ssn|social\s+security|tin)\b/i.test(nextLine.text);
-      const yMax = nextIsTaxpayerTin ? nextLine!.y + nextLine!.h + 6 : line.y + line.h + 6;
-      rows.push({ role: 'taxpayer', yMin: line.y - 6, yMax, requireTin: false });
+      const yMax = nextIsTaxpayerTin ? nextLine!.y + nextLine!.h + 2 : line.y + line.h + 2;
+      rows.push({ role: 'taxpayer', yMin: line.y - 2, yMax, requireTin: true });
     }
 
     if (/\bspouse(?:'s|s)?\s+(?:first\s+name|name)\b/i.test(txt)) {
       if (/\bspouse(?:'s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
         isJoint = true;
-        // Include an immediately following spouse-SSN line in the spouse row band and enforce requireTin: true
-        // so a dependent SSN elsewhere on the page can never mask a missing spouse SSN!
+        // Include an immediately following spouse SSN line (or generic "SSN: ..." line not belonging to
+        // a dependent/taxpayer, or a 2-line "Spouse's social security number\n<value>" block) in the spouse band.
         const nextLine = lines[i + 1];
         const nextIsSpouseTin =
           nextLine !== undefined &&
           nextLine.y - (line.y + line.h) <= 28 &&
-          /\bspouse(?:'s|s)?\s+(?:ssn|social\s+security|tin)\b/i.test(nextLine.text);
-        const yMax = nextIsSpouseTin ? nextLine!.y + nextLine!.h + 6 : line.y + line.h + 6;
-        rows.push({ role: 'spouse', yMin: line.y - 6, yMax, requireTin: true });
+          !/\b(?:dependent|taxpayer|home\s+address|1a\s+wages|wages)\b/i.test(nextLine.text) &&
+          (/\bspouse(?:'s|s)?\s+(?:ssn|social\s+security|tin)\b/i.test(nextLine.text) ||
+            /^\s*(?:ssn|social\s+security(?:\s+(?:no\.?|number))?|tin)\s*[:#]/i.test(nextLine.text));
+        let yMax = nextIsSpouseTin ? nextLine!.y + nextLine!.h + 2 : line.y + line.h + 2;
+        if (nextIsSpouseTin && !/\d{4,}/.test(nextLine!.text)) {
+          const valLine = lines[i + 2];
+          if (
+            valLine !== undefined &&
+            valLine.y - (nextLine!.y + nextLine!.h) <= 28 &&
+            !/\b(?:dependent|taxpayer|home\s+address|wages)\b/i.test(valLine.text) &&
+            /\d{4,}/.test(valLine.text)
+          ) {
+            yMax = valLine.y + valLine.h + 2;
+          }
+        }
+        rows.push({ role: 'spouse', yMin: line.y - 2, yMax, requireTin: true });
       } else {
         const next = lines[i + 1];
         if (isPopulatedDataLine(next)) {
           isJoint = true;
-          rows.push({ role: 'spouse', yMin: next!.y - 6, yMax: next!.y + next!.h + 6, requireTin: true });
+          rows.push({ role: 'spouse', yMin: next!.y - 2, yMax: next!.y + next!.h + 2, requireTin: true });
         }
       }
     }
@@ -439,16 +452,19 @@ function detect1040ExpectedPersonRows(
       isJoint = true;
     }
 
-    if (/\bdependents?\s*:/i.test(txt)) {
+    if (/\bdependent(?:'s|s)?\s+(?:ssn|social\s+security(?:\s+(?:no\.?|number))?|tin)\s*[:#]/i.test(txt)) {
+      // Tag inline dependent SSN-only rows so dependent TINs can NEVER satisfy taxpayer/spouse minTins.
+      rows.push({ role: 'dependent', yMin: line.y - 2, yMax: line.y + line.h + 2, requireTin: false, requireName: false });
+    } else if (/\bdependents?\s*:/i.test(txt) || /\bdependent(?:'s|s)?\s+name\s*:/i.test(txt)) {
       if (/\bdependent(?:'s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
-        rows.push({ role: 'dependent', yMin: line.y - 6, yMax: line.y + line.h + 6, requireTin: false });
+        rows.push({ role: 'dependent', yMin: line.y - 2, yMax: line.y + line.h + 2, requireTin: false });
       } else {
         for (let k = i + 1; k < Math.min(lines.length, i + 6); k += 1) {
           const cand = lines[k]!;
           if (cand.y - lines[k - 1]!.y > Math.max(cand.h * 3, 30)) break;
           if (!isPopulatedDataLine(cand)) break;
           if (/^\s*\d{1,2}[a-z]?\s+[A-Za-z]/i.test(cand.text)) break;
-          rows.push({ role: 'dependent', yMin: cand.y - 6, yMax: cand.y + cand.h + 6, requireTin: false });
+          rows.push({ role: 'dependent', yMin: cand.y - 2, yMax: cand.y + cand.h + 2, requireTin: false });
         }
       }
     }
@@ -471,7 +487,8 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
     const headerHits: { readonly label: string; readonly y: number }[] = [];
     const lastYByLabel = new Map<string, number>();
     const has1040OnPage = FORM_SIGNATURES.some((s) => s.label === '1040' && s.re.test(pageText));
-    for (const line of lines) {
+    for (let li = 0; li < lines.length; li += 1) {
+      const line = lines[li]!;
       for (const sig of FORM_SIGNATURES) {
         if (!sig.re.test(line.text)) continue;
         // Never treat instructional cross-references ("Attach Copy B of Form W-2", "Form(s) W-2", "See Form 1099-INT")
@@ -484,7 +501,19 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
           continue;
         }
         const prevY = lastYByLabel.get(sig.label);
-        if (prevY !== undefined && Math.abs(line.y - prevY) < 110) continue;
+        if (prevY !== undefined) {
+          if (Math.abs(line.y - prevY) < 72) continue;
+          // Ignore trailing bare page-footer echoes of the same form (e.g. "Form W-2 2025" at bottom of page
+          // with no subsequent body lines below it).
+          const trailingBodyLines = lines.slice(li + 1).filter(
+            (nl) =>
+              nl.text.trim().length > 0 &&
+              !/^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act)/i.test(
+                nl.text,
+              ),
+          );
+          if (trailingBodyLines.length === 0) continue;
+        }
         lastYByLabel.set(sig.label, line.y);
         headerHits.push({ label: sig.label, y: line.y });
       }
@@ -1071,6 +1100,11 @@ function resolveAnchorValue(
   const inlineText = inlineToks.map((t) => t.str).join(' ');
 
   if (rule.category === 'NAME') {
+    // If an inline value after the label is already redacted ("[REDACTED:NAME]"), this anchor is satisfied —
+    // never fall through to findSegmentsBelow and misclassify the next field label ("Employee Address:", "Employee SSN:")!
+    if (/^\s*\[REDACTED:[A-Z_]+\]/i.test(inlineText)) {
+      return;
+    }
     const isRecip = !rule.isIssuerSide;
     const cleanInline = stripTrailingNonNameTokens(inlineToks);
     const cleanInlineText = cleanInline.map((t) => t.str).join(' ');
@@ -1097,10 +1131,10 @@ function resolveAnchorValue(
       if (CITY_STATE_ZIP_RE.test(trimmedB)) {
         break;
       }
-      // Never treat numbered tax lines ("1a Wages, salaries, tips", "35a Refund") or tax-section headers as person names!
+      // Never treat numbered tax lines ("1a Wages, salaries, tips", "35a Refund") or form field headers as person names!
       if (
         /^\s*\d{1,2}[a-z]?\s+[A-Za-z]/i.test(trimmedB) ||
-        /\b(?:wages|salaries|tips|refund|taxable\s+income|adjusted\s+gross|standard\s+deduction|federal\s+income\s+tax|interest\s+income|dividends|withheld|total\s+tax|amount\s+you\s+owe|overpaid|attach\s+form|routing\s+number)\b/i.test(
+        /\b(?:wages|salaries|tips|refund|taxable\s+income|total\s+income|adjusted\s+gross|standard\s+deduction|federal\s+income\s+tax|interest\s+income|dividends|withheld|total\s+tax|amount\s+you\s+owe|overpaid|attach\s+form|routing\s+number|filing\s+status|first\s+name|last\s+name|middle\s+initial|if\s+joint\s+return|employee(?:'s|s)?\s+(?:ssn|social\s+security|address)|recipient(?:'s|s)?\s+address|street\s+address|mailing\s+address|social\s+security\s+number|home\s+address|city,\s*town|sign\s+here)\b/i.test(
           trimmedB,
         )
       ) {

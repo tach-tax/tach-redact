@@ -161,7 +161,7 @@ interface WasmCodecRequirement {
  * image streams (including nested Form XObjects), so missing WASM decoders fail closed instead of
  * silently dropping scanned images on mixed text+image pages.
  */
-async function detectWasmCodecPages(pdfBytes: Uint8Array): Promise<readonly WasmCodecRequirement[]> {
+export async function detectWasmCodecPages(pdfBytes: Uint8Array): Promise<readonly WasmCodecRequirement[]> {
   try {
     const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true, updateMetadata: false });
     const pages = doc.getPages();
