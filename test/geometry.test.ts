@@ -69,7 +69,8 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
       { enableNer: false, ocrMode: 'never', verifyOutputPixels: false },
     );
 
-    expect(res.report.selfAudit.passed).toBe(true);
+    expect(res.report.selfAudit.verdict).toBe('unverified');
+    expect(res.report.selfAudit.leakedValueCount).toBe(0);
     expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(2);
     const outText = await extractText(res.pdfBytes);
@@ -110,7 +111,8 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
         { pdf, canvas },
         { enableNer: false, ocrMode: 'never', verifyOutputPixels: false },
       );
-      expect(res.report.selfAudit.passed).toBe(true);
+      expect(res.report.selfAudit.verdict).toBe('unverified');
+      expect(res.report.selfAudit.leakedValueCount).toBe(0);
       expect(res.report.selfAudit.barStraddleClean).toBe(true);
       const outText = await extractText(res.pdfBytes);
       expect(outText).not.toContain('MARGARET');

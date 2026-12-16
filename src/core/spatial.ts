@@ -2,6 +2,8 @@ import {
   bboxFromToken,
   bboxUnion,
   groupTokensIntoLines,
+  isInverted180Angle,
+  readingGapBetweenTokens,
   type TextLine,
 } from './geometry.ts';
 import { confusableDigitView } from './ocrText.ts';
@@ -13,7 +15,7 @@ import {
   isFinancialInstitutionText,
   isTaxFormBoilerplate,
 } from './protect.ts';
-import type { PageData, PageToken, RedactionCategory, RedactionSpan } from './types.ts';
+import type { PageData, PageFormInstance, PageToken, RedactionCategory, RedactionSpan } from './types.ts';
 
 export interface LineSegment {
   readonly lineIndex: number;
@@ -146,6 +148,22 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
       'account owner',
       'owner name',
       'taxpayer name',
+      'spouse s name',
+      'spouses name',
+      'spouse name',
+      'name of spouse',
+      'co applicant name',
+      'co borrower name',
+      'joint owner',
+      'joint holder',
+      'beneficiary s name',
+      'beneficiary name',
+      'dependent s name',
+      'dependents name',
+      'dependent name',
+      'name of dependent',
+      'child s name',
+      'qualifying child',
       'prepared for',
       'registration',
     ],
@@ -161,7 +179,6 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
       'covered individuals name',
       'covered individual name',
       'covered individuals',
-      'dependent name',
       'dependents',
       'name of covered individual',
     ],
@@ -229,6 +246,17 @@ const ANCHOR_RULES: readonly AnchorRule[] = [
       'acct number',
       'acct no',
       'acct #',
+      'checking account',
+      'savings account',
+      'customer number',
+      'customer no',
+      'customer id',
+      'driver s license',
+      'drivers license',
+      'driver license',
+      'passport number',
+      'passport',
+      'state id',
       'control number',
       'loan number',
       'policy number',
@@ -298,16 +326,52 @@ export function isCorporateEntityText(text: string, isRecipientAnchored = false)
   return words.some((w) => UNAMBIGUOUS_CORPORATE_WORDS.has(w));
 }
 
-export function detectFormTypes(pages: readonly PageData[]): string[] {
+export function detectFormTypesForPage(page: PageData): string[] {
   const found = new Set<string>();
-  const sampleText = pages
-    .slice(0, 5)
-    .map((p) => p.tokens.map((t) => t.str).join(' '))
-    .join('\n');
+  const pageText = page.tokens.map((t) => t.str).join(' ');
   for (const sig of FORM_SIGNATURES) {
-    if (sig.re.test(sampleText)) found.add(sig.label);
+    if (sig.re.test(pageText)) found.add(sig.label);
   }
   return [...found];
+}
+
+export function detectFormTypes(pages: readonly PageData[]): string[] {
+  const found = new Set<string>();
+  for (const page of pages) {
+    for (const label of detectFormTypesForPage(page)) {
+      found.add(label);
+    }
+  }
+  return [...found];
+}
+
+const CONTINUATION_PAGE_RE = /\b(?:continued|page\s+[2-9]\d*\s+of\s+\d+|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
+
+export function detectPageFormInstances(pages: readonly PageData[]): PageFormInstance[] {
+  const instances: PageFormInstance[] = [];
+  let prevForms = new Set<string>();
+
+  for (const page of pages) {
+    const formTypes = detectFormTypesForPage(page);
+    const pageText = page.tokens.map((t) => t.str).join(' ');
+    const sharesPrevForm = formTypes.length > 0 && formTypes.every((f) => prevForms.has(f));
+    const isContinuation = page.pageIndex > 0 && sharesPrevForm && CONTINUATION_PAGE_RE.test(pageText);
+    const isJoint1040 =
+      formTypes.includes('1040') &&
+      (/\bmarried\s+filing\s+jointly\b/i.test(pageText) ||
+        /\bspouse(?:'s|s)?\s+(?:name|first\s+name)\s*:/i.test(pageText));
+
+    instances.push({
+      pageIndex: page.pageIndex,
+      formTypes,
+      ...(isContinuation ? { isContinuation: true } : {}),
+      ...(isJoint1040 ? { minTins: 2 } : {}),
+    });
+    if (formTypes.length > 0) {
+      prevForms = new Set(formTypes);
+    }
+  }
+  return instances;
 }
 
 function normLabel(s: string): string {
@@ -333,18 +397,12 @@ export function splitLinesIntoSegments(lines: readonly TextLine[], pageWidth: nu
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
     const line = lines[lineIdx];
     if (line === undefined || line.tokens.length === 0) continue;
-    const firstLineTok = line.tokens[0];
-    const firstDeg = firstLineTok !== undefined ? ((firstLineTok.angleDeg ?? 0) % 360 + 360) % 360 : 0;
-    const isVertLine = (firstDeg > 45 && firstDeg < 135) || (firstDeg > 225 && firstDeg < 315);
-
     const rawGroups: PageToken[][] = [];
     let current: PageToken[] = [];
     for (const tok of line.tokens) {
       const prev = current[current.length - 1];
       if (prev !== undefined) {
-        const gap = isVertLine
-          ? Math.max(0, tok.y - (prev.y + prev.h), prev.y - (tok.y + tok.h))
-          : tok.x - (prev.x + prev.w);
+        const gap = readingGapBetweenTokens(prev, tok);
         const gapThreshold = Math.max(prev.fontSize * 1.8, 16);
         const distinctWidget =
           prev.widgetRect !== undefined &&
@@ -391,12 +449,12 @@ function matchAnchorRule(
   const paddedNorm = ` ${norm} `;
   for (const rule of ANCHOR_RULES) {
     for (const phrase of rule.phrases) {
-      // R-1: Require word-boundary match so PII values containing short anchor words
+      // Require word-boundary match so PII values containing short anchor words
       // (e.g. "DOBSON", "DOBBS", "1234 N DOBSON RD" containing "dob") are never treated as labels.
       const wordMatch = paddedNorm.includes(` ${phrase} `);
       const ocrGluedMatch = ocrUsed && phrase.length >= 10 && norm.includes(phrase);
       if (wordMatch || ocrGluedMatch) {
-        // Allow up to 60 chars of slack so official IRS PAYER labels don't overflow by 1 char (P2-2).
+        // Allow up to 60 chars of slack so official IRS PAYER labels don't overflow by 1 char.
         if (norm.length > phrase.length + 60 && !segText.includes(':')) continue;
         return { rule, matchedPhrase: phrase, hasInlineColon: segText.includes(':') };
       }
@@ -438,7 +496,7 @@ function isCareOfLine(text: string): boolean {
 
 /**
  * Recognizes individual, joint, Unicode (`JOSÉ GARCÍA`), personal trust, and brokerage registration
- * taxpayer names (`JOHN A SMITH & JANE B SMITH JT TEN WROS`) (P0-5, P1-6).
+ * taxpayer names (`JOHN A SMITH & JANE B SMITH JT TEN WROS`).
  * Skips boilerplate veto when `isRecipientAnchored === true` so names like `GRANT HILL` and `LARRY PAGE`
  * are never suppressed!
  */
@@ -450,13 +508,13 @@ export function looksLikePersonName(text: string, isRecipientAnchored = false, a
   if (cleaned.length < 3 || cleaned.length > maxLen) return false;
   if (!isPersonalTrust && !isRegistration && /\d/.test(cleaned)) return false;
 
-  // P0-5: Recipient anchors override financial brands; uncorroborated person-shaped brands do not block mailing blocks.
+  // Recipient anchors override financial brands; uncorroborated person-shaped brands do not block mailing blocks.
   if (!isRecipientAnchored && !isPersonalTrust && !isRegistration) {
     const matchedBrand = findMatchedFinancialBrandPhrase(cleaned);
     if (matchedBrand !== null && !isAmbiguousBrandPhrase(matchedBrand)) return false;
   }
   if (isCorporateEntityText(cleaned, isRecipientAnchored || isPersonalTrust || isRegistration)) return false;
-  // P0-5 #5: Skip boilerplate veto completely when recipient-anchored!
+  // Skip boilerplate veto completely when recipient-anchored!
   if (!isRecipientAnchored && isTaxFormBoilerplate(cleaned)) return false;
 
   const normalized =
@@ -493,7 +551,7 @@ function extractInlineAfterColon(seg: LineSegment): readonly PageToken[] {
 }
 
 const INLINE_STOP_TOKEN_RE = /^(?:\||ssn:?|tin:?|ein:?|account:?|acct:?|address:?|dob:?|box|stock:?|plan:?|page|date:?)$/i;
-const INLINE_NAME_LABEL_RE = /^(?:recipient|employee|taxpayer|payee|borrower|student|participant|beneficiary|holder|owner|partner|shareholder|account):$/i;
+const INLINE_NAME_LABEL_RE = /^(?:recipient|employee|taxpayer|spouse|dependent|child|payee|borrower|student|participant|beneficiary|holder|owner|partner|shareholder|account):$/i;
 const INLINE_ADDR_LABEL_RE = /^(?:address|street|property|residence|premises):$/i;
 
 function extractInlineLabeledSpans(
@@ -510,22 +568,17 @@ function extractInlineLabeledSpans(
     const prevRaw = i > 0 ? (tokens[i - 1]?.str.trim() ?? '') : '';
     const isMultiTokenNameLabel =
       /^name:$/i.test(raw) &&
-      /^(?:employee(?:'s|s)?|recipient(?:'s|s)?|taxpayer(?:'s|s)?|payee(?:'s|s)?|borrower(?:'s|s)?|student(?:'s|s)?|participant(?:'s|s)?|beneficiary(?:'s|s)?|holder(?:'s|s)?|owner(?:'s|s)?|partner(?:'s|s)?|shareholder(?:'s|s)?|full|member(?:'s|s)?|customer(?:'s|s)?)$/i.test(prevRaw);
+      /^(?:employee(?:'s|s)?|recipient(?:'s|s)?|taxpayer(?:'s|s)?|spouse(?:'s|s)?|dependent(?:'s|s)?|child(?:'s|s)?|co-?applicant(?:'s|s)?|co-?borrower(?:'s|s)?|joint|payee(?:'s|s)?|borrower(?:'s|s)?|student(?:'s|s)?|participant(?:'s|s)?|beneficiary(?:'s|s)?|holder(?:'s|s)?|owner(?:'s|s)?|partner(?:'s|s)?|shareholder(?:'s|s)?|full|member(?:'s|s)?|customer(?:'s|s)?|applicant(?:'s|s)?|insured(?:'s|s)?)$/i.test(prevRaw);
     const isNameLabel = INLINE_NAME_LABEL_RE.test(raw) || isMultiTokenNameLabel;
     const isAddrLabel = INLINE_ADDR_LABEL_RE.test(raw);
     if (!isNameLabel && !isAddrLabel) continue;
-
-    const tokDeg = ((tok.angleDeg ?? 0) % 360 + 360) % 360;
-    const isVertTok = (tokDeg > 45 && tokDeg < 135) || (tokDeg > 225 && tokDeg < 315);
 
     const collected: PageToken[] = [];
     for (let j = i + 1; j < tokens.length; j += 1) {
       const next = tokens[j];
       if (next === undefined) break;
       const prev = j === i + 1 ? tok : tokens[j - 1]!;
-      const gap = isVertTok
-        ? Math.max(0, next.y - (prev.y + prev.h), prev.y - (next.y + next.h))
-        : next.x - (prev.x + prev.w);
+      const gap = readingGapBetweenTokens(prev, next);
       if (j > i + 1 && gap > Math.max(prev.fontSize * 2.2, 20)) break;
       if (INLINE_STOP_TOKEN_RE.test(next.str.trim()) || /^[A-Za-z]{2,15}:$/.test(next.str.trim())) break;
       collected.push(next);
@@ -534,7 +587,7 @@ function extractInlineLabeledSpans(
 
     if (isNameLabel) {
       const value = collected.map((t) => t.str).join(' ');
-      if (looksLikePersonName(value, true)) {
+      if (looksLikePersonName(value, true) || (isMultiTokenNameLabel && isValidSingleWordName(value, true))) {
         addSpatialSpan(out, counter, line.page, 'NAME', collected, 0.95, `inline_${raw.slice(0, -1).toLowerCase()}`);
       }
       continue;
@@ -563,19 +616,28 @@ function findSegmentsBelow(
   stopAtCityStateZip = false,
 ): LineSegment[] {
   const results: LineSegment[] = [];
-  const minX = anchor.x - 18;
-  const maxX = Math.min(anchor.nextSiblingX - 6, Math.max(anchor.xEnd + 80, anchor.x + 210));
-  let lastY = anchor.y + anchor.h;
+  const inverted180 = isInverted180Angle(anchor.tokens[0]?.angleDeg);
+  const minX = inverted180 ? anchor.x - 160 : anchor.x - 18;
+  const maxX = inverted180
+    ? anchor.xEnd + 18
+    : Math.min(anchor.nextSiblingX - 6, Math.max(anchor.xEnd + 80, anchor.x + 210));
+  let lastY = inverted180 ? anchor.y : anchor.y + anchor.h;
   const maxGap = Math.max(anchor.h * 2.8, 28);
+  const ordered = inverted180 ? [...allSegments].sort((a, b) => b.y - a.y) : allSegments;
 
-  for (const cand of allSegments) {
-    if (cand.y <= anchor.y + anchor.h * 0.4) continue;
-    if (cand.y - lastY > maxGap) break;
+  for (const cand of ordered) {
+    if (inverted180) {
+      if (cand.y + cand.h >= anchor.y + anchor.h * 0.6) continue;
+      if (lastY - (cand.y + cand.h) > maxGap) break;
+    } else {
+      if (cand.y <= anchor.y + anchor.h * 0.4) continue;
+      if (cand.y - lastY > maxGap) break;
+    }
     if (cand.x < minX || cand.x >= maxX) continue;
     if (skipNumericSegments && isNumericOrTabularSegment(cand)) continue;
     if (matchAnchorRule(cand.text) !== null) break;
     results.push(cand);
-    lastY = cand.y + cand.h;
+    lastY = inverted180 ? cand.y : cand.y + cand.h;
     if (stopAtCityStateZip && CITY_STATE_ZIP_RE.test(cand.text.trim())) break;
     if (results.length >= maxLines) break;
   }
@@ -805,14 +867,19 @@ function resolveAnchorValue(
         : findSegmentsBelow(anchor, allSegments, rule.multiRowColumn === true && !rule.isIssuerSide ? 12 : 2, false);
     let matchedAny = false;
     for (const c of candidates) {
+      const trimmedCand = c.text.trim();
+      if (/^\[REDACTED:[A-Z_]+\]$/i.test(trimmedCand) || CITY_STATE_ZIP_RE.test(trimmedCand)) continue;
+      // Do not treat ordinary multi-letter English text (e.g. "SAN FRANCISCO, CA 94105") as an OCR-confusable SSN.
+      const hasPlainWord = c.tokens.some((t) => /[A-Za-z]{4,}/.test(t.str) && !/^X+$/i.test(t.str));
+      if (hasPlainWord) continue;
       const norm = normalizeForPatternDetection(c.text);
       const confNorm = c.tokens
-        .map((t) => normalizeForPatternDetection(confusableDigitView(t.str, true)))
+        .map((t) => normalizeForPatternDetection(confusableDigitView(t.str, ocrUsed)))
         .join(' ');
       const compactDigits = confNorm.replace(/\D/g, '');
 
       if (rule.category === 'SSN') {
-        // P1-5: Recipient-side TIN anchors accept 2-7 EIN shape too, but W-2 `employee_ssn` must never grab Box b Employer EIN.
+        // Recipient-side TIN anchors accept 2-7 EIN shape too, but W-2 `employee_ssn` must never grab Box b Employer EIN.
         const allowEinShape = rule.id !== 'employee_ssn';
         const isTinShape =
           /(?:\d{3}[-.\s]\d{2}[-.\s]\d{4}|\b\d{9}\b|X{3}[-.\s]?X{2}|X{5,}\d{1,4})/i.test(norm) ||
@@ -842,7 +909,11 @@ function resolveAnchorValue(
         : findSegmentsBelow(anchor, allSegments, rule.multiRowColumn === true ? 12 : 1, false);
     let matchedAny = false;
     for (const c of candidates) {
-      if (/\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}/.test(c.text)) {
+      if (
+        /\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4}/i.test(
+          c.text,
+        )
+      ) {
         addSpatialSpan(out, counter, anchor.page, 'DOB', c.tokens, 0.95, rule.id);
         matchedAny = true;
         if (rule.multiRowColumn !== true) return;
@@ -862,7 +933,7 @@ function isCorroboratedIssuerLine(text: string, blockHasEin: boolean): boolean {
 }
 
 /**
- * Unanchored mailing-block detector (P0-5, P1-6):
+ * Unanchored mailing-block detector:
  * Walks upward from each non-issuer `CITY, ST ZIP` anchor (including split `City ST` | `ZIP`
  * segments on the same line, common on W-2 Box f and OCR scans), collecting ALL contiguous street /
  * apartment / unit / `C/O` lines until reaching the owner name line (merging split `First` | `Last`
@@ -1095,9 +1166,9 @@ export interface SpatialOptions {
 /**
  * Returns all token indices inside issuer/employer/payer blocks when redactEin is false so ONNX NER
  * never over-redacts payer identity.
- *  - P1-6: Stops issuer block collection at the FIRST City/State/ZIP line so employee PII below can
+ *  - Stops issuer block collection at the FIRST City/State/ZIP line so employee PII below can
  *    never be swallowed even if the employee label is OCR-mangled.
- *  - P0-5: Requires corroboration (issuer anchor, legal suffix, EIN, or form header) before marking
+ *  - Requires corroboration (issuer anchor, legal suffix, EIN, or form header) before marking
  *    person-shaped or street-shaped brand phrases (`ALEX BROWN`, `EDWARD JONES`, `SIXTH STREET`) issuer-owned.
  */
 export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolean): Set<number> {
@@ -1165,7 +1236,7 @@ export function detectSpatialSpans(page: PageData, options: SpatialOptions): Red
     if (matched === null) continue;
     if (matched.rule.isIssuerSide && !options.redactEin) {
       issuerOwnedSegments.add(seg);
-      // P1-6: Stop issuer block at first City/State/ZIP line; NEVER let `issuer_ein` swallow recipient lines below!
+      // Stop issuer block at first City/State/ZIP line; NEVER let `issuer_ein` swallow recipient lines below!
       if (matched.rule.allowAddressBelow) {
         for (const child of findSegmentsBelow(seg, segments, 4, false, true)) {
           issuerOwnedSegments.add(child);

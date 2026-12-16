@@ -36,26 +36,83 @@ class OffscreenCanvasFactory {
 export interface BrowserPdfJsAdapterOptions {
   /** Self-hosted PDF.js worker URL when not running with globalThis.pdfjsWorker pre-bound. */
   readonly workerSrc?: string;
+  /** Optional local URL for pdf.js wasm decoders (jbig2.wasm, openjpeg.wasm, qcms_bg.wasm). */
+  readonly wasmUrl?: string;
+  /** Optional local URL for pdf.js standard fonts. */
+  readonly standardFontDataUrl?: string;
+  /** Optional local URL for pdf.js cmaps. */
+  readonly cMapUrl?: string;
+  /** Preloaded in-memory wasm assets keyed by filename (zero-network BinaryDataFactory for connect-src none workers). */
+  readonly preloadedWasmAssets?: ReadonlyMap<string, Uint8Array>;
+}
+
+interface InMemoryBinaryDataFactoryInstance {
+  readonly ['fetch']: (params: { readonly kind: string; readonly filename: string }) => Promise<Uint8Array>;
+}
+
+function createInMemoryBinaryDataFactory(
+  assets: ReadonlyMap<string, Uint8Array>,
+): new () => InMemoryBinaryDataFactoryInstance {
+  return class InMemoryBinaryDataFactory implements InMemoryBinaryDataFactoryInstance {
+    public readonly ['fetch'] = async (params: { readonly kind: string; readonly filename: string }): Promise<Uint8Array> => {
+      const data = assets.get(params.filename);
+      if (data === undefined) {
+        throw new Error(`Missing preloaded pdf.js ${params.kind} asset "${params.filename}".`);
+      }
+      return new Uint8Array(data);
+    };
+  };
 }
 
 /**
  * Browser / WebWorker pdfjs-dist adapter: delegates extraction to shared core `extractPagesWithPdfjs`
- * and always renders pages through pdf.js onto `BrowserCanvasSurface` with zero CDN fetches (P1-3, P1-9).
+ * and always renders pages through pdf.js onto `BrowserCanvasSurface` with zero CDN fetches.
  */
 export class BrowserPdfJsAdapter implements PdfExtractorAdapter {
+  private readonly wasmUrl: string | undefined;
+  private readonly standardFontDataUrl: string | undefined;
+  private readonly cMapUrl: string | undefined;
+  private preloadedWasmAssets: ReadonlyMap<string, Uint8Array> | undefined;
+
   public constructor(options: BrowserPdfJsAdapterOptions = {}) {
     if (options.workerSrc !== undefined && options.workerSrc.length > 0) {
       pdfjs.GlobalWorkerOptions.workerSrc = options.workerSrc;
     }
+    this.wasmUrl = options.wasmUrl;
+    this.standardFontDataUrl = options.standardFontDataUrl;
+    this.cMapUrl = options.cMapUrl;
+    this.preloadedWasmAssets = options.preloadedWasmAssets;
+  }
+
+  public setPreloadedWasmAssets(assets: ReadonlyMap<string, Uint8Array> | undefined): void {
+    this.preloadedWasmAssets = assets;
+  }
+
+  private buildDocOptions(): Record<string, unknown> {
+    const opts: Record<string, unknown> = {
+      useSystemFonts: true,
+      disableFontFace: true,
+      ...(typeof OffscreenCanvas !== 'undefined' ? { CanvasFactory: OffscreenCanvasFactory } : {}),
+    };
+    if (this.preloadedWasmAssets !== undefined && this.preloadedWasmAssets.size > 0) {
+      opts['BinaryDataFactory'] = createInMemoryBinaryDataFactory(this.preloadedWasmAssets);
+      opts['wasmUrl'] = 'in-memory://wasm/';
+    } else if (this.wasmUrl !== undefined) {
+      opts['wasmUrl'] = this.wasmUrl;
+    }
+    if (this.standardFontDataUrl !== undefined) {
+      opts['standardFontDataUrl'] = this.standardFontDataUrl;
+    }
+    if (this.cMapUrl !== undefined) {
+      opts['cMapUrl'] = this.cMapUrl;
+      opts['cMapPacked'] = true;
+    }
+    return opts;
   }
 
   public async extractPages(pdfBytes: Uint8Array): Promise<readonly PageData[]> {
     // pdfjs-dist browser module implements getDocument/Util/OPS matching PdfJsModuleLike.
-    return extractPagesWithPdfjs(pdfjs as unknown as PdfJsModuleLike, pdfBytes, {
-      useSystemFonts: true,
-      disableFontFace: true,
-      ...(typeof OffscreenCanvas !== 'undefined' ? { CanvasFactory: OffscreenCanvasFactory } : {}),
-    });
+    return extractPagesWithPdfjs(pdfjs as unknown as PdfJsModuleLike, pdfBytes, this.buildDocOptions());
   }
 
   public async renderPageToSurface(
@@ -77,9 +134,7 @@ export class BrowserPdfJsAdapter implements PdfExtractorAdapter {
     const loadingTask = pdfjs.getDocument({
       data: dataCopy,
       verbosity: 0,
-      useSystemFonts: true,
-      disableFontFace: true,
-      ...(typeof OffscreenCanvas !== 'undefined' ? { CanvasFactory: OffscreenCanvasFactory } : {}),
+      ...this.buildDocOptions(),
     });
 
     try {

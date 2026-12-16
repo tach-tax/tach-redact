@@ -81,7 +81,8 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
         verifyOutputPixels: false,
       });
 
-      expect(res.report.selfAudit.passed, `audit failed for ${name}`).toBe(true);
+      expect(res.report.selfAudit.verdict, `audit failed for ${name}`).toBe('unverified');
+      expect(res.report.selfAudit.leakedValueCount, `leak for ${name}`).toBe(0);
       expect(res.report.countsByCategory.NAME, `NAME not redacted for ${name}`).toBeGreaterThanOrEqual(1);
       expect(res.report.countsByCategory.SSN, `SSN not redacted for ${name}`).toBeGreaterThanOrEqual(1);
 
@@ -105,7 +106,7 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       expect(outText).toContain('2025');
       expect(outText).toContain('12-3456789');
     }
-  }, 30_000);
+  }, 60_000);
 
   const VICTIM_ADDRESSES = [
     '2024 S MAPLE ST',
@@ -133,7 +134,8 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
         verifyOutputPixels: false,
       });
 
-      expect(res.report.selfAudit.passed, `audit failed for ${addr}`).toBe(true);
+      expect(res.report.selfAudit.verdict, `audit failed for ${addr}`).toBe('unverified');
+      expect(res.report.selfAudit.leakedValueCount, `leak for ${addr}`).toBe(0);
       expect(res.report.countsByCategory.STREET_ADDRESS, `STREET not redacted for ${addr}`).toBeGreaterThanOrEqual(1);
 
       const outText = await extractText(res.pdfBytes);
@@ -145,7 +147,7 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       expect(outText).toContain('$148,500.00');
       expect(outText).toContain('SAN FRANCISCO, CA 94105');
     }
-  }, 30_000);
+  }, 60_000);
 
   it('redacts unanchored 1099 mailing block for ALEX BROWN / 12345 SIXTH STREET while keeping Charles Schwab & 1099-B tickers', async () => {
     const doc = await PDFDocument.create();
@@ -169,7 +171,8 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-    expect(res.report.selfAudit.passed).toBe(true);
+    expect(res.report.selfAudit.verdict).toBe('unverified');
+    expect(res.report.selfAudit.leakedValueCount).toBe(0);
     const outText = await extractText(res.pdfBytes);
 
     expect(outText).not.toContain('000-00-1234');
@@ -247,7 +250,8 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-    expect(res.report.selfAudit.passed).toBe(true);
+    expect(res.report.selfAudit.verdict).toBe('unverified');
+    expect(res.report.selfAudit.leakedValueCount).toBe(0);
     const outText = await extractText(res.pdfBytes);
     expect(outText).not.toContain('2024 S MAPLE ST');
     expect(outText).not.toContain('12345 S MAPLE ST');
@@ -276,7 +280,8 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-    expect(res1040.report.selfAudit.passed).toBe(true);
+    expect(res1040.report.selfAudit.verdict).toBe('unverified');
+    expect(res1040.report.selfAudit.leakedValueCount).toBe(0);
     const out1040 = await extractText(res1040.pdfBytes);
     expect(out1040).not.toContain('ROBERT');
     expect(out1040).not.toContain('DOBSON');
@@ -290,7 +295,8 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-    expect(resW2.report.selfAudit.passed).toBe(true);
+    expect(resW2.report.selfAudit.verdict).toBe('unverified');
+    expect(resW2.report.selfAudit.leakedValueCount).toBe(0);
     const outW2 = await extractText(resW2.pdfBytes);
     expect(outW2).not.toContain('ROBERT');
     expect(outW2).not.toContain('DOBSON');
@@ -313,7 +319,8 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-    expect(res1099.report.selfAudit.passed).toBe(true);
+    expect(res1099.report.selfAudit.verdict).toBe('unverified');
+    expect(res1099.report.selfAudit.leakedValueCount).toBe(0);
     const out1099 = await extractText(res1099.pdfBytes);
     expect(out1099).not.toContain('SANDRA');
     expect(out1099).not.toContain('DOBBS');

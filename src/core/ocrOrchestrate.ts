@@ -19,7 +19,7 @@ export interface LowLevelOcrRunner {
 }
 
 /**
- * Single shared rotation + sparse-pass OCR orchestration loop for BOTH Node CLI and Browser Web Worker (P1-9).
+ * Single shared rotation + sparse-pass OCR orchestration loop for BOTH Node CLI and Browser Web Worker.
  * Eliminates duplicated `recognizePage` implementations across adapters.
  */
 export async function orchestratePageOcr(
@@ -80,7 +80,7 @@ export interface RegionOcrResult {
 
 /**
  * Runs OCR strictly on the given PDF-point `regionsPt` cropped from `surface`,
- * with pixel-hash caching so repeated logos/stamps across pages are read only once (P0-1).
+ * with pixel-hash caching so repeated logos/stamps across pages are read only once.
  * Returned word boxes are already translated into full-page pixel coordinates of `surface`.
  */
 export async function orchestrateRegionOcr(

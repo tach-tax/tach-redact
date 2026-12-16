@@ -17,6 +17,18 @@ export const EXPECTED_NER_MODEL_Q4_SHA256 =
 export const EXPECTED_NER_TOKENIZER_SHA256 =
   '34db0a1703b637fb1be0fd0a16496d73a0ef728fb37f35bbcfa4936a8f331fe1';
 
+/** Pinned SHA-256 digests of tesseract.js-core@7.0.0 SIMD LSTM WASM binary. */
+export const EXPECTED_TESSERACT_WASM_SHA256 =
+  '34e8d50cac216427d86bf397d610fdd9f49492539bbcdfbfccc4eda20c810bea';
+
+/** Pinned SHA-256 digests of onnxruntime-web@1.31.1 WASM binaries. */
+export const EXPECTED_ORT_WASM_SHA256S: ReadonlySet<string> = new Set([
+  '4b884c203b0fa48d057be3332c65513ff85aa3c5bddd6946acc0fab7ecda001d', // ort-wasm-simd-threaded.wasm
+  '5ab8361783822d02a57d1e97cf2514bceb451a628f2b29ae0d7b6e618201ff8f', // ort-wasm-simd-threaded.jsep.wasm
+  'b89a3efceeb6df2ba29a66fef59f48fd7b7c22a62af54c3cfe05e63863a07fd5', // ort-wasm-simd-threaded.jspi.wasm
+  'ca319e9539cd0f1e291cf56074760121eaf39650f5dbf84b6e52c07f4b2944ec', // ort-wasm-simd-threaded.asyncify.wasm
+]);
+
 const TAX_OCR_KEYWORDS = new Set<string>([
   'form', 'w-2', 'w2', '1099', '1099-b', '1099-div', '1099-int', '1099-nec', '1099-sa', '5498-sa',
   '1040', 'ssn', 'tin', 'ein', 'wages', 'tax', 'box', 'recipient', 'employee', 'employer',
@@ -126,7 +138,7 @@ export function scoreOcrWords(
 
 /**
  * Merges a supplemental PSM 11 (sparse text) OCR pass into a primary PSM 3 (auto layout) pass
- * via the hardened P1-4 sanitizer & area-coverage merger in `ocrText.ts`.
+ * via the hardened sanitizer & area-coverage merger in `ocrText.ts`.
  */
 export function mergeSparseOcrWords(
   primaryWords: readonly OcrWordBox[],

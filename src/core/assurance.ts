@@ -4,6 +4,8 @@ import type {
   AssuranceReasonCode,
   AssuranceVerdict,
   PageCoverage,
+  PageFormInstance,
+  PublicRedactionBox,
   RedactionCategory,
   RedactionReport,
   SelfAuditResult,
@@ -17,7 +19,7 @@ export interface FormIdentifierFloor {
 }
 
 /**
- * Expected minimum identifier floors for recognized U.S. tax form types (P0-3 / P0-4).
+ * Expected minimum identifier floors for recognized U.S. tax form types.
  * An unmet floor adds EXPECTED_IDENTIFIER_MISSING -> review (never green on a missing SSN/name).
  */
 export const FORM_FLOORS: Readonly<Record<string, FormIdentifierFloor>> = {
@@ -43,9 +45,12 @@ export const LOW_OCR_CONFIDENCE_THRESHOLD = 55;
 
 export interface AssuranceInput {
   readonly formTypesDetected: readonly string[];
+  readonly formsByPage?: readonly PageFormInstance[];
+  readonly boxes?: readonly PublicRedactionBox[];
   readonly countsByCategory: Readonly<Record<RedactionCategory, number>>;
   readonly totalRedactions: number;
   readonly imageOnlyUnscannedPages: readonly number[];
+  readonly imageDecodeErrorPages?: readonly number[];
   readonly nerStatus?: 'loaded' | 'disabled' | 'unavailable';
   readonly rejectedProtectedCount?: number;
   readonly coverage?: readonly PageCoverage[];
@@ -68,8 +73,43 @@ function addReason(
   });
 }
 
-function checkFormFloors(input: AssuranceInput): string[] {
-  const missing: string[] = [];
+function checkFormFloors(input: AssuranceInput): { readonly messages: string[]; readonly pages: number[] } {
+  const messages: string[] = [];
+  const pagesSet = new Set<number>();
+
+  // Prefer per-page form-floor verification whenever per-page instances and boxes are available.
+  if (input.formsByPage !== undefined && input.formsByPage.length > 0 && input.boxes !== undefined) {
+    const countsByPage = new Map<number, { tin: number; name: number; addr: number }>();
+    for (const box of input.boxes) {
+      const cur = countsByPage.get(box.page) ?? { tin: 0, name: 0, addr: 0 };
+      if (box.category === 'SSN' || box.category === 'ITIN') cur.tin += 1;
+      else if (box.category === 'NAME') cur.name += 1;
+      else if (box.category === 'STREET_ADDRESS') cur.addr += 1;
+      countsByPage.set(box.page, cur);
+    }
+
+    for (const inst of input.formsByPage) {
+      if (inst.isContinuation === true) continue;
+      const pageCounts = countsByPage.get(inst.pageIndex) ?? { tin: 0, name: 0, addr: 0 };
+      for (const formType of inst.formTypes) {
+        const floor = FORM_FLOORS[formType];
+        if (floor === undefined) continue;
+        const missingForForm: string[] = [];
+        const minTins = formType === '1040' && inst.minTins !== undefined ? inst.minTins : 1;
+        if (floor.requireTin && pageCounts.tin < minTins) {
+          missingForForm.push(minTins > 1 ? `SSN/ITIN (expected >= ${minTins})` : 'SSN/ITIN');
+        }
+        if (floor.requireName && pageCounts.name < 1) missingForForm.push('NAME');
+        if (floor.requireStreetAddress && pageCounts.addr < 1) missingForForm.push('STREET_ADDRESS');
+        if (missingForForm.length > 0) {
+          messages.push(`${formType} (page ${inst.pageIndex + 1}) missing ${missingForForm.join(', ')}`);
+          pagesSet.add(inst.pageIndex);
+        }
+      }
+    }
+    return { messages, pages: [...pagesSet].sort((a, b) => a - b) };
+  }
+
   const tinCount = (input.countsByCategory.SSN ?? 0) + (input.countsByCategory.ITIN ?? 0);
   const nameCount = input.countsByCategory.NAME ?? 0;
   const addrCount = input.countsByCategory.STREET_ADDRESS ?? 0;
@@ -82,14 +122,14 @@ function checkFormFloors(input: AssuranceInput): string[] {
     if (floor.requireName && nameCount < 1) missingForForm.push('NAME');
     if (floor.requireStreetAddress && addrCount < 1) missingForForm.push('STREET_ADDRESS');
     if (missingForForm.length > 0) {
-      missing.push(`${formType} missing ${missingForForm.join(', ')}`);
+      messages.push(`${formType} missing ${missingForForm.join(', ')}`);
     }
   }
-  return missing;
+  return { messages, pages: [] };
 }
 
 /**
- * Single canonical owner of the redaction assurance verdict (P0-4).
+ * Single canonical owner of the redaction assurance verdict.
  * Both the browser UI and Node CLI render this exact verdict and exit/gate strictly from it.
  * Green (`verified`) means every check that could have failed ran and passed.
  */
@@ -132,6 +172,16 @@ export function computeAssurance(report: AssuranceInput | RedactionReport): Assu
     );
   }
 
+  if ('imageDecodeErrorPages' in report && report.imageDecodeErrorPages !== undefined && report.imageDecodeErrorPages.length > 0) {
+    addReason(
+      reasons,
+      'IMAGE_DECODE_FAILED',
+      'blocked',
+      `${report.imageDecodeErrorPages.length} page(s) contain image streams (e.g. CCITT/JBIG2/JPEG2000) that failed to decode.`,
+      report.imageDecodeErrorPages,
+    );
+  }
+
   if (!audit.visualBarsVerified || audit.barStraddleClean === false) {
     addReason(
       reasons,
@@ -152,12 +202,13 @@ export function computeAssurance(report: AssuranceInput | RedactionReport): Assu
   }
 
   const missingFloors = checkFormFloors(report);
-  if (missingFloors.length > 0) {
+  if (missingFloors.messages.length > 0) {
     addReason(
       reasons,
       'EXPECTED_IDENTIFIER_MISSING',
       'review',
-      `Detected tax form is missing expected identifier(s): ${missingFloors.join('; ')}.`,
+      `Detected tax form is missing expected identifier(s): ${missingFloors.messages.join('; ')}.`,
+      missingFloors.pages,
     );
   }
 
@@ -237,6 +288,25 @@ export function computeAssurance(report: AssuranceInput | RedactionReport): Assu
     );
   }
 
+  const expectedProt = audit.protectedTokensExpected;
+  if (expectedProt !== undefined && audit.protectedTokensPreserved < expectedProt) {
+    addReason(
+      reasons,
+      'PROTECTED_TOKEN_DROPPED',
+      'review',
+      `${expectedProt - audit.protectedTokensPreserved} protected tax token(s) were unexpectedly dropped from the output.`,
+    );
+  }
+
+  if ((audit.residualSuspiciousCount ?? 0) > 0) {
+    addReason(
+      reasons,
+      'UNVERIFIED_RESIDUAL_CONTENT',
+      'review',
+      `Independent residual scan found ${audit.residualSuspiciousCount} unprotected digit run(s) or populated identity field(s) requiring visual review.`,
+    );
+  }
+
   if ('hasXfa' in report && report.hasXfa === true) {
     addReason(
       reasons,
@@ -247,9 +317,9 @@ export function computeAssurance(report: AssuranceInput | RedactionReport): Assu
   }
 
   let level: AssuranceLevel = 'verified';
-  if (reasons.some((r) => r.severity === 'blocked')) {
+  if (reasons.some((r) => r.severity === 'blocked') || audit.verdict === 'fail') {
     level = 'blocked';
-  } else if (reasons.length > 0) {
+  } else if (reasons.length > 0 || audit.verdict !== 'pass' || !audit.passed) {
     level = 'review';
   }
 
@@ -258,7 +328,7 @@ export function computeAssurance(report: AssuranceInput | RedactionReport): Assu
 
 /**
  * Generates a privacy-safe default output filename (`redacted-N.pdf`) so taxpayer names
- * in input filenames (e.g. `JORDAN_SMITH_W2.pdf`) never leak into downloaded outputs (P1-8).
+ * in input filenames (e.g. `JORDAN_SMITH_W2.pdf`) never leak into downloaded outputs.
  * When `preserveName` is explicitly requested, strips any token matching a redacted value.
  */
 export function buildSafeOutputFilename(

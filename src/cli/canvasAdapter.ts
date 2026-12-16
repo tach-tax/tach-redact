@@ -10,8 +10,8 @@ interface NapiCanvasLike {
   readonly width: number;
   readonly height: number;
   getContext(type: '2d'): NapiCtx2DLike;
-  toBuffer(mime: 'image/jpeg', quality?: number): Buffer;
-  toBuffer(mime: 'image/png'): Buffer;
+  toBuffer(mime: 'image/jpeg', quality?: number): Uint8Array;
+  toBuffer(mime: 'image/png'): Uint8Array;
 }
 
 interface NapiCtx2DLike {
@@ -41,7 +41,7 @@ interface NapiCtx2DLike {
 
 interface NapiCanvasModule {
   createCanvas(width: number, height: number): NapiCanvasLike;
-  loadImage(source: Buffer | Uint8Array): Promise<{ readonly width: number; readonly height: number }>;
+  loadImage(source: Uint8Array): Promise<{ readonly width: number; readonly height: number }>;
 }
 
 let cachedCanvasMod: NapiCanvasModule | null = null;
@@ -57,9 +57,9 @@ export async function loadNodeCanvasModule(): Promise<NapiCanvasModule> {
     const mod = raw as NapiCanvasModule;
     cachedCanvasMod = mod;
     return mod;
-  } catch (err) {
+  } catch {
     throw new Error(
-      `The Node CLI requires optional peer dependency "@napi-rs/canvas". Install it with "npm install @napi-rs/canvas" (${err instanceof Error ? err.message : String(err)}).`,
+      'The Node CLI requires optional peer dependency "@napi-rs/canvas". Install it with "npm install @napi-rs/canvas".',
     );
   }
 }

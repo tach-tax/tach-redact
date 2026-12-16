@@ -1,9 +1,11 @@
+import './ortEnv.ts';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { EXPECTED_NER_MODEL_Q4_SHA256, EXPECTED_NER_TOKENIZER_SHA256 } from '../core/tesseractTsv.ts';
 import type { OnnxNerAdapter, OnnxNerInput, OnnxNerOutput } from '../core/types.ts';
+import { enforceOrtTelemetryDisabled } from './ortEnv.ts';
 
 const MODEL_REL_CANDIDATES: readonly string[] = [
   'onnx/model_q4.onnx',
@@ -64,6 +66,7 @@ interface OrtSessionLike {
 }
 
 interface OrtModuleLike {
+  readonly env?: Record<string, unknown>;
   readonly Tensor: new (type: string, data: BigInt64Array, dims: readonly number[]) => unknown;
   readonly InferenceSession: {
     create(path: string, options: { readonly executionProviders: readonly string[] }): Promise<OrtSessionLike>;
@@ -84,6 +87,7 @@ export class NodeOnnxNerAdapter implements OnnxNerAdapter {
   public static async load(modelPath: string, tokenizerPath: string): Promise<NodeOnnxNerAdapter> {
     verifyFileSha256(modelPath, EXPECTED_NER_MODEL_Q4_SHA256, 'ONNX NER model');
     verifyFileSha256(tokenizerPath, EXPECTED_NER_TOKENIZER_SHA256, 'ONNX NER tokenizer');
+    enforceOrtTelemetryDisabled();
 
     let ort: OrtModuleLike;
     try {
@@ -93,9 +97,12 @@ export class NodeOnnxNerAdapter implements OnnxNerAdapter {
       }
       // Runtime check above guarantees Tensor and InferenceSession exist on the loaded peer module.
       ort = raw as OrtModuleLike;
-    } catch (err) {
+      if (ort.env !== undefined && typeof ort.env === 'object' && 'telemetry' in ort.env) {
+        ort.env['telemetry'] = false;
+      }
+    } catch {
       throw new Error(
-        `Local ONNX NER requires optional peer dependency "onnxruntime-node". Install it with "npm install onnxruntime-node" or pass "--no-ner" (${err instanceof Error ? err.message : String(err)}).`,
+        'Local ONNX NER requires optional peer dependency "onnxruntime-node". Install it with "npm install onnxruntime-node" or pass "--no-ner".',
       );
     }
 

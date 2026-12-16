@@ -7,11 +7,13 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -19,6 +21,8 @@ jobs:
           node-version: 22.23.4
           registry-url: https://registry.npmjs.org
           cache: npm
+      - name: Upgrade npm CLI for OIDC trusted publishing (>= 11.5.1)
+        run: npm install -g "npm@>=11.5.1 <12"
       - name: Verify git tag matches package.json version
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
@@ -46,50 +50,16 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
-      - name: Pre-publish clean-room .bin/tach-redact smoke (digital + OCR scan)
-        run: |
-          TARBALL=$(npm pack --silent)
-          TMPDIR=$(mktemp -d)
-          cd "$TMPDIR"
-          npm init -y >/dev/null
-          npm install --no-audit --no-fund --omit=peer "$GITHUB_WORKSPACE/$TARBALL"
-          npx --no-install tach-redact --help | grep -q "Usage:"
-          npm install --no-audit --no-fund @napi-rs/canvas@1.2.1
-          node --input-type=module -e '
-            import fs from "node:fs";
-            import { createCanvas } from "@napi-rs/canvas";
-            import { PDFDocument, StandardFonts } from "pdf-lib";
-            const w2 = await PDFDocument.create();
-            const p1 = w2.addPage([612, 792]);
-            const f = await w2.embedFont(StandardFonts.Helvetica);
-            p1.drawText("Form W-2 Wage and Tax Statement 2025", { x: 40, y: 740, size: 12, font: f });
-            p1.drawText("Employee Name: Alex Example", { x: 40, y: 700, size: 10, font: f });
-            p1.drawText("Employee SSN: 900-00-1234", { x: 40, y: 680, size: 10, font: f });
-            p1.drawText("Box 1 Wages: $125,000.00", { x: 40, y: 650, size: 10, font: f });
-            fs.writeFileSync("digital.pdf", await w2.save());
-            const c = createCanvas(1700, 2200);
-            const ctx = c.getContext("2d");
-            ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, 1700, 2200);
-            ctx.fillStyle = "#000000"; ctx.font = "bold 40px sans-serif";
-            ctx.fillText("Form W-2 Wage and Tax Statement 2025", 100, 200);
-            ctx.font = "34px sans-serif";
-            ctx.fillText("Employee SSN: 900-00-5678", 100, 320);
-            const scan = await PDFDocument.create();
-            const sp = scan.addPage([612, 792]);
-            const img = await scan.embedPng(c.toBuffer("image/png"));
-            sp.drawImage(img, { x: 0, y: 0, width: 612, height: 792 });
-            fs.writeFileSync("scan.pdf", await scan.save());
-          '
-          npx --no-install tach-redact digital.pdf --out digital.redacted.pdf --text-out digital.txt --ocr never --report-json > digital.json
-          node -e '
-            const r = JSON.parse(require("fs").readFileSync("digital.json", "utf8"));
-            if (!r.report.selfAudit.passed || r.report.countsByCategory.SSN < 1 || r.report.countsByCategory.NAME < 1) throw new Error("digital smoke failed");
-          '
-          npx --no-install tach-redact scan.pdf --out scan.redacted.pdf --text-out scan.txt --no-ner --report-json > scan.json
-          node -e '
-            const r = JSON.parse(require("fs").readFileSync("scan.json", "utf8"));
-            if (!r.report.selfAudit.passed || !r.report.ocrPages.includes(0) || r.report.countsByCategory.SSN < 1) throw new Error("scan smoke failed");
-          '
-      - run: npm publish --provenance --access public
+      - name: Pre-publish clean-room tarball CLI & strict TS consumer smoke
+        run: node scripts/smoke-tarball.mjs
+      - name: Publish @tach-tax/redact to npm
+        run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "@tach-tax/redact $GITHUB_REF_NAME" \
+            --generate-notes

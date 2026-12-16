@@ -9,6 +9,8 @@ export interface InitWorkerRequest {
   readonly nerTokenizerJson?: string;
   readonly tesseractWasmBytes?: ArrayBuffer;
   readonly tesseractLangBytes?: ArrayBuffer;
+  /** Optional preloaded pdf.js wasm assets (e.g. jbig2.wasm, openjpeg.wasm, qcms_bg.wasm) keyed by filename. */
+  readonly pdfjsWasmAssets?: Readonly<Record<string, ArrayBuffer>>;
 }
 
 export interface RedactPdfRequest {
@@ -20,6 +22,7 @@ export interface RedactPdfRequest {
   readonly enableNer: boolean;
   readonly ocrMode?: OcrMode;
   readonly verifyOutputPixels?: boolean;
+  readonly allowUnverified?: boolean;
 }
 
 export interface RenderPageRequest {
@@ -61,6 +64,13 @@ export interface RedactPdfResponse {
   readonly afterPreviewPngs: readonly ArrayBuffer[];
 }
 
+export interface BlockedWorkerResponse {
+  readonly type: 'blocked';
+  readonly jobId: string;
+  readonly report: RedactionReport;
+  readonly beforePreviewPngs: readonly ArrayBuffer[];
+}
+
 export interface RenderPageResponse {
   readonly type: 'page_preview';
   readonly jobId: string;
@@ -79,5 +89,6 @@ export type WorkerResponse =
   | InitWorkerResponse
   | ProgressWorkerResponse
   | RedactPdfResponse
+  | BlockedWorkerResponse
   | RenderPageResponse
   | ErrorWorkerResponse;

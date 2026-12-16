@@ -32,12 +32,16 @@ function isUntrustedToken(t: PageToken): boolean {
   return t.untrusted === true || hasUntrustedChars(t.str);
 }
 
+function isNonVisibleTextToken(t: PageToken): boolean {
+  return t.invisibleText === true || t.occludedByLaterPaint === true;
+}
+
 function pageHasUntrustedTokens(page: PageData): boolean {
   return page.tokens.some(isUntrustedToken);
 }
 
 /**
- * Positive-only pre-signal check (P0-1 / P0-2): never the sole reason OCR is skipped.
+ * Positive-only pre-signal check: never the sole reason OCR is skipped.
  * The pixel-first ink detector (`findUnexplainedGlyphClusters`) runs on every page with a canvas
  * surface unless `mode === 'never'` and catches partial outlined blocks, stroked/clip text,
  * Type 3 fonts, 1/3-page scans, and Form XObjects.
@@ -112,7 +116,7 @@ function mergeVisibleAndOcrTokens(
   const keptText: { readonly tok: PageToken; readonly box: BBox; readonly norm: string }[] = [];
   const keptAnnot: { readonly tok: PageToken; readonly box: BBox; readonly norm: string }[] = [];
   for (const t of existingTokens) {
-    if (isUntrustedToken(t)) continue;
+    if (isUntrustedToken(t) || isNonVisibleTextToken(t)) continue;
     const entry = { tok: t, box: bboxFromToken(t), norm: normAlphaNum(t.str) };
     if (t.provenance === 'annot') keptAnnot.push(entry);
     else keptText.push(entry);
@@ -248,7 +252,7 @@ function ocrWordsToPageTokens(
 }
 
 /**
- * Pixel-first OCR enrichment (P0-1, P0-2, P1-4, P1-7):
+ * Pixel-first OCR enrichment:
  *  - Renders each page at 144 DPI to locate unexplained glyph clusters, 2D barcodes, and handwriting
  *  - Only trusted `'text'` provenance tokens explain ink (`'annot'` and `untrusted` tokens do not)
  *  - Routes unexplained glyph clusters, untrusted tokens, and appearance-bearing widgets to OCR
@@ -276,8 +280,13 @@ export async function enrichPagesWithOcr(
   const regionHashCache = new Map<string, readonly OcrWordBox[]>();
 
   for (const page of pages) {
+    if (page.hasImageDecodeError === true) {
+      warnings.push(
+        `Page ${page.pageIndex + 1} contains an image that pdf.js could not decode (ensure wasmUrl/decoders are configured and image streams are valid).`,
+      );
+    }
     const trustedTextTokens = page.tokens.filter(
-      (t) => (t.provenance ?? 'text') === 'text' && !isUntrustedToken(t),
+      (t) => (t.provenance ?? 'text') === 'text' && !isUntrustedToken(t) && !isNonVisibleTextToken(t),
     );
     const untrustedTokens = page.tokens.filter(isUntrustedToken);
     const annotTokens = page.tokens.filter((t) => t.provenance === 'annot');
@@ -320,7 +329,7 @@ export async function enrichPagesWithOcr(
         barcodeBoxes = ink.barcodeBoxes;
         handwritingRegions = ink.handwritingRegions;
       } else {
-        // Q-11: Never silently skip pixel-first ink inspection when a CanvasSurface omits readLuma().
+        // Never silently skip pixel-first ink inspection when a CanvasSurface omits readLuma().
         lumaUnavailable = true;
       }
     }
@@ -521,9 +530,15 @@ export async function enrichPagesWithOcr(
 
     if (ocrFailedOrBlank) {
       imageOnlyUnscannedPages.push(page.pageIndex);
-      warnings.push(
-        `Page ${page.pageIndex + 1} OCR produced ${recognized.words.length} word(s) (mean confidence ${converted.meanConf.toFixed(0)}%); manual review required.`,
-      );
+      if (page.hasImageDecodeError === true) {
+        warnings.push(
+          `Page ${page.pageIndex + 1} failed image decoding in pdf.js, so OCR could not read the page image.`,
+        );
+      } else {
+        warnings.push(
+          `Page ${page.pageIndex + 1} OCR produced ${recognized.words.length} word(s) (mean confidence ${converted.meanConf.toFixed(0)}%); manual review required.`,
+        );
+      }
     }
 
     // Map all raster-space ink regions once into upright coordinates before comparing against OCR tokens or storing on PageData.

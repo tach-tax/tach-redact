@@ -10,12 +10,12 @@ Thank you for helping improve `@tach-tax/redact`.
 ## Dependency & License Policy
 
 - `@tach-tax/redact` is licensed under **Apache-2.0**.
-- Only **Apache-2.0**, **MIT**, **BSD**, or **ISC** dependencies are accepted. Copyleft (GPL/AGPL) and non-commercial (CC-BY-NC) dependencies or model weights are not permitted.
+- Only permissive licenses (**Apache-2.0**, **MIT**, **BSD-2-Clause**, **BSD-3-Clause**, **0BSD**, **ISC**, or **Zlib**) are accepted. Copyleft (GPL/AGPL) and non-commercial (CC-BY-NC) dependencies or model weights are not permitted.
 - Keep `src/core/` and `src/browser/` strictly runtime-neutral (zero Node built-ins and zero native Node addons such as `onnxruntime-node` or `@napi-rs/canvas`). The boundary test (`test/boundary.test.ts`) enforces this automatically.
 
 ## Development Workflow
 
-Requires Node.js `>= 22.23.4`.
+Requires Node.js `>= 22.14.0`.
 
 ```bash
 npm ci

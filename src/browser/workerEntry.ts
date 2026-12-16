@@ -4,6 +4,13 @@
 // Bundle PDF.js worker module inside this dedicated worker so pdfjs runs in-thread with zero fetches.
 import * as pdfjsWorkerModule from 'pdfjs-dist/build/pdf.worker.min.mjs';
 import { redactPdf } from '../core/pipeline.ts';
+import {
+  EXPECTED_ENG_TRAINEDDATA_SHA256,
+  EXPECTED_NER_MODEL_Q4_SHA256,
+  EXPECTED_NER_TOKENIZER_SHA256,
+  EXPECTED_ORT_WASM_SHA256S,
+  EXPECTED_TESSERACT_WASM_SHA256,
+} from '../core/tesseractTsv.ts';
 import type {
   DisposeJobRequest,
   InitWorkerRequest,
@@ -70,6 +77,29 @@ async function renderSinglePreview(pdfBytes: Uint8Array, pageIndex: number): Pro
   return toOwnedArrayBuffer(pngBytes);
 }
 
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  if (typeof globalThis.crypto?.subtle?.digest !== 'function') {
+    throw new Error('Web Crypto SHA-256 verification is unavailable in this worker environment.');
+  }
+  const copy = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(copy).set(bytes);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', copy);
+  const out = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < out.length; i += 1) {
+    hex += out[i]!.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+async function verifyAssetDigest(bytes: Uint8Array, expected: string | ReadonlySet<string>, label: string): Promise<void> {
+  const actual = await sha256Hex(bytes);
+  const ok = typeof expected === 'string' ? actual === expected : expected.has(actual);
+  if (!ok) {
+    throw new Error(`SHA-256 integrity mismatch for ${label}: received digest ${actual}.`);
+  }
+}
+
 async function handleInit(req: InitWorkerRequest): Promise<void> {
   if (nerAdapter !== null) {
     await nerAdapter.dispose();
@@ -80,14 +110,32 @@ async function handleInit(req: InitWorkerRequest): Promise<void> {
     ocrAdapter = null;
   }
 
+  if (req.pdfjsWasmAssets !== undefined) {
+    const map = new Map<string, Uint8Array>();
+    for (const [name, buf] of Object.entries(req.pdfjsWasmAssets)) {
+      map.set(name, new Uint8Array(buf));
+    }
+    pdfAdapter.setPreloadedWasmAssets(map);
+  } else {
+    pdfAdapter.setPreloadedWasmAssets(undefined);
+  }
+
   let nerWarning: string | undefined;
   if (req.nerModelBytes !== undefined && req.nerTokenizerJson !== undefined) {
     try {
-      const wasmBinary = req.ortWasmBytes !== undefined ? new Uint8Array(req.ortWasmBytes) : undefined;
+      if (req.ortWasmBytes === undefined || req.ortWasmBytes.byteLength === 0) {
+        throw new Error('Preloaded ortWasmBytes is required for zero-network browser NER initialization.');
+      }
+      const modelBytes = new Uint8Array(req.nerModelBytes);
+      const tokenizerBytes = new TextEncoder().encode(req.nerTokenizerJson);
+      const wasmBinary = new Uint8Array(req.ortWasmBytes);
+      await verifyAssetDigest(modelBytes, EXPECTED_NER_MODEL_Q4_SHA256, 'ONNX NER model');
+      await verifyAssetDigest(tokenizerBytes, EXPECTED_NER_TOKENIZER_SHA256, 'ONNX NER tokenizer');
+      await verifyAssetDigest(wasmBinary, EXPECTED_ORT_WASM_SHA256S, 'ONNX Runtime Web WASM');
       nerAdapter = await BrowserOnnxNerAdapter.loadFromBuffers({
-        modelBytes: new Uint8Array(req.nerModelBytes),
+        modelBytes,
         tokenizerJson: req.nerTokenizerJson,
-        ...(wasmBinary !== undefined ? { wasmBinary } : {}),
+        wasmBinary,
       });
     } catch (err) {
       nerWarning = `Local ONNX NER could not initialize: ${err instanceof Error ? err.message : String(err)}`;
@@ -99,10 +147,19 @@ async function handleInit(req: InitWorkerRequest): Promise<void> {
 
   let ocrWarning: string | undefined;
   if (req.tesseractWasmBytes !== undefined && req.tesseractLangBytes !== undefined) {
-    ocrAdapter = new BrowserTesseractOcrAdapter({
-      wasmBinary: new Uint8Array(req.tesseractWasmBytes),
-      langBytes: new Uint8Array(req.tesseractLangBytes),
-    });
+    try {
+      const wasmBinary = new Uint8Array(req.tesseractWasmBytes);
+      const langBytes = new Uint8Array(req.tesseractLangBytes);
+      await verifyAssetDigest(wasmBinary, EXPECTED_TESSERACT_WASM_SHA256, 'Tesseract WASM');
+      await verifyAssetDigest(langBytes, EXPECTED_ENG_TRAINEDDATA_SHA256, 'OCR eng.traineddata');
+      ocrAdapter = new BrowserTesseractOcrAdapter({
+        wasmBinary,
+        langBytes,
+      });
+    } catch (err) {
+      ocrWarning = `Local OCR assets failed integrity verification: ${err instanceof Error ? err.message : String(err)}`;
+      ocrAdapter = null;
+    }
   } else {
     ocrWarning = 'Local OCR assets were not supplied; scanned image-only pages cannot be OCR-redacted.';
   }
@@ -146,11 +203,30 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
       enableNer: req.enableNer,
       ocrMode: req.ocrMode ?? 'auto',
       verifyOutputPixels: req.verifyOutputPixels ?? true,
+      allowUnverified: req.allowUnverified ?? false,
       checkInk: true,
     },
   );
   postProgress(jobId, 'burn', 'Burned redacted pages cleanly...');
   postProgress(jobId, 'audit', `Completed self-audit (${result.report.assurance.level}).`);
+
+  // Fail-closed: withhold output PDF bytes and redacted text when assurance is blocked unless explicitly overridden.
+  if (result.report.assurance.level === 'blocked' && req.allowUnverified !== true) {
+    const beforePreviewPngs: ArrayBuffer[] = [];
+    if (result.report.pageCount > 0) {
+      beforePreviewPngs.push(await renderSinglePreview(sourceBytes, 0));
+    }
+    postWorkerMessage(
+      {
+        type: 'blocked',
+        jobId,
+        report: result.report,
+        beforePreviewPngs,
+      },
+      beforePreviewPngs,
+    );
+    return;
+  }
 
   // Store source & result buffers in worker memory so any page (1..N) can be rendered lazily on demand.
   storedJobs.set(jobId, {

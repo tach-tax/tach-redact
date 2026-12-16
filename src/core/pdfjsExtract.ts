@@ -1,18 +1,27 @@
 import {
+  analyzeOperatorListVisibility,
   computeRasterImageCoverage,
   computeVectorOutlinedGlyphStats,
   extractAnnotationItems,
   type PdfOpsLike,
 } from './annotations.ts';
 import {
+  bboxOverlapArea,
   splitRawTextItemsToWordTokens,
   type OrientedRunBasis,
   type RawTextItem,
 } from './geometry.ts';
 import type { PageData } from './types.ts';
 
+export interface PdfJsObjsLike {
+  has(name: string): boolean;
+  get(name: string): unknown;
+}
+
 export interface PdfJsPageLike {
   readonly rotate?: number;
+  readonly objs?: PdfJsObjsLike;
+  readonly commonObjs?: PdfJsObjsLike;
   getViewport(params: { readonly scale: number }): {
     readonly width: number;
     readonly height: number;
@@ -53,7 +62,7 @@ function isTextItem(item: unknown): item is {
 }
 
 /**
- * Per-token untrusted-character check (P0-2): flags U+FFFD replacement chars, Private Use Area
+ * Per-token untrusted-character check: flags U+FFFD replacement chars, Private Use Area
  * code points (0xE000..0xF8FF), or C0 control characters so even partial (<25%) font garbling
  * forces OCR on the affected boxes instead of trusting the text layer.
  */
@@ -73,7 +82,7 @@ export function hasUntrustedChars(str: string): boolean {
 
 /**
  * Computes exact 4-corner axis-aligned bounding box + oriented run basis for any text run
- * (0, 90, 180, 270, or arbitrary tilt) from viewport-transformed pdf.js item matrix (P1-1).
+ * (0, 90, 180, 270, or arbitrary tilt) from viewport-transformed pdf.js item matrix.
  */
 export function computeTextRunGeometry(
   tx: readonly number[],
@@ -141,9 +150,9 @@ export function computeTextRunGeometry(
 }
 
 /**
- * Single shared pdf.js extraction implementation for BOTH Node CLI and Browser Web Worker (P1-9).
+ * Single shared pdf.js extraction implementation for BOTH Node CLI and Browser Web Worker.
  * Eliminates browser/CLI extraction drift while attaching provenance, per-token untrusted flags,
- * 4-corner rotated run geometry, hidden-annotation filtering, and appearance rects (P0-2, P1-1, P1-2).
+ * 4-corner rotated run geometry, hidden-annotation filtering, and appearance rects.
  */
 export async function extractPagesWithPdfjs(
   pdfjs: PdfJsModuleLike,
@@ -165,9 +174,33 @@ export async function extractPagesWithPdfjs(
     for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
       const page = await pdf.getPage(pageNum);
       const viewport = page.getViewport({ scale: 1.0 });
+      // Linear viewport scale captures /UserUnit (1, 2, 0.5, ...) consistently across 0/90/180/270 rotations.
+      const vpScale = Math.hypot(viewport.transform[0] ?? 1, viewport.transform[1] ?? 0) || 1;
       const textContent = await page.getTextContent();
+      const opList = await page.getOperatorList();
+      const visAnalysis = analyzeOperatorListVisibility(
+        opList.fnArray,
+        opList.argsArray,
+        pdfjs.OPS,
+        viewport.transform,
+      );
+
+      // Check whether any painted image XObject failed to decode in pdf.js (worker sends null on decode failure).
+      let hasImageDecodeError = false;
+      for (const objId of visAnalysis.imageObjIds) {
+        if (page.objs !== undefined && page.objs.has(objId) && page.objs.get(objId) === null) {
+          hasImageDecodeError = true;
+          break;
+        }
+        if (page.commonObjs !== undefined && page.commonObjs.has(objId) && page.commonObjs.get(objId) === null) {
+          hasImageDecodeError = true;
+          break;
+        }
+      }
+
       const rawItems: RawTextItem[] = [];
       let rawCharCount = 0;
+      let textOpCursor = 0;
 
       for (const item of textContent.items) {
         if (!isTextItem(item)) continue;
@@ -176,8 +209,46 @@ export async function extractPagesWithPdfjs(
         rawCharCount += trimmed.replace(/\s+/g, '').length;
 
         const tx = pdfjs.Util.transform(viewport.transform, [...item.transform]);
-        const geom = computeTextRunGeometry(tx, item.width, item.height, item.str.length);
+        const geom = computeTextRunGeometry(tx, item.width * vpScale, item.height * vpScale, item.str.length);
         const untrusted = hasUntrustedChars(item.str);
+
+        // Match this textContent item to its corresponding operator-list paint record (in paint order)
+        let invisibleText = false;
+        let occludedByLaterPaint = false;
+        let matchedOpIndex = -1;
+        const normItem = trimmed.replace(/\s+/g, '');
+        for (let ci = textOpCursor; ci < Math.min(visAnalysis.textOps.length, textOpCursor + 24); ci += 1) {
+          const opRec = visAnalysis.textOps[ci]!;
+          const normOp = opRec.text.replace(/\s+/g, '');
+          const posClose =
+            Math.abs(opRec.originX - geom.runBasis.originX) <= Math.max(24, geom.w + 12) &&
+            Math.abs(opRec.originY - geom.runBasis.originY) <= Math.max(18, geom.h + 12);
+          const textMatches =
+            normOp === normItem ||
+            (normOp.length >= 2 && normItem.includes(normOp)) ||
+            (normItem.length >= 2 && normOp.includes(normItem));
+          if (textMatches && posClose) {
+            invisibleText = opRec.invisible;
+            matchedOpIndex = opRec.opIndex;
+            textOpCursor = ci + 1;
+            break;
+          }
+        }
+
+        // If a later opaque raster image covers >= 40% of this text item's box, it is occluded in pixels.
+        if (matchedOpIndex >= 0 && visAnalysis.opaqueImagePaints.length > 0) {
+          const itemBox = { x: geom.x, y: geom.y, w: geom.w, h: geom.h };
+          const itemArea = Math.max(1, itemBox.w * itemBox.h);
+          for (const imgPaint of visAnalysis.opaqueImagePaints) {
+            if (imgPaint.opIndex > matchedOpIndex) {
+              const cov = bboxOverlapArea(itemBox, imgPaint.bbox) / itemArea;
+              if (cov >= 0.4) {
+                occludedByLaterPaint = true;
+                break;
+              }
+            }
+          }
+        }
 
         rawItems.push({
           str: item.str,
@@ -188,6 +259,8 @@ export async function extractPagesWithPdfjs(
           fontSize: geom.fontSize,
           provenance: 'text',
           ...(untrusted ? { untrusted: true } : {}),
+          ...(invisibleText ? { invisibleText: true } : {}),
+          ...(occludedByLaterPaint ? { occludedByLaterPaint: true } : {}),
           ...(geom.angleDeg !== 0 ? { angleDeg: geom.angleDeg } : {}),
           runBasis: geom.runBasis,
         });
@@ -200,7 +273,6 @@ export async function extractPagesWithPdfjs(
         rawCharCount += ai.str.replace(/\s+/g, '').length;
       }
 
-      const opList = await page.getOperatorList();
       const rasterInfo = computeRasterImageCoverage(
         opList.fnArray,
         opList.argsArray,
@@ -210,7 +282,13 @@ export async function extractPagesWithPdfjs(
       );
 
       const tokens = splitRawTextItemsToWordTokens(rawItems, pageNum - 1);
-      const trustedTextBoxes = tokens.filter((t) => t.provenance === 'text' && t.untrusted !== true);
+      const trustedTextBoxes = tokens.filter(
+        (t) =>
+          t.provenance === 'text' &&
+          t.untrusted !== true &&
+          t.invisibleText !== true &&
+          t.occludedByLaterPaint !== true,
+      );
       const vectorInfo = computeVectorOutlinedGlyphStats(
         opList.fnArray,
         opList.argsArray,
@@ -232,6 +310,7 @@ export async function extractPagesWithPdfjs(
         hasOpaqueAnnotations: annotExtracted.hasOpaqueAnnotations,
         hasVectorOutlinedText: vectorInfo.hasVectorOutlinedText,
         hasUnparseableOps: vectorInfo.hasUnparseableOps,
+        ...(hasImageDecodeError ? { hasImageDecodeError: true } : {}),
         ...(hasXfa ? { hasXfa: true } : {}),
         ...(annotExtracted.appearanceRects.length > 0 ? { appearanceRects: annotExtracted.appearanceRects } : {}),
         ...(annotExtracted.emptyAppearanceRects.length > 0 ? { emptyAppearanceRects: annotExtracted.emptyAppearanceRects } : {}),

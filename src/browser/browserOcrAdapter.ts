@@ -20,7 +20,7 @@ function isTesseractCoreInstance(val: unknown): val is TesseractCoreInstance {
 
 /**
  * In-thread browser/WebWorker Tesseract LSTM OCR adapter using tesseract.js-core WASM directly.
- * Delegates rotation + sparse-pass orchestration to shared `core/ocrOrchestrate.ts` (P1-9).
+ * Delegates rotation + sparse-pass orchestration to shared `core/ocrOrchestrate.ts`.
  */
 export class BrowserTesseractOcrAdapter implements OcrAdapter {
   private readonly options: BrowserTesseractOcrOptions;

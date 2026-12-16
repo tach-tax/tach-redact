@@ -8,7 +8,7 @@ export interface PdfViewportLike {
 export interface ExtractedAnnotations {
   readonly items: readonly RawTextItem[];
   readonly hasOpaqueAnnotations: boolean;
-  /** Visible Widget / FreeText rects with hasAppearance === true (P0-2). */
+  /** Visible Widget / FreeText rects with hasAppearance === true. */
   readonly appearanceRects: readonly BBox[];
   /** Visible appearance-bearing widgets whose /V is empty (unexplained ink even without /V). */
   readonly emptyAppearanceRects: readonly BBox[];
@@ -25,7 +25,7 @@ const OPAQUE_ANNOTATION_SUBTYPES = new Set<string>([
   'Redact',
 ]);
 
-/** Non-rendered comment/popup annotation subtypes whose /Contents must never leak into output text (P1-2). */
+/** Non-rendered comment/popup annotation subtypes whose /Contents must never leak into output text. */
 const NON_RENDERED_COMMENT_SUBTYPES = new Set<string>([
   'Text',
   'Popup',
@@ -87,11 +87,11 @@ function isHiddenOrNoViewAnnotation(annot: Record<string, unknown>): boolean {
 /**
  * Extracts visible text and full widget bounding boxes from PDF AcroForm widget fields and annotations
  * (`page.getAnnotations({ intent: 'display' })`).
- *  - Drops hidden / NoView annotations and non-rendered sticky-note/popup contents (P1-2).
+ *  - Drops hidden / NoView annotations and non-rendered sticky-note/popup contents.
  *  - Never ingests invisible author metadata (`titleObj` / `/T`) into output text.
- *  - Tags every extracted token with `provenance: 'annot'` so it never explains pixels on its own (P0-2).
+ *  - Tags every extracted token with `provenance: 'annot'` so it never explains pixels on its own.
  *  - Records every visible `hasAppearance === true` Widget/FreeText rect in `appearanceRects` so OCR
- *    verifies rendered appearance streams even when `/V` is empty or disagrees with `/AP` (P0-2).
+ *    verifies rendered appearance streams even when `/V` is empty or disagrees with `/AP`.
  */
 export function extractAnnotationItems(
   annotations: readonly unknown[],
@@ -106,14 +106,14 @@ export function extractAnnotationItems(
   for (const raw of annotations) {
     if (typeof raw !== 'object' || raw === null) continue;
     const annot = raw as Record<string, unknown>;
-    // P1-2: Never ingest hidden or NoView annotations into tokens or output text.
+    // Never ingest hidden or NoView annotations into tokens or output text.
     if (isHiddenOrNoViewAnnotation(annot)) continue;
 
     const subtype = typeof annot['subtype'] === 'string' ? annot['subtype'] : '';
     const fieldType = typeof annot['fieldType'] === 'string' ? annot['fieldType'] : '';
     const hasAppearance = annot['hasAppearance'] === true;
 
-    // P1-2: Sticky-note comments, popups, and markup notes are not rendered as visible page text.
+    // Sticky-note comments, popups, and markup notes are not rendered as visible page text.
     if (NON_RENDERED_COMMENT_SUBTYPES.has(subtype)) continue;
 
     if (OPAQUE_ANNOTATION_SUBTYPES.has(subtype) || (subtype === 'Widget' && fieldType === 'Sig')) {
@@ -142,7 +142,7 @@ export function extractAnnotationItems(
     const h = Math.max(6, y2 - y1);
     const widgetRect: BBox = { x: x1, y: y1, w, h };
 
-    // P0-2: Every visible Widget or FreeText with an appearance stream is tracked for pixel/OCR verification.
+    // Every visible Widget or FreeText with an appearance stream is tracked for pixel/OCR verification.
     if (hasAppearance && (subtype === 'Widget' || subtype === 'FreeText')) {
       appearanceRects.push(widgetRect);
       if (subtype === 'Widget' && fieldType === 'Tx') {
@@ -223,6 +223,17 @@ export interface PdfOpsLike {
   readonly save: number;
   readonly restore: number;
   readonly transform: number;
+  readonly setGState?: number;
+  readonly beginText?: number;
+  readonly endText?: number;
+  readonly moveText?: number;
+  readonly setLeadingMoveText?: number;
+  readonly setTextMatrix?: number;
+  readonly nextLine?: number;
+  readonly setLeading?: number;
+  readonly setTextRenderingMode?: number;
+  readonly showText?: number;
+  readonly showSpacedText?: number;
   readonly paintImageXObject: number;
   readonly paintInlineImageXObject: number;
   readonly paintImageMaskXObject: number;
@@ -298,7 +309,7 @@ function toMatrix6(val: unknown): [number, number, number, number, number, numbe
 /**
  * Positive-only pre-signal estimating fraction of page area covered by raster images (0..1).
  * Tracks all 8 pdf.js image ops (including grouped & repeated image ops), sums tiled/strip image
- * areas (capped at 1.0), and tracks Form XObject / annotation matrices. Never used to skip pixel-level ink detection (P0-1).
+ * areas (capped at 1.0), and tracks Form XObject / annotation matrices. Never used to skip pixel-level ink detection.
  */
 export function computeRasterImageCoverage(
   fnArray: readonly number[],
@@ -373,7 +384,7 @@ export interface VectorOutlinedGlyphStats {
 /**
  * Positive-only pre-signal for vector-outlined text (filled, stroked, or clip-painted paths),
  * including Form XObject / annotation CTM tracking. Fails closed (`hasUnparseableOps: true`)
- * if pdf.js changes the `constructPath` argument layout (P0-1).
+ * if pdf.js changes the `constructPath` argument layout.
  */
 export function computeVectorOutlinedGlyphStats(
   fnArray: readonly number[],
@@ -563,4 +574,209 @@ export function computeVectorOutlinedGlyphStats(
     glyphSubpaths >= VECTOR_GLYPH_MIN_POLYGONAL_SUBPATHS;
 
   return { glyphSubpaths, curvedGlyphSubpaths, hasVectorOutlinedText, hasUnparseableOps };
+}
+
+export interface TextOpVisibilityRecord {
+  readonly opIndex: number;
+  readonly text: string;
+  readonly originX: number;
+  readonly originY: number;
+  readonly invisible: boolean;
+}
+
+export interface OpaqueImagePaintRecord {
+  readonly opIndex: number;
+  readonly bbox: BBox;
+}
+
+export interface OperatorVisibilityAnalysis {
+  readonly textOps: readonly TextOpVisibilityRecord[];
+  readonly opaqueImagePaints: readonly OpaqueImagePaintRecord[];
+  readonly imageObjIds: readonly string[];
+}
+
+function extractGlyphRunText(arg: unknown): string {
+  if (!Array.isArray(arg)) return '';
+  let out = '';
+  for (const elem of arg) {
+    if (typeof elem === 'object' && elem !== null) {
+      const rec = elem as Record<string, unknown>;
+      if (typeof rec['unicode'] === 'string') {
+        out += rec['unicode'];
+      } else if (typeof rec['fontChar'] === 'string') {
+        out += rec['fontChar'];
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Walks the pdf.js operator list in exact paint order to capture:
+ *  - Text rendering mode (Tr=3 / Tr=7 invisible) and fill/stroke alpha (ca=0 / CA=0) per showText op
+ *  - Viewport bounding boxes of opaque painted raster images and their paint order index
+ *  - Painted image XObject IDs so callers can check `page.objs` for silent decode failures (null entries)
+ */
+export function analyzeOperatorListVisibility(
+  fnArray: readonly number[],
+  argsArray: readonly unknown[],
+  ops: PdfOpsLike,
+  viewportTransform: readonly number[],
+): OperatorVisibilityAnalysis {
+  interface GState {
+    ctm: [number, number, number, number, number, number];
+    trMode: number;
+    fillAlpha: number;
+    strokeAlpha: number;
+  }
+
+  let state: GState = {
+    ctm: [1, 0, 0, 1, 0, 0],
+    trMode: 0,
+    fillAlpha: 1,
+    strokeAlpha: 1,
+  };
+  const stack: GState[] = [];
+  let textMatrix: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
+  let lineMatrix: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
+  let leading = 0;
+
+  const textOps: TextOpVisibilityRecord[] = [];
+  const opaqueImagePaints: OpaqueImagePaintRecord[] = [];
+  const imageObjIds: string[] = [];
+
+  for (let i = 0; i < fnArray.length; i += 1) {
+    const fn = fnArray[i];
+    if (fn === ops.save) {
+      stack.push({
+        ctm: [...state.ctm],
+        trMode: state.trMode,
+        fillAlpha: state.fillAlpha,
+        strokeAlpha: state.strokeAlpha,
+      });
+    } else if (fn === ops.restore || fn === ops.paintFormXObjectEnd || fn === ops.endAnnotation) {
+      const prev = stack.pop();
+      if (prev !== undefined) state = prev;
+    } else if (fn === ops.transform) {
+      const m = toMatrix6(argsArray[i]);
+      if (m !== null) state.ctm = mulMatrix(state.ctm, m);
+    } else if (fn === ops.paintFormXObjectBegin) {
+      stack.push({
+        ctm: [...state.ctm],
+        trMode: state.trMode,
+        fillAlpha: state.fillAlpha,
+        strokeAlpha: state.strokeAlpha,
+      });
+      const args = argsArray[i];
+      if (Array.isArray(args)) {
+        const m = toMatrix6(args[0]);
+        if (m !== null) state.ctm = mulMatrix(state.ctm, m);
+      }
+    } else if (fn === ops.beginAnnotation) {
+      stack.push({
+        ctm: [...state.ctm],
+        trMode: state.trMode,
+        fillAlpha: state.fillAlpha,
+        strokeAlpha: state.strokeAlpha,
+      });
+      const args = argsArray[i];
+      if (Array.isArray(args)) {
+        const m = toMatrix6(args[2]);
+        if (m !== null) state.ctm = mulMatrix(state.ctm, m);
+      }
+    } else if (ops.setTextRenderingMode !== undefined && fn === ops.setTextRenderingMode) {
+      const args = argsArray[i];
+      if (Array.isArray(args) && typeof args[0] === 'number') {
+        state.trMode = args[0];
+      }
+    } else if (ops.setGState !== undefined && fn === ops.setGState) {
+      const args = argsArray[i];
+      const entries = Array.isArray(args) ? args[0] : undefined;
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          if (!Array.isArray(entry) || entry.length < 2) continue;
+          const key = entry[0];
+          const val = entry[1];
+          if (key === 'ca' && typeof val === 'number') state.fillAlpha = val;
+          if (key === 'CA' && typeof val === 'number') state.strokeAlpha = val;
+        }
+      }
+    } else if (ops.beginText !== undefined && fn === ops.beginText) {
+      textMatrix = [1, 0, 0, 1, 0, 0];
+      lineMatrix = [1, 0, 0, 1, 0, 0];
+    } else if (ops.setTextMatrix !== undefined && fn === ops.setTextMatrix) {
+      const args = argsArray[i];
+      const m = Array.isArray(args) ? toMatrix6(args.length >= 6 ? args : args[0]) : toMatrix6(args);
+      if (m !== null) {
+        textMatrix = [...m];
+        lineMatrix = [...m];
+      }
+    } else if (ops.setLeading !== undefined && fn === ops.setLeading) {
+      const args = argsArray[i];
+      if (Array.isArray(args) && typeof args[0] === 'number') leading = args[0];
+    } else if (ops.moveText !== undefined && fn === ops.moveText) {
+      const args = argsArray[i];
+      if (Array.isArray(args) && typeof args[0] === 'number' && typeof args[1] === 'number') {
+        lineMatrix = mulMatrix(lineMatrix, [1, 0, 0, 1, args[0], args[1]]);
+        textMatrix = [...lineMatrix];
+      }
+    } else if (ops.setLeadingMoveText !== undefined && fn === ops.setLeadingMoveText) {
+      const args = argsArray[i];
+      if (Array.isArray(args) && typeof args[0] === 'number' && typeof args[1] === 'number') {
+        leading = -args[1];
+        lineMatrix = mulMatrix(lineMatrix, [1, 0, 0, 1, args[0], args[1]]);
+        textMatrix = [...lineMatrix];
+      }
+    } else if (ops.nextLine !== undefined && fn === ops.nextLine) {
+      lineMatrix = mulMatrix(lineMatrix, [1, 0, 0, 1, 0, -leading]);
+      textMatrix = [...lineMatrix];
+    } else if (
+      (ops.showText !== undefined && fn === ops.showText) ||
+      (ops.showSpacedText !== undefined && fn === ops.showSpacedText)
+    ) {
+      const args = argsArray[i];
+      const text = Array.isArray(args) ? extractGlyphRunText(args[0]) : '';
+      const trimmed = text.trim();
+      if (trimmed.length > 0) {
+        const fullM = mulMatrix(mulMatrix(viewportTransform, state.ctm), textMatrix);
+        const isStrokeOnly = state.trMode === 1 || state.trMode === 5;
+        const isInvisibleMode = state.trMode === 3 || state.trMode === 7;
+        const isTransparent = isStrokeOnly ? state.strokeAlpha <= 0.01 : state.fillAlpha <= 0.01;
+        textOps.push({
+          opIndex: i,
+          text: trimmed,
+          originX: fullM[4],
+          originY: fullM[5],
+          invisible: isInvisibleMode || isTransparent,
+        });
+      }
+    } else if (fn === ops.paintImageXObject || fn === ops.paintInlineImageXObject) {
+      if (fn === ops.paintImageXObject) {
+        const args = argsArray[i];
+        if (Array.isArray(args) && typeof args[0] === 'string') {
+          imageObjIds.push(args[0]);
+        }
+      }
+      if (state.fillAlpha > 0.5) {
+        const m = mulMatrix(viewportTransform, state.ctm);
+        const [a, b, c, d, e, f] = m;
+        const xs = [e, a + e, c + e, a + c + e];
+        const ys = [f, b + f, d + f, b + d + f];
+        const minX = Math.min(...xs);
+        const maxX = Math.max(...xs);
+        const minY = Math.min(...ys);
+        const maxY = Math.max(...ys);
+        const w = maxX - minX;
+        const h = maxY - minY;
+        if (w >= 2 && h >= 2) {
+          opaqueImagePaints.push({
+            opIndex: i,
+            bbox: { x: minX, y: minY, w, h },
+          });
+        }
+      }
+    }
+  }
+
+  return { textOps, opaqueImagePaints, imageObjIds };
 }

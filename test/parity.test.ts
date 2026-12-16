@@ -187,7 +187,7 @@ describe('P1-9 & Exit Criteria #1/#7: Node/Browser parity, shared inkMap constan
     expect(sampleInkRatioFromLuma({ data: luma, width: 2, height: 2 }, 0, 0, 2, 2)).toBe(0.5);
   });
 
-  it('Exit Criterion #7: pdf.js grouped image ops, Form XObject CTM matrices, and unparseable constructPath fail closed', () => {
+  it('pdf.js grouped image ops, Form XObject CTM matrices, and unparseable constructPath fail closed', () => {
     const ops: PdfOpsLike = {
       save: 10,
       restore: 11,
@@ -248,7 +248,7 @@ describe('P1-9 & Exit Criteria #1/#7: Node/Browser parity, shared inkMap constan
     expect(badVec.hasUnparseableOps).toBe(true);
   });
 
-  it('Exit Criterion #7: standard Helvetica font renders visible glyph ink with useSystemFonts + disableFontFace', async () => {
+  it('standard Helvetica font renders visible glyph ink with useSystemFonts + disableFontFace', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
     const font = await doc.embedFont(StandardFonts.Helvetica);

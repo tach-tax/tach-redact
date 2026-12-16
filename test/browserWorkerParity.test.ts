@@ -98,6 +98,8 @@ async function connectCdp(wsUrl: string): Promise<CdpClient> {
 }
 
 interface WorkerRunResult {
+  readonly responseType: 'result' | 'blocked';
+  readonly pdfByteLength: number;
   readonly report: RedactionReport;
   readonly redactedText: string;
   readonly beforePreviewBase64: string;
@@ -121,7 +123,7 @@ const HARNESS_HTML = `<!doctype html>
       readyResolve?.(msg);
       return;
     }
-    if (msg.type === 'result') {
+    if (msg.type === 'result' || msg.type === 'blocked') {
       const slot = pendingJobs.get(msg.jobId);
       if (slot) {
         pendingJobs.delete(msg.jobId);
@@ -178,6 +180,12 @@ const HARNESS_HTML = `<!doctype html>
     return await readyPromise;
   };
 
+  window.__initWorkerCustom = async function initWorkerCustom(payload) {
+    readyPromise = new Promise((res, rej) => { readyResolve = res; readyReject = rej; });
+    worker.postMessage({ type: 'init', ...payload });
+    return await readyPromise;
+  };
+
   window.__runWorkerRedact = async function runWorkerRedact(jobId, pdfB64, opts) {
     const pdfBuf = b64ToBuf(pdfB64);
     const p = new Promise((res, rej) => pendingJobs.set(jobId, { resolve: res, reject: rej }));
@@ -190,14 +198,17 @@ const HARNESS_HTML = `<!doctype html>
         enableNer: opts.enableNer ?? false,
         ocrMode: opts.ocrMode ?? 'auto',
         verifyOutputPixels: opts.verifyOutputPixels ?? true,
+        allowUnverified: opts.allowUnverified ?? false,
       },
       [pdfBuf],
     );
     const msg = await p;
     worker.postMessage({ type: 'dispose_job', jobId });
     return {
+      responseType: msg.type,
+      pdfByteLength: msg.pdfBytes ? msg.pdfBytes.byteLength : 0,
       report: msg.report,
-      redactedText: msg.redactedText,
+      redactedText: msg.redactedText ?? '',
       beforePreviewBase64: msg.beforePreviewPngs?.[0] ? bufToB64(msg.beforePreviewPngs[0]) : '',
       afterPreviewBase64: msg.afterPreviewPngs?.[0] ? bufToB64(msg.afterPreviewPngs[0]) : '',
     };
@@ -230,7 +241,7 @@ const HARNESS_HTML = `<!doctype html>
 </body>
 </html>`;
 
-describe('R-3 & Exit Criteria #1/#7: Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry.js)', () => {
+describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry.js)', () => {
   let tmpDir = '';
   let userDataDir = '';
   let server: Server | null = null;
@@ -399,7 +410,7 @@ describe('R-3 & Exit Criteria #1/#7: Real Headless-Chromium Browser Worker Parit
     }
   });
 
-  it('shipped worker build renders non-embedded StandardFonts.Helvetica with real dark glyph ink (Exit Criterion #7)', async () => {
+  it('shipped worker build renders non-embedded StandardFonts.Helvetica with real dark glyph ink', async () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
     const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -500,4 +511,71 @@ describe('R-3 & Exit Criteria #1/#7: Real Headless-Chromium Browser Worker Parit
       }
     }
   }, 90_000);
+
+  it('withholds blocked outputs (type="blocked", 0 bytes), matches Node on ocrMode="never", and rejects tampered or unverified worker assets via SHA-256', async () => {
+    // 1. Node vs Browser parity on ocrMode='never' with default verifyOutputPixels=true
+    const digitalBytes = await createSyntheticW2Pdf();
+    const nodeNever = await redactPdf(
+      digitalBytes,
+      { pdf: nodePdf, canvas: nodeCanvas, ocr: nodeOcr },
+      { enableNer: false, ocrMode: 'never', verifyOutputPixels: true },
+    );
+    const browserNever = await evalBrowser<WorkerRunResult>(
+      `window.__runWorkerRedact("never-parity", ${JSON.stringify(Buffer.from(digitalBytes).toString('base64'))}, { enableNer: false, ocrMode: "never", verifyOutputPixels: true })`,
+    );
+    expect(nodeNever.report.selfAudit.pixelVerificationRun).toBe(true);
+    expect(browserNever.report.selfAudit.pixelVerificationRun).toBe(true);
+    expect(browserNever.report.assurance).toEqual(nodeNever.report.assurance);
+    expect(browserNever.responseType).toBe('result');
+
+    // 2. Blocked job (unscanned image-only PDF with ocrMode='never') MUST return type='blocked' with 0 PDF bytes & empty text
+    const scanDoc = await PDFDocument.create();
+    const sp = scanDoc.addPage([612, 792]);
+    // Embed a simple opaque PNG rectangle with dark strokes so pdf.js sees an image-only scan
+    const { createCanvas } = await import('@napi-rs/canvas');
+    const c = createCanvas(800, 1000);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, 800, 1000);
+    ctx.fillStyle = '#000000';
+    ctx.font = 'bold 34px sans-serif';
+    ctx.fillText('SSN: 900-00-4444', 60, 140);
+    sp.drawImage(await scanDoc.embedPng(c.toBuffer('image/png')), { x: 0, y: 0, width: 612, height: 792 });
+    const scanBytes = new Uint8Array(await scanDoc.save());
+
+    const blockedRes = await evalBrowser<WorkerRunResult>(
+      `window.__runWorkerRedact("blocked-scan", ${JSON.stringify(Buffer.from(scanBytes).toString('base64'))}, { enableNer: false, ocrMode: "never", verifyOutputPixels: false })`,
+    );
+    expect(blockedRes.responseType).toBe('blocked');
+    expect(blockedRes.report.assurance.level).toBe('blocked');
+    expect(blockedRes.pdfByteLength).toBe(0);
+    expect(blockedRes.redactedText).toBe('');
+    expect(blockedRes.afterPreviewBase64).toBe('');
+    expect(blockedRes.beforePreviewBase64.length).toBeGreaterThan(100);
+
+    // 3. SHA-256 verification rejects tampered OCR assets and missing ortWasmBytes
+    const badInit = await evalBrowser<{
+      type: string;
+      ocrReady: boolean;
+      ocrWarning?: string;
+      nerReady: boolean;
+      nerWarning?: string;
+    }>(
+      `window.__initWorkerCustom({
+        tesseractWasmBytes: new Uint8Array([1, 2, 3, 4]).buffer,
+        tesseractLangBytes: new Uint8Array([5, 6, 7, 8]).buffer,
+        nerModelBytes: new Uint8Array([9, 10, 11, 12]).buffer,
+        nerTokenizerJson: "{}"
+      })`,
+    );
+    expect(badInit.type).toBe('ready');
+    expect(badInit.ocrReady).toBe(false);
+    expect(badInit.ocrWarning).toMatch(/SHA-256|integrity/i);
+    expect(badInit.nerReady).toBe(false);
+    expect(badInit.nerWarning).toMatch(/ortWasmBytes/i);
+
+    // Re-init clean worker assets so afterAll / subsequent checks stay consistent
+    const cleanInit = await evalBrowser<{ type: string; ocrReady: boolean }>('window.__initWorker()');
+    expect(cleanInit.ocrReady).toBe(true);
+  }, 60_000);
 });

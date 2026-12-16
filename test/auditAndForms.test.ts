@@ -159,8 +159,9 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
       const reportBlocked = JSON.parse(outLines.join('\n'));
       expect(reportBlocked.written).toBe(false);
       expect(reportBlocked.report.selfAudit.passed).toBe(false);
-      expect(reportBlocked.inputFile).toBe('scan.pdf');
+      expect(reportBlocked.inputFile).toBe('file-1');
       expect(JSON.stringify(reportBlocked)).not.toContain(dir);
+      expect(JSON.stringify(reportBlocked)).not.toContain('scan.pdf');
 
       // Explicit --allow-unverified writes file but still exits non-zero
       const codeAllow = await runCli(
@@ -211,14 +212,14 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     expect(extracted.items.some((i) => i.str.includes('jdoe_secret_user'))).toBe(false);
   });
 
-  it('F-06: tabular digit 1 weight does not shift SSN bar right on "Total 111-11-1111"', () => {
+  it('tabular digit 1 weight does not shift SSN bar right on "Total 900-00-1111"', () => {
     const tokens = splitRawTextItemsToWordTokens(
-      [{ str: 'Total 111-11-1111', x: 100, y: 200, w: 100, h: 10, fontSize: 10 }],
+      [{ str: 'Total 900-00-1111', x: 100, y: 200, w: 100, h: 10, fontSize: 10 }],
       0,
     );
-    const ssnTok = tokens.find((t) => t.str === '111-11-1111');
+    const ssnTok = tokens.find((t) => t.str === '900-00-1111');
     expect(ssnTok).toBeDefined();
-    // "Total " is ~31-35% of total width; ssnTok.x must start <= 136 (not 145+ like when "1" was weighted 0.45).
+    // "Total " is ~31-35% of total width; ssnTok.x must start <= 136.
     expect(ssnTok!.x).toBeLessThanOrEqual(136);
     expect(ssnTok!.isSubSpanSplit).toBe(true);
   });
@@ -294,7 +295,9 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const ocr = new NodeTesseractOcrAdapter();
     const res = await redactPdf(pdfBytes, { pdf: pdfAdapter, canvas, ocr }, { enableNer: false, ocrMode: "auto" });
 
+    expect(res.report.selfAudit.verdict).toBe('pass');
     expect(res.report.selfAudit.passed).toBe(true);
+    expect(res.report.selfAudit.leakedValueCount).toBe(0);
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.STREET_ADDRESS).toBeGreaterThanOrEqual(1);
@@ -358,7 +361,9 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const pdfAdapter = new NodePdfJsAdapter();
     const res = await redactPdf(pdfBytes, { pdf: pdfAdapter, canvas }, { enableNer: true, ocrMode: "never" });
 
-    expect(res.report.selfAudit.passed).toBe(true);
+    expect(res.report.selfAudit.verdict).toBe('unverified');
+    expect(res.report.selfAudit.passed).toBe(false);
+    expect(res.report.selfAudit.leakedValueCount).toBe(0);
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
     expect(res.report.nerStatus).toBe("unavailable");
@@ -466,7 +471,9 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const res = await redactPdfBufferNode(input, { ocrMode: 'auto', enableNer: false });
 
     expect(res.report.ocrPages).toEqual([0]);
+    expect(res.report.selfAudit.verdict).toBe('pass');
     expect(res.report.selfAudit.passed).toBe(true);
+    expect(res.report.selfAudit.leakedValueCount).toBe(0);
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.STREET_ADDRESS).toBeGreaterThanOrEqual(1);

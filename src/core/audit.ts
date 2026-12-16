@@ -7,10 +7,10 @@ import {
   decodePDFRawStream,
 } from 'pdf-lib';
 import type { BurnedPageSurface } from './burn.ts';
-import { bboxFromToken } from './geometry.ts';
+import { bboxFromToken, groupTokensIntoLines } from './geometry.ts';
 import { sanitizeOcrWords } from './ocrText.ts';
 import { detectPatternSpans, normalizeForPatternDetection } from './patterns.ts';
-import { isTaxFormBoilerplate } from './protect.ts';
+import { isTaxFormBoilerplate, isValidCusip, isValidIsin } from './protect.ts';
 import { detectSpatialSpans } from './spatial.ts';
 import type {
   AuditVerdict,
@@ -35,8 +35,63 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
 }
 
-const AUDIT_PATTERN_CATS = new Set(['SSN', 'ITIN', 'EMAIL', 'DOB', 'ACCOUNT_NUMBER']);
-const AUDIT_SPATIAL_CATS = new Set(['SSN', 'ITIN', 'ACCOUNT_NUMBER']);
+const AUDIT_PATTERN_CATS = new Set(['SSN', 'ITIN', 'EMAIL', 'DOB', 'ACCOUNT_NUMBER', 'PHONE']);
+const AUDIT_SPATIAL_CATS = new Set(['SSN', 'ITIN', 'ACCOUNT_NUMBER', 'DOB', 'NAME', 'STREET_ADDRESS']);
+const AUDIT_PIXEL_SPATIAL_CATS = new Set(['SSN', 'ITIN', 'ACCOUNT_NUMBER', 'DOB']);
+
+const SUSPICIOUS_IDENTITY_LABEL_RE =
+  /\b(?:spouse(?:'s|s)?\s+name|dependent(?:'s|s)?\s+name|taxpayer(?:'s|s)?\s+name|employee(?:'s|s)?\s+name|recipient(?:'s|s)?\s+name|driver'?s?\s+licen[cs]e|passport(?:\s+(?:no\.?|number))?|state\s+id|customer\s+(?:no\.?|number|id)|date\s+of\s+birth|d\.?o\.?b\.?)\s*[:#]?\s*(.+)$/i;
+
+function detectSuspiciousResidualContent(
+  outPages: readonly PageData[],
+  redactEin: boolean,
+): { readonly count: number; readonly issues: readonly string[] } {
+  let count = 0;
+  const issues: string[] = [];
+
+  for (const page of outPages) {
+    const lines = groupTokensIntoLines(page.tokens);
+    for (const line of lines) {
+      const text = line.text;
+      const lower = text.toLowerCase();
+
+      // 1. Populated explicit identity field left without a [REDACTED:...] marker
+      const idMatch = SUSPICIOUS_IDENTITY_LABEL_RE.exec(text);
+      if (idMatch !== null && idMatch[1] !== undefined) {
+        const rhs = idMatch[1].trim();
+        if (
+          rhs.length >= 2 &&
+          !rhs.includes('[REDACTED:') &&
+          !BAR_PLACEHOLDER_RE.test(rhs) &&
+          !/^(?:n\/a|none|see\s+instructions|optional|required|box\b|line\b)/i.test(rhs) &&
+          !CURRENCY_OR_NUMERIC_RE.test(rhs) &&
+          !isTaxFormBoilerplate(rhs)
+        ) {
+          count += 1;
+          issues.push(`Populated identity field remained unredacted on page ${page.pageIndex + 1}.`);
+        }
+      }
+
+      // 2. Unprotected 8-17 digit sequence (account/routing/ID/SSN-like run)
+      const isOmbLine = /\bomb\b/i.test(lower);
+      for (const tok of line.tokens) {
+        const raw = tok.str.trim().replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
+        if (raw.length < 8) continue;
+        if (BAR_PLACEHOLDER_RE.test(raw) || raw.includes('[REDACTED:')) continue;
+        if (CURRENCY_OR_NUMERIC_RE.test(raw) || raw.includes('$') || raw.includes('.') || raw.includes(',')) continue;
+        if (isValidCusip(raw) || isValidIsin(raw)) continue;
+        if (!redactEin && /^\d{2}-\d{7}$/.test(raw)) continue;
+        if (isOmbLine && /^1545-\d{4}$/.test(raw)) continue;
+        if (/^\d{8,17}$/.test(raw) || (/^\d+(?:-\d+)+$/.test(raw) && digitsOnly(raw).length >= 8 && digitsOnly(raw).length <= 17)) {
+          count += 1;
+          issues.push(`Unprotected ${digitsOnly(raw).length}-digit sequence remained visible on page ${page.pageIndex + 1}.`);
+        }
+      }
+    }
+  }
+
+  return { count, issues };
+}
 
 function containsRedactedValue(haystackLower: string, rawLower: string): boolean {
   if (rawLower.length >= 4) return haystackLower.includes(rawLower);
@@ -78,7 +133,7 @@ export function boundedLevenshtein(a: string, b: string, maxDist = 1): number {
 }
 
 /**
- * Fuzzy matcher for output-pixel closure (P0-3):
+ * Fuzzy matcher for output-pixel closure:
  * Flags OCR tokens of >= 5 chars within edit distance <= 1 of any already-redacted value
  * (e.g. `000-00-1Z34` against `000-00-1234`), while never flagging currency figures like `$185,400.00`
  * or redaction bar labels like `[SSN]` / `[NAME]`.
@@ -131,10 +186,11 @@ export function fuzzyMatchesRedactedValue(
 /**
  * Decodes Flate-compressed PDF content streams and extracts both literal `(...)` and hex `<...>`
  * text operands so our stream-level leak check actually inspects the rebuilt PDF streams rather than
- * vacuous compressed bytes (P0-3 #4).
+ * vacuous compressed bytes.
  */
-function extractDecodedPdfStreamText(doc: PDFDocument): string {
+function extractDecodedPdfStreamText(doc: PDFDocument): { readonly text: string; readonly decodeErrors: number } {
   const parts: string[] = [];
+  let decodeErrors = 0;
 
   const decodeStreamObj = (obj: unknown): void => {
     if (!(obj instanceof PDFRawStream)) return;
@@ -162,7 +218,7 @@ function extractDecodedPdfStreamText(doc: PDFDocument): string {
         if (m[1] !== undefined) parts.push(m[1]);
       }
     } catch {
-      // Non-Flate or unparseable stream ignored safely
+      decodeErrors += 1;
     }
   };
 
@@ -177,7 +233,7 @@ function extractDecodedPdfStreamText(doc: PDFDocument): string {
       }
     }
   }
-  return parts.join(' ');
+  return { text: parts.join(' '), decodeErrors };
 }
 
 async function inspectPdfStructure(
@@ -192,7 +248,7 @@ async function inspectPdfStructure(
   let structuralClean = true;
   let metadataClean = true;
 
-  const doc = await PDFDocument.load(outputPdfBytes);
+  const doc = await PDFDocument.load(outputPdfBytes, { updateMetadata: false });
   const catalog = doc.catalog;
 
   const forbiddenCatalogKeys = ['AcroForm', 'OpenAction', 'AA', 'JavaScript', 'JS'];
@@ -240,9 +296,22 @@ async function inspectPdfStructure(
       issues.push(`Output PDF /Info still carries non-empty ${label}.`);
     }
   }
+  const producer = doc.getProducer();
+  if (producer !== undefined && producer.trim().length > 0 && producer.trim() !== 'tach-redact') {
+    metadataClean = false;
+    issues.push('Output PDF /Info carries unexpected Producer metadata.');
+  }
+  if (doc.getCreationDate() !== undefined || doc.getModificationDate() !== undefined) {
+    metadataClean = false;
+    issues.push('Output PDF /Info still carries CreationDate or ModDate timestamps.');
+  }
 
-  const decodedStreamText = extractDecodedPdfStreamText(doc);
-  return { structuralClean, metadataClean, decodedStreamText, issues };
+  const decoded = extractDecodedPdfStreamText(doc);
+  if (decoded.decodeErrors > 0) {
+    structuralClean = false;
+    issues.push(`Output PDF contained ${decoded.decodeErrors} content stream(s) that failed audit decoding.`);
+  }
+  return { structuralClean, metadataClean, decodedStreamText: decoded.text, issues };
 }
 
 export interface OutputPixelVerificationResult {
@@ -252,7 +321,7 @@ export interface OutputPixelVerificationResult {
 }
 
 /**
- * Non-tautological output-pixel OCR closure (P0-3):
+ * Non-tautological output-pixel OCR closure:
  * Runs ONE sparse OCR pass on every burned output page surface, normalizes OCR words,
  * runs pattern & spatial identifier detectors, and runs fuzzy matching (edit distance <= 1)
  * against every already-redacted value. Returns any surviving pixel spans so pipeline.ts
@@ -279,7 +348,7 @@ export async function verifyOutputPixels(
 
   for (const bp of burnedSurfaces) {
     // Run post-burn output-pixel OCR at >= 200 DPI (downsampling 300 DPI digital surfaces to 200 DPI
-    // cuts WASM OCR time ~2.5x while preserving crisp glyph readability for P0-3 closure).
+    // cuts WASM OCR time ~2.5x while preserving crisp glyph readability for closure).
     const shouldDownsample = bp.dpi > VERIFY_TARGET_DPI && bp.surface.resizeTo !== undefined;
     const verifyDpi = shouldDownsample ? VERIFY_TARGET_DPI : bp.dpi;
     const verifySurface = shouldDownsample
@@ -357,14 +426,14 @@ export async function verifyOutputPixels(
       issues.push(reason);
     };
 
-    // 1. Deterministic pattern & spatial checks on burned output pixels (incl. ACCOUNT_NUMBER)
+    // 1. Deterministic pattern & spatial checks on burned output pixels (incl. ACCOUNT_NUMBER, DOB, PHONE)
     for (const p of detectPatternSpans(ocrPage, { redactEin })) {
       if (AUDIT_PATTERN_CATS.has(p.category) || (redactEin && p.category === 'EIN')) {
         pushFinding(p, `Output pixel OCR detected surviving ${p.category} on page ${bp.pageIndex + 1}.`);
       }
     }
     for (const s of detectSpatialSpans(ocrPage, { redactEin })) {
-      if (AUDIT_SPATIAL_CATS.has(s.category)) {
+      if (AUDIT_PIXEL_SPATIAL_CATS.has(s.category)) {
         pushFinding(s, `Output pixel OCR detected surviving spatial ${s.category} on page ${bp.pageIndex + 1}.`);
       }
     }
@@ -403,10 +472,11 @@ export interface SelfAuditOptions {
   readonly pixelReburnCount?: number;
   readonly pixelIssues?: readonly string[];
   readonly unverifiedPixelPages?: readonly number[];
+  readonly expectedPreservedProtectedTokens?: readonly PageToken[];
 }
 
 /**
- * Post-burn self-audit (P0-3):
+ * Post-burn self-audit:
  *  - Re-extracts text from the rebuilt PDF via pdfjs
  *  - Verifies zero redacted values survive in the rebuilt text layer OR decompressed PDF content streams
  *  - Re-runs deterministic patterns + spatial SSN checks on the rebuilt text layer
@@ -427,8 +497,8 @@ export async function runSelfAudit(
       ? { visualBarsVerified: visualBarsVerifiedOrOpts, unscannedPageCount: unscannedPageCountLegacy }
       : visualBarsVerifiedOrOpts;
 
-  const visualBarsVerified = opts.visualBarsVerified ?? true;
-  const barStraddleClean = opts.barStraddleClean ?? true;
+  const visualBarsVerified = opts.visualBarsVerified ?? false;
+  const barStraddleClean = opts.barStraddleClean ?? false;
   const unscannedPageCount = opts.unscannedPageCount ?? 0;
   const residualPixelFindings = opts.residualPixelFindings ?? 0;
   const pixelVerificationRun = opts.pixelVerificationRun ?? false;
@@ -492,6 +562,10 @@ export async function runSelfAudit(
     }
   }
 
+  const suspicious = detectSuspiciousResidualContent(outPages, redactEin);
+  const residualSuspiciousCount = suspicious.count;
+  for (const si of suspicious.issues) issues.push(si);
+
   if (!visualBarsVerified) {
     issues.push('One or more burned redaction bars failed canvas pixel opacity verification.');
   }
@@ -509,8 +583,9 @@ export async function runSelfAudit(
       outTokenCounts.set(key, (outTokenCounts.get(key) ?? 0) + 1);
     }
   }
+  const targetProtectedTokens = opts.expectedPreservedProtectedTokens ?? visibleInputProtectedTokens;
   let protectedTokensPreserved = 0;
-  for (const tok of visibleInputProtectedTokens) {
+  for (const tok of targetProtectedTokens) {
     const key = tok.str.trim();
     const count = outTokenCounts.get(key) ?? 0;
     if (count > 0) {
@@ -518,8 +593,14 @@ export async function runSelfAudit(
       outTokenCounts.set(key, count - 1);
     }
   }
+  const protectedTokensExpected = targetProtectedTokens.length;
+  if (protectedTokensPreserved < protectedTokensExpected) {
+    issues.push(
+      `${protectedTokensExpected - protectedTokensPreserved} protected tax token(s) were not preserved in the rebuilt output text layer.`,
+    );
+  }
 
-  const passed =
+  const checksClean =
     leakedValueCount === 0 &&
     leakedBytesCount === 0 &&
     residualPatternCount === 0 &&
@@ -530,11 +611,14 @@ export async function runSelfAudit(
     barStraddleClean &&
     unscannedPageCount === 0;
 
-  const verdict: AuditVerdict = !passed
+  const verdict: AuditVerdict = !checksClean
     ? 'fail'
     : !pixelVerificationRun || unverifiedPixelPages.length > 0
       ? 'unverified'
       : 'pass';
+
+  // `passed` is strictly equivalent to `verdict === 'pass'` (never true on unverified runs).
+  const passed = verdict === 'pass';
 
   return {
     passed,
@@ -542,6 +626,7 @@ export async function runSelfAudit(
     leakedValueCount,
     leakedBytesCount,
     residualPatternCount,
+    residualSuspiciousCount,
     residualPixelFindings,
     ...(unverifiedPixelPages.length > 0 ? { unverifiedPixelPages } : {}),
     pixelVerificationRun,
@@ -551,6 +636,7 @@ export async function runSelfAudit(
     structuralClean: struct.structuralClean,
     protectedTokensInput: visibleInputProtectedTokens.length,
     protectedTokensPreserved,
+    protectedTokensExpected,
     visualBarsVerified,
     issues,
   };

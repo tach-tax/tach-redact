@@ -227,7 +227,7 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     expect(acceptedExit).toBe(0);
   });
 
-  it('P0-2 & P0-3 Fable Exit Criterion #2: shifted-encoding PDF (text layer says "-2+1" / shifted SSN, pixels say "000-00-1234") is caught by output-pixel OCR closure and re-burned even when input OCR is disabled', async () => {
+  it('shifted-encoding PDF (text layer says "-2+1" / shifted SSN, pixels say "000-00-1234") is caught by output-pixel OCR closure and re-burned even when input OCR is disabled', async () => {
     // Render real pixels containing visible "SSN: 000-00-1234" and "JOHN DOE"
     const c = createCanvas(1200, 1550);
     const ctx = c.getContext('2d');
@@ -259,7 +259,7 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
       const res = await redactPdf(
         pdfBytes,
         { pdf, canvas, ocr },
-        { enableNer: false, ocrMode: 'never', verifyOutputPixels: true },
+        { enableNer: false, ocrMode: 'never', verifyOutputPixels: true, allowUnverified: true },
       );
 
       // Closure MUST catch the visible 000-00-1234 on the output raster and re-burn it (and never silently verify with a leak!).
@@ -279,7 +279,7 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     }
   }, 30_000);
 
-  it('P0-3 & Exit Criterion #7: runSelfAudit decodes Flate-compressed hex-encoded pdf-lib streams (non-vacuous stream leak check)', async () => {
+  it('runSelfAudit decodes Flate-compressed hex-encoded pdf-lib streams (non-vacuous stream leak check)', async () => {
     const doc = await PDFDocument.create();
     doc.setProducer('');
     doc.setCreator('');
@@ -323,7 +323,7 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     expect(audit.leakedValueCount).toBeGreaterThanOrEqual(1);
   });
 
-  it('P0-3 Exit Criterion #2: partial rasterized block with input OCR stubbed off is caught and re-burned by output-pixel closure and never verified', async () => {
+  it('partial rasterized block with input OCR stubbed off is caught and re-burned by output-pixel closure and never verified', async () => {
     const strip = createCanvas(700, 140);
     const sctx = strip.getContext('2d');
     sctx.fillStyle = '#ffffff';

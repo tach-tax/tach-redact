@@ -137,9 +137,9 @@ describe('Headless tach-redact CLI', () => {
 
     const stdoutLines: string[] = [];
     const stderrLines: string[] = [];
-    // P0-4: `--ocr never` skips post-burn pixel verification, so CLI exits 3 (review) unless `--accept-review`.
+    // `--no-pixel-verify` skips post-burn pixel verification, so CLI exits 3 (review) unless `--accept-review`.
     const reviewCode = await runCli(
-      [w2Path, '--out', outPdf, '--report-json', '--text-out', outTxt, '--ocr', 'never'],
+      [w2Path, '--out', outPdf, '--report-json', '--text-out', outTxt, '--ocr', 'never', '--no-pixel-verify'],
       {
         writeOut: (l) => stdoutLines.push(l),
         writeErr: (l) => stderrLines.push(l),

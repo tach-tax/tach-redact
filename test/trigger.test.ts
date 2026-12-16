@@ -118,7 +118,7 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     expect(outText).toContain('CA');
   }, 30_000);
 
-  it('P0-1 & Exit Criterion #8: partial vector-outlined W-2 (ONLY SSN/name/street drawn as fill or stroke paths on a >1,000-char digital page) triggers region OCR and preserves $94,200.00 & CA', async () => {
+  it('partial vector-outlined W-2 (ONLY SSN/name/street drawn as fill or stroke paths on a >1,000-char digital page) triggers region OCR and preserves $94,200.00 & CA', async () => {
     for (const mode of ['fill', 'stroke'] as const) {
       const pdfBytes = await createPartialOutlinedW2Pdf(mode);
       const res = await redactPdfBufferNode(pdfBytes, { enableNer: false, ocrMode: 'auto' });
@@ -139,7 +139,8 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     const gridPdf = await createSyntheticGridLinesW2Pdf();
     const res = await redactPdfBufferNode(gridPdf, { enableNer: false, ocrMode: 'auto', verifyOutputPixels: false });
     expect(res.report.ocrPages).toEqual([]);
-    expect(res.report.selfAudit.passed).toBe(true);
+    expect(res.report.selfAudit.verdict).toBe('unverified');
+    expect(res.report.selfAudit.leakedValueCount).toBe(0);
   });
 
   it('P0-2: /AP-only widget (empty /V) and /AP-mismatch widget (/V differs from visible /AP) are redacted via appearance OCR', async () => {
@@ -158,12 +159,12 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     // Wipe /V to empty while leaving the rendered /AP appearance stream showing 000-00-5544!
     field.acroField.dict.set(PDFName.of('V'), PDFString.of(''));
 
-    // Also add a second widget whose /V disagrees with its visible /AP ("111111111" vs "000-00-6677")
+    // Also add a second widget whose /V disagrees with its visible /AP ("900111111" vs "000-00-6677")
     const mismatchField = form.createTextField('box_a_mismatch');
     mismatchField.setText('000-00-6677');
     mismatchField.addToPage(page, { x: 40, y: 636, width: 140, height: 20 });
     form.updateFieldAppearances(font);
-    mismatchField.acroField.dict.set(PDFName.of('V'), PDFString.of('111111111'));
+    mismatchField.acroField.dict.set(PDFName.of('V'), PDFString.of('900111111'));
 
     const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
       enableNer: false,

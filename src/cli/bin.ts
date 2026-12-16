@@ -1,17 +1,36 @@
 #!/usr/bin/env node
-import { basename } from 'node:path';
+import './ortEnv.ts';
 import { runCli } from './cli.ts';
+
+const FS_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  ENOENT: 'File or directory not found.',
+  EACCES: 'Permission denied accessing file or directory.',
+  EPERM: 'Operation not permitted on file or directory.',
+  EISDIR: 'Expected a file path, received a directory.',
+  ENOTDIR: 'Expected a directory path, received a file.',
+  EEXIST: 'Target file already exists.',
+};
+
+function sanitizeErrorMessage(msg: string): string {
+  // Never echo absolute local paths or raw filenames that may contain PII.
+  return msg
+    .replace(/['"`]?(?:[A-Za-z]:)?(?:\/|\\)[^\s'"`,;()]+['"`]?/g, '<path>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 function formatSafeError(err: unknown): string {
   if (err instanceof Error) {
     const code = 'code' in err && typeof err.code === 'string' ? err.code : undefined;
-    const rawPath = 'path' in err && typeof err.path === 'string' ? err.path : undefined;
-    if (code !== undefined && rawPath !== undefined) {
-      return `${code}: ${basename(rawPath)}`;
+    if (code !== undefined && code in FS_ERROR_MESSAGES) {
+      return `${code}: ${FS_ERROR_MESSAGES[code]}`;
     }
-    return err.message;
+    if (code !== undefined) {
+      return `${code}: Operation failed.`;
+    }
+    return sanitizeErrorMessage(err.message);
   }
-  return String(err);
+  return 'Unexpected fatal error.';
 }
 
 runCli(process.argv.slice(2))

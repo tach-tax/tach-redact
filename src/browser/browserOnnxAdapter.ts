@@ -2,12 +2,12 @@ import * as ort from 'onnxruntime-web/wasm';
 import type { OnnxNerAdapter, OnnxNerInput, OnnxNerOutput } from '../core/types.ts';
 
 export interface BrowserOnnxLoadOptions {
-  /** Preloaded model_q4.onnx bytes (transferred into the connect-src none worker). */
+  /** Preloaded & SHA-256-verified model_q4.onnx bytes (transferred into the connect-src none worker). */
   readonly modelBytes: Uint8Array;
-  /** Preloaded tokenizer.json text. */
+  /** Preloaded & SHA-256-verified tokenizer.json text. */
   readonly tokenizerJson: string;
-  /** Preloaded ort-wasm-simd-threaded.wasm binary so zero fetch() calls occur inside the worker. */
-  readonly wasmBinary?: Uint8Array;
+  /** Required preloaded & SHA-256-verified ort-wasm-simd-threaded.wasm binary so zero fetch() calls occur. */
+  readonly wasmBinary: Uint8Array;
 }
 
 /**
@@ -25,13 +25,14 @@ export class BrowserOnnxNerAdapter implements OnnxNerAdapter {
   }
 
   public static async loadFromBuffers(options: BrowserOnnxLoadOptions): Promise<BrowserOnnxNerAdapter> {
+    if (options.wasmBinary.byteLength === 0) {
+      throw new Error('BrowserOnnxNerAdapter requires non-empty preloaded wasmBinary (same-origin WASM fetch is disabled).');
+    }
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.proxy = false;
-    if (options.wasmBinary !== undefined) {
-      const wasmCopy = new ArrayBuffer(options.wasmBinary.byteLength);
-      new Uint8Array(wasmCopy).set(options.wasmBinary);
-      ort.env.wasm.wasmBinary = wasmCopy;
-    }
+    const wasmCopy = new ArrayBuffer(options.wasmBinary.byteLength);
+    new Uint8Array(wasmCopy).set(options.wasmBinary);
+    ort.env.wasm.wasmBinary = wasmCopy;
 
     const session = await ort.InferenceSession.create(options.modelBytes, {
       executionProviders: ['wasm'],

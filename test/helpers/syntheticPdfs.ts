@@ -366,7 +366,7 @@ export async function createSyntheticVectorOutlinedW2Pdf(): Promise<Uint8Array> 
 }
 
 /**
- * Generates a partial vector-outlined W-2 PDF (P0-1 / Exit Criterion #8):
+ * Generates a partial vector-outlined W-2 PDF:
  * >1,000 chars of digital text labels, wages, state, and boilerplate, with ONLY the employee
  * SSN/name/street block (~40 glyphs, well below legacy op-list thresholds) drawn as vector paths
  * using either filled (`fill`) or stroked (`stroke`) operators.

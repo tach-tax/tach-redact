@@ -1,4 +1,4 @@
-import { bboxFromToken, bboxUnion, groupTokensIntoLines, type TextLine } from './geometry.ts';
+import { bboxFromToken, bboxUnion, groupTokensIntoLines, readingGapBetweenTokens, type TextLine } from './geometry.ts';
 import { compactDigitRuns, confusableDigitView } from './ocrText.ts';
 import type { PageData, PageToken, RedactionCategory, RedactionSpan } from './types.ts';
 
@@ -8,7 +8,7 @@ const INVALID_EIN_PREFIXES = new Set<string>([
 ]);
 
 const SSN_RE = /\b(\d{3})([-.\s])(\d{2})\2(\d{4})\b/g;
-/** Generalized masked SSN on normalized view (dash-likes -> '-', mask-likes -> 'X') (P1-5). */
+/** Generalized masked SSN on normalized view (dash-likes -> '-', mask-likes -> 'X'). */
 const GENERAL_MASKED_SSN_RE = /(?<![A-Za-z0-9])(X{3}[-.\s]?X{2}[-.\s]?(?:X{0,3}\d{1,4})|X{5,8}\d{1,4})\b/gi;
 const LAST4_SSN_RE = /\b(?:ssn|social\s+security(?:\s+number)?|tin)\s+(?:ending\s+in|last\s+4(?:\s+digits)?)\s*[:#-]?\s*(\d{4})\b/gi;
 /** OCR-tolerant anchored SSN/TIN matcher (handles extra-digit OCR slips like "SSN: 000-004-1004"). */
@@ -20,8 +20,8 @@ const PHONE_PAREN_RE = /(?:\+?1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}\b/g;
 const PHONE_ANCHORED_RE = /\b(?:phone|tel|telephone|fax|mobile|cell|ph\.?)\s*[:#]?\s*((?:\+?1[-.\s]?)?\d{3}[-.\s]\d{3}[-.\s]\d{4})\b/gi;
 const PHONE_UNPAREN_RE = /(?<![A-Za-z0-9$-])(?:\+?1[-.\s])?[2-9]\d{2}[-.][2-9]\d{2}[-.]\d{4}(?![A-Za-z0-9])/g;
 const NON_ACCOUNT_CODE_PREFIX_RE = /^(?:W-?2|1099|1098|1040|FORM|BOX|LINE|IRS|SSA|FTB|CUSIP|ISIN|EIN|TIN|SSN|SCH|PART|IT|[A-Z]{2}-(?:1040|540|740|140|201|502|760|100|104|40|1))-|^([A-Z]{2})-(?:1040|540|203|1041|1065|1120)-/i;
-const DOB_ANCHORED_RE = /\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date|birthdate|born)\s*[:#-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4})\b/gi;
-const ACCOUNT_ANCHORED_RE = /\b(?:account(?:\s*(?:number|no\.?|id|#))?|acct\.?\s*(?:number|no\.?|#)?|a\/c\s*(?:no\.?|#)?|control\s*(?:number|no\.?)|loan\s*(?:number|no\.?|#)|policy\s*(?:number|no\.?|#)|client\s*id|member\s*id)\s*[:#]?\s*([A-Z0-9*•X][A-Z0-9*•X-]{2,24}(?:\s+(?:(?=[0-9A-Z*•X-]*\d)[0-9A-Z*•X-]{1,12}|X{2,4}(?:-\d{1,4})?)){0,5})\b/gi;
+const DOB_ANCHORED_RE = /\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date|birthdate|born)\s*[:#-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4})\b/gi;
+const ACCOUNT_ANCHORED_RE = /\b(?:account(?:\s*(?:number|no\.?|id|#))?|acct\.?\s*(?:number|no\.?|#)?|a\/c\s*(?:no\.?|#)?|checking(?:\s*(?:account|acct\.?|number|no\.?|#))?|savings(?:\s*(?:account|acct\.?|number|no\.?|#))?|customer\s*(?:number|no\.?|id|#)|control\s*(?:number|no\.?)|loan\s*(?:number|no\.?|#)|policy\s*(?:number|no\.?|#)|client\s*id|member\s*id|driver'?s?\s+licen[cs]e(?:\s*(?:number|no\.?|#|id))?(?:\s+[A-Z]{2})?|passport(?:\s*(?:number|no\.?|#|id))?|state\s+id(?:\s*(?:number|no\.?|#))?)\s*[:#]?\s*([A-Z0-9*•X][A-Z0-9*•X-]{2,24}(?:\s+(?:(?=[0-9A-Z*•X-]*\d)[0-9A-Z*•X-]{1,12}|X{2,4}(?:-\d{1,4})?)){0,5})\b/gi;
 /** Structured brokerage/bank hyphenated account codes (e.g. CHK-407-0101, MIF-407-0202, PE-8008-RSU, SRB-1010-2025). */
 const STRUCTURED_ACCOUNT_CODE_RE = /\b([A-Za-z]{2,5}-\d{3,5}-[A-Za-z0-9]{2,6})\b/g;
 const IBAN_RE = /\b([A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{4}){2,7}(?:[\s-]?[A-Z0-9]{1,4})?)\b/g;
@@ -29,14 +29,14 @@ const ROUTING_ANCHORED_RE = /\b(?:routing(?:\s*(?:number|no\.?|#))?|aba(?:\s*(?:
 const IP_PIN_ANCHORED_RE = /\b(?:identity\s+protection\s+pin|ip\s+pin)\s*[:#]?\s*(\d{6})\b/gi;
 const PTIN_RE = /\bP\d{8}\b/g;
 
-/** 1:1 length-preserving normalization for pattern detection (Unicode dashes -> '-', mask glyphs -> 'X') (P1-5). */
+/** 1:1 length-preserving normalization for pattern detection (Unicode dashes -> '-', mask glyphs -> 'X'). */
 export function normalizeForPatternDetection(text: string): string {
   return text
     .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]/g, '-')
     .replace(/[*•●▪■◆#✕✖×]/g, 'X');
 }
 
-/** Builds a 1:1 character-preserving OCR confusable-digit line view (P1-4). */
+/** Builds a 1:1 character-preserving OCR confusable-digit line view. */
 function buildConfusableLineView(line: TextLine): string {
   const parts: string[] = [];
   for (let i = 0; i < line.tokens.length; i += 1) {
@@ -63,7 +63,7 @@ export function isValidAbaRouting(digits: string): boolean {
   return sum % 10 === 0;
 }
 
-/** ISO 13616 IBAN Mod-97-10 validator (P1-5). */
+/** ISO 13616 IBAN Mod-97-10 validator. */
 export function isValidIban(raw: string): boolean {
   const compact = raw.replace(/[\s-]+/g, '').toUpperCase();
   if (compact.length < 15 || compact.length > 34) return false;
@@ -97,12 +97,11 @@ function tokensForCharRange(line: TextLine, start: number, end: number): PageTok
   return matched;
 }
 
-/** Checks that all tokens in `toks` belong to the same horizontal segment (prevents cross-column false SSNs, P2-4). */
 function tokensInSameSegment(toks: readonly PageToken[]): boolean {
   for (let i = 1; i < toks.length; i += 1) {
     const prev = toks[i - 1]!;
     const cur = toks[i]!;
-    const gap = cur.x - (prev.x + prev.w);
+    const gap = readingGapBetweenTokens(prev, cur);
     if (gap > Math.max(prev.fontSize * 1.8, 16)) return false;
   }
   return true;
@@ -181,14 +180,31 @@ function hasNearbySsnLabelForTokens(page: PageData, toks: readonly PageToken[]):
   const nearby = page.tokens.filter(
     (o) =>
       !idxSet.has(o.tokenIndex) &&
-      ((o.y <= first.y + 4 && first.y - (o.y + o.h) <= 60 && Math.abs(o.x - first.x) <= 140) ||
-        (Math.abs(o.y - first.y) <= Math.max(first.h, 14) && o.x < first.x && first.x - (o.x + o.w) <= 180)),
+      ((o.y <= first.y + 4 && first.y - (o.y + o.h) <= 68 && Math.abs(o.x - first.x) <= 260) ||
+        (Math.abs(o.y - first.y) <= Math.max(first.h, 14) && o.x < first.x && first.x - (o.x + o.w) <= 220)),
   );
   const labelText = nearby.map((o) => o.str).join(' ');
   if (/\b(?:routing|aba|rtn|employer\s+identification|ein)\b/i.test(labelText) && !/\b(?:social\s+security|ssn)\b/i.test(labelText)) {
     return false;
   }
   return ssnLabelRe.test(labelText);
+}
+
+const TAX_FORM_PAGE_HINT_RE = /\b(?:form\s+(?:w-?2|1099|1098|1095|1040)|schedule\s+k-?1|u\.?s\.?\s+individual\s+income\s+tax\s+return|wage\s+and\s+tax\s+statement)\b/i;
+
+function isNonSsnNineDigitContext(page: PageData, tok: PageToken, lineText: string): boolean {
+  if (/\b(?:cusip|isin|routing|aba|rtn|employer\s+identification|ein|omb|shares|qty|proceeds|cost\s+basis)\b/i.test(lineText)) {
+    return true;
+  }
+  const nearby = page.tokens.filter(
+    (o) =>
+      o.tokenIndex !== tok.tokenIndex &&
+      o.y <= tok.y + 4 &&
+      tok.y - (o.y + o.h) <= 40 &&
+      Math.abs(o.x - tok.x) <= 140,
+  );
+  const nearText = nearby.map((o) => o.str).join(' ');
+  return /\b(?:cusip|routing|aba|rtn|employer\s+identification|ein|omb)\b/i.test(nearText) && !/\b(?:social\s+security|ssn)\b/i.test(nearText);
 }
 
 function detectSsnAndEinOnLine(
@@ -202,7 +218,7 @@ function detectSsnAndEinOnLine(
 ): void {
   const rawText = line.text;
 
-  // Run SSN_RE on both normalized text and OCR confusable-digit view (P1-4, P1-5, P2-4)
+  // Run SSN_RE on both normalized text and OCR confusable-digit view
   const seenSsnRanges = new Set<string>();
   const scanSsnText = (src: string): void => {
     for (const m of src.matchAll(SSN_RE)) {
@@ -214,7 +230,7 @@ function detectSsnAndEinOnLine(
 
       const toks = tokensForCharRange(line, idx, idx + full.length);
       if (toks.length === 0) continue;
-      // P2-4: Space-separated SSNs must lie in one horizontal segment (never 3 separate numeric columns).
+      // Space-separated SSNs must lie in one horizontal segment (never 3 separate numeric columns).
       if (sep === ' ' && !tokensInSameSegment(toks)) continue;
 
       seenSsnRanges.add(rangeKey);
@@ -228,11 +244,11 @@ function detectSsnAndEinOnLine(
     }
   };
   scanSsnText(normText);
-  if (confusableText !== normText) {
+  if (page.ocrUsed && confusableText !== normText) {
     scanSsnText(confusableText);
   }
 
-  // Generalized masked SSNs: XXX-XX-1234, ###-##-1234, ●●●-●●-1234, XXXXXXX1234, XXX-XX-X234 (P1-5)
+  // Generalized masked SSNs: XXX-XX-1234, ###-##-1234, ●●●-●●-1234, XXXXXXX1234, XXX-XX-X234
   for (const m of normText.matchAll(GENERAL_MASKED_SSN_RE)) {
     const full = m[0];
     const idx = m.index ?? 0;
@@ -246,7 +262,7 @@ function detectSsnAndEinOnLine(
     pushMatch(out, counter, line, idx, idx + full.length, 'SSN', 0.95, rawVal);
   }
 
-  // Last-4 anchored SSN: "SSN ending in 1234" (P1-5)
+  // Last-4 anchored SSN: "SSN ending in 1234"
   for (const m of normText.matchAll(LAST4_SSN_RE)) {
     const full = m[0];
     const val = m[1] ?? '';
@@ -254,7 +270,7 @@ function detectSsnAndEinOnLine(
     pushMatch(out, counter, line, start, start + val.length, 'SSN', 0.95, rawText.slice(start, start + val.length), 'anchored_ssn');
   }
 
-  // Recipient TIN in EIN format (2-7) is always redacted as SSN regardless of redactEin (P1-5)
+  // Recipient TIN in EIN format (2-7) is always redacted as SSN regardless of redactEin
   for (const m of normText.matchAll(RECIPIENT_TIN_EIN_SHAPE_RE)) {
     const full = m[0];
     const val = m[1] ?? '';
@@ -262,7 +278,8 @@ function detectSsnAndEinOnLine(
     pushMatch(out, counter, line, start, start + val.length, 'SSN', 0.96, rawText.slice(start, start + val.length), 'anchored_ssn');
   }
 
-  for (const m of confusableText.matchAll(OCR_ANCHORED_SSN_RE)) {
+  const anchoredScanSrc = page.ocrUsed ? confusableText : normText;
+  for (const m of anchoredScanSrc.matchAll(OCR_ANCHORED_SSN_RE)) {
     const full = m[0];
     const val = m[1] ?? '';
     const beforeLabel = normText.slice(Math.max(0, (m.index ?? 0) - 24), (m.index ?? 0) + full.length).toLowerCase();
@@ -285,22 +302,21 @@ function detectSsnAndEinOnLine(
     );
   }
 
-  // P1-4: Comb-split / hyphen-split digit runs ("000-00- 1234" or "0 0 0 0 0 1 2 3 4" under SSN label)
-  const digitRuns = compactDigitRuns(line, false);
+  // Comb-split / hyphen-split digit runs ("000-00- 1234" or "0 0 0 0 0 1 2 3 4" under SSN label)
+  const digitRuns = compactDigitRuns(line, false, page.ocrUsed);
   for (const run of digitRuns) {
     if (run.digits.length !== 9) continue;
     const normRaw = normalizeForPatternDetection(run.rawText).trim();
-    // Never misclassify a split 5-4 ZIP+4 ("78445 -9845") or unanchored 2-7 EIN ("94 -3812045") as an SSN!
+    // Never misclassify a split 5-4 ZIP+4 ("78445 -9845") or unanchored 2-7 EIN ("94 -3812045") as an SSN.
     if (/^\d{5}\s*-\s*\d{4}$/.test(normRaw)) continue;
     const ssnAnchored = hasNearbySsnLabelForTokens(page, run.tokens);
     if (/^\d{2}\s*-\s*\d{7}$/.test(normRaw) && !ssnAnchored) continue;
 
-    const hasHyphen = normRaw.includes('-');
-    if (!hasHyphen && !ssnAnchored) continue;
+    const hasValid324HyphenShape = /^\d{3}\s*-\s*\d{2}\s*-\s*\d{4}$/.test(normRaw);
+    if (!hasValid324HyphenShape && !ssnAnchored) continue;
     const isSingleDigitComb = run.tokens.length >= 7 && run.tokens.every((t) => t.str.length <= 2);
     if (!isSingleDigitComb && !tokensInSameSegment(run.tokens)) continue;
-    // Reject 3-token plain-integer runs unless SSN-anchored (e.g. avoid "123 45 6789" without anchor)
-    if (!hasHyphen && run.tokens.length < 5 && !ssnAnchored) continue;
+    if (!hasValid324HyphenShape && run.tokens.length < 5 && !ssnAnchored) continue;
     const isItin = isItinParts(run.digits.slice(0, 3), run.digits.slice(3, 5));
     pushTokensMatch(
       out,
@@ -310,6 +326,29 @@ function detectSsnAndEinOnLine(
       isItin ? 'ITIN' : 'SSN',
       0.93,
       run.rawText,
+      'pattern',
+      ssnAnchored ? 'anchored_ssn' : undefined,
+    );
+  }
+
+  // Single-token bare 9-digit SSN/ITIN (e.g. Form 1040 spouse SSN "900001235" below a wide column label)
+  const pageTextForFormHint = page.tokens.slice(0, 80).map((t) => t.str).join(' ');
+  const isTaxFormPage = TAX_FORM_PAGE_HINT_RE.test(pageTextForFormHint);
+  for (const tok of line.tokens) {
+    const cleanTok = tok.str.trim().replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
+    if (!/^\d{9}$/.test(cleanTok)) continue;
+    if (isNonSsnNineDigitContext(page, tok, rawText)) continue;
+    const ssnAnchored = hasNearbySsnLabelForTokens(page, [tok]);
+    if (!ssnAnchored && !isTaxFormPage) continue;
+    const isItin = isItinParts(cleanTok.slice(0, 3), cleanTok.slice(3, 5));
+    pushTokensMatch(
+      out,
+      counter,
+      line.page,
+      [tok],
+      isItin ? 'ITIN' : 'SSN',
+      ssnAnchored ? 0.95 : 0.90,
+      tok.str,
       'pattern',
       ssnAnchored ? 'anchored_ssn' : undefined,
     );
@@ -328,7 +367,7 @@ function detectSsnAndEinOnLine(
 
 /**
  * Redacts ONLY the `-NNNN` extension of ZIP+4 codes (`94105-1234` -> keep `94105`, bar `-1234`)
- * when preceded by a 5-digit ZIP token on an address line (Policy Callout / P1-5).
+ * when preceded by a 5-digit ZIP token on an address line.
  */
 function detectZipPlus4Suffixes(page: PageData, line: TextLine, out: RedactionSpan[], counter: { n: number }): void {
   for (let i = 1; i < line.tokens.length; i += 1) {
@@ -432,7 +471,7 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.96, rawText.slice(start, start + val.length), 'routing');
     }
 
-    // P1-5: Grouped account numbers ("Account 1234 5678 9012 3456") + OCR splits ("SRB-101 0-2025")
+    // Grouped account numbers ("Account 1234 5678 9012 3456") + OCR splits ("SRB-101 0-2025")
     for (const m of normText.matchAll(ACCOUNT_ANCHORED_RE)) {
       const full = m[0];
       const rawCaptured = m[1] ?? '';
@@ -462,7 +501,7 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       pushTokensMatch(out, counter, line.page, toks, 'ACCOUNT_NUMBER', 0.93, rawText.slice(start, end), 'pattern', 'account');
     }
 
-    // P1-5: Checksum-validated IBANs
+    // Checksum-validated IBANs
     for (const m of normText.matchAll(IBAN_RE)) {
       const full = m[1] ?? m[0];
       if (!isValidIban(full)) continue;

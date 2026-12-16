@@ -264,9 +264,10 @@ describe('tokenizer.ts and ner.ts with Mozilla/smart-pii-redactor-v1-onnx', () =
     expect(tc.length).toBe(raw.length);
   });
 
-  it('runs live ONNX q4 NER on ALL-CAPS names/addresses while protecting brokerages & 1099-B rows', async () => {
-    const paths = resolveModelPaths();
-    if (paths === null) return;
+  it.skipIf(resolveModelPaths() === null)(
+    'runs live ONNX q4 NER on ALL-CAPS names/addresses while protecting brokerages & 1099-B rows',
+    async () => {
+      const paths = resolveModelPaths()!;
 
     const adapter = await NodeOnnxNerAdapter.load(paths.modelPath, paths.tokenizerPath);
     try {

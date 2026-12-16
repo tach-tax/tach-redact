@@ -1,75 +1,137 @@
 # `@tach-tax/redact`
 
-Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/SA/G/K/DA, 1098, Schedule K-1, Form 1040, and brokerage statements) — designed to run in the browser at [tach.tax/redact](https://tach.tax/redact) or locally via Node.js (`>= 22.23.4`).
+Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/SA/G/K/DA, 1098, 1095-A, Schedule K-1, Form 1040, and brokerage statements) — designed to run in a `connect-src 'none'` browser Web Worker at [tach.tax/redact](https://tach.tax/redact) or locally via Node.js (`>= 22.14.0`).
 
 ## How It Works
 
-1. **Runs locally on your device:** PDF bytes are processed locally in a `connect-src 'none'` browser Web Worker or via the local Node CLI with no outbound CDN fetches.
+1. **Zero-network local execution:**
+   - **Browser Worker (`@tach-tax/redact/worker`):** Runs inside a `connect-src 'none'` Web Worker using preloaded, SHA-256-verified ArrayBuffers for OCR, ONNX Runtime Web WASM, NER weights, and optional PDF.js WASM image decoders (no `fetch()` calls).
+   - **Node CLI (`tach-redact`) & Node API (`@tach-tax/redact/cli`):** Sets `ORT_DISABLE_TELEMETRY=1` prior to loading optional `onnxruntime-node` so ONNX Runtime telemetry stays off, verifies SHA-256 digests of local OCR and NER assets, and performs zero runtime CDN downloads.
 2. **Three-layer PII detection (including filled AcroForm fields & annotations):**
-   - **Layer 1 (Deterministic patterns):** SSN (dashed, dotted, anchored 9-digit, or IRS 9-digit comb widget), ITIN, masked SSN (`XXX-XX-1234`, `***-**-1234`), anchored DOB, anchored account and ABA routing numbers, email, phone, and opt-in EIN.
-   - **Layer 2 (2D box-anchor spatial engine):** Form-aware IRS box anchors, AcroForm widget field & annotation extraction (burning the entire widget rect when any field value is redacted), inline key-value extraction, header/footer repetition, and adjacent multi-token document-wide propagation.
-   - **Layer 3 (Optional local ONNX NER):** Plugs into Apache-2.0 `Mozilla/smart-pii-redactor-v1-onnx` (`model_q4.onnx`, SHA-256 verified) on non-tabular blocks for `PERSON` and `STREET_ADDRESS`, paired with an empirically verified financial-institution allowlist and two-tier legal-entity suffix guard.
-3. **Tax-figure protection:** Dollar amounts, share counts, percentages, non-DOB trade dates, U.S. state codes (in state/address context), W-2 Box 12/14 codes, Form 8949 codes, CUSIPs, and employer/payer names and EINs (by default) are protected from automated removal.
-4. **Raster burn + rebuilt clean text layer:** Each page is rendered to pixels, redacted with opaque labelled bars (`[SSN]`, `[NAME]`, `[ADDR]`, `[ACCT]`), and written into a brand-new `pdf-lib` PDF without original content streams, XMP `/Metadata`, AcroForm fields, or annotations (writing standard `pdf-lib` `/Info` fields with Producer set to `tach-redact`). A fresh invisible text layer is rebuilt from surviving visible tokens plus `[REDACTED:TYPE]` markers.
-5. **Offline local OCR fallback:** Image-only, image-covered (`>= 50%` page area), opaque-annotation, or rotated scans (`0°/90°/180°/270°`, plus small-angle tilt deskew) run offline using `tesseract.js-core` WASM with SHA-256-verified `tessdata_fast` v4.1.0 `eng.traineddata` (zero CDN downloads).
-6. **Fail-closed self-audit:** Re-reads the rebuilt PDF text layer, checks residual PII patterns (including spatial SSN anchors), inspects PDF catalog/page/`/Info` structure via `pdf-lib`, and verifies painted bar opacity. By default, outputs that fail self-audit, fail OCR, or contain unscanned pages are blocked unless `--allow-unverified` is explicitly passed.
+   - **Layer 1 (Deterministic patterns):** SSN (dashed, dotted, space/comb-split, anchored 9-digit, bare 9-digit on tax forms, IRS 9-digit comb widgets), ITIN, masked SSN (`XXX-XX-1234`, `***-**-1234`, `###-##-1234`), label-anchored DOB (`MM/DD/YYYY`, `YYYY-MM-DD`, `Month DD, YYYY`, `DD Month YYYY`), anchored account/checking/savings/customer/ABA routing numbers, valid IBANs, label-anchored driver's license / passport / state ID numbers, email, phone, and opt-in EIN.
+   - **Layer 2 (2D box-anchor spatial engine):** Form-aware IRS box anchors (including taxpayer, spouse, and dependent roles), AcroForm widget field & appearance extraction, inline key-value extraction, rotated text normalization (`0°/90°/180°/270°`), header/footer repetition, and document-wide propagation.
+   - **Layer 3 (Optional local ONNX NER):** Plugs into Apache-2.0 `Mozilla/smart-pii-redactor-v1-onnx` (`model_q4.onnx`, SHA-256 verified) on non-tabular blocks for `PERSON` and `STREET_ADDRESS`, paired with a verified financial-institution allowlist and legal-entity suffix guard.
+3. **Tax-figure protection:** Dollar amounts, share counts, percentages, non-DOB trade dates, U.S. state codes (in state/address context), IRS form titles and tax years, W-2 Box 12/14 codes, Form 8949 codes, valid CUSIPs/ISINs, and employer/payer names and EINs (by default) are protected from automated removal.
+4. **Raster burn + rebuilt clean text layer:** Each page is rendered via `pdfjs-dist` (with local `wasmUrl` for CCITT G4 / JBIG2 / JPEG2000 scans), redacted with opaque labelled bars (`[SSN]`, `[NAME]`, `[ADDR]`, `[ACCT]`, `[BARCODE]`), and written into a brand-new `pdf-lib` PDF with no original content streams, XMP `/Metadata`, AcroForm fields, annotations, or `CreationDate`/`ModDate` timestamps (`Producer` is set to `tach-redact`). Invisible (`Tr=3`, zero-opacity) and image-occluded text tokens are dropped and never copied into the rebuilt text layer or `--text-out`.
+5. **Offline local OCR & post-burn pixel verification:** Uses `tesseract.js-core` WASM with SHA-256-verified `tessdata_fast` v4.1.0 `eng.traineddata` for scanned/hybrid/vector-outlined pages and for post-burn OCR verification on the re-encoded output PDF bytes.
+6. **Fail-closed assurance & output withholding:** Re-reads the rebuilt PDF text layer and Flate-decoded content streams, checks per-page form identifier floors across every page, verifies bar opacity on re-encoded pages, and checks for unprotected residual patterns or suspicious digit runs. Blocked jobs withhold output files/bytes unless `--allow-unverified` (or `allowUnverified: true`) is explicitly passed.
 
-## Honest Limit
+## Honest Scope & Limits
 
-Automated detection is a redaction and data-minimization aid and can miss identifiers on unusual layouts, handwritten annotations, or low-resolution scans. **Inspect every redacted page before sharing.**
+- **Supported identifiers:** SSN, ITIN, masked SSN, names (taxpayer, spouse, dependent, recipient), street addresses & ZIP+4 suffixes, label-anchored DOB, label-anchored account/routing/checking/savings/customer numbers, label-anchored driver's license / passport / state ID numbers, emails, phone numbers, 1D/2D barcodes, and opt-in EINs.
+- **Not reliably covered automatically:** Unlabeled arbitrary ID numbers, handwritten notes or signatures, low-resolution/blurry scans, and unusual custom form layouts.
+- **Inspect every redacted page before sharing.** Even when all automated checks pass (`verified`), visual inspection remains essential.
 
-## CLI Usage
+## Quick Start (CLI)
 
-The Node CLI requires optional peer `@napi-rs/canvas` for rendering (and optional `onnxruntime-node` when running with local ONNX NER). Pass `--no-ner` to run deterministic + 2D spatial rules without `onnxruntime-node`.
+The Node CLI requires `@napi-rs/canvas` for rendering. Local OCR data (`eng.traineddata`) is **required** to redact scanned PDFs and to run post-burn pixel verification (without OCR data or local NER assets, digital runs complete with assurance level `review` and exit code `3` unless `--accept-review` is passed).
 
 ```bash
-# Install CLI + native canvas renderer (add onnxruntime-node to enable local NER)
+# 1. Install CLI + native canvas renderer (add onnxruntime-node to enable local NER)
 npm install -g @tach-tax/redact @napi-rs/canvas
 
+# 2. Download & verify local OCR language data (required for scans and pixel verification)
+mkdir -p ~/.cache/tach-redact
+curl -fsSL https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata \
+  -o ~/.cache/tach-redact/eng.traineddata
+echo "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2  $HOME/.cache/tach-redact/eng.traineddata" | sha256sum -c -
+
+# 3. Redact a PDF (deterministic + 2D spatial + OCR; --no-ner produces review -> pass --accept-review for exit 0)
+tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf --no-ner --accept-review
+
 # Or run directly via npx
-npx -p @napi-rs/canvas -p @tach-tax/redact tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf --no-ner
+npx -p @napi-rs/canvas -p @tach-tax/redact tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf --no-ner --accept-review
 
-# Redact a folder of tax PDFs and write clean redacted text copies
-tach-redact ~/taxes-raw/ --out ~/taxes-redacted/ --text-out ~/taxes-text/
+# Redact a folder of tax PDFs (defaults to privacy-safe names: redacted-1.pdf, redacted-2.pdf, ...)
+tach-redact ~/taxes-raw/ --out ~/taxes-redacted/ --text-out ~/taxes-text/ --no-ner --accept-review
 
-# Emit a JSON summary (basenames, counts, normalized boxes, OCR & audit status; no raw PII values)
-tach-redact ./1099B.pdf --out ./1099B.redacted.pdf --report-json
+# Emit a JSON summary (neutral file IDs like file-1, counts, normalized boxes, assurance; zero raw PII)
+tach-redact ./1099B.pdf --out ./1099B.redacted.pdf --report-json --no-ner --accept-review
 ```
 
-### Downloading Optional Local OCR & NER Assets (SHA-256 Verified)
+### Downloading Optional Local ONNX NER Assets (SHA-256 Verified)
 
-Neither the CLI nor the browser worker downloads models at runtime. Place verified files in `$XDG_CACHE_HOME/tach-redact` (default `~/.cache/tach-redact`) or pass `--ocr-data` / `--model-dir`:
+Neither the CLI nor the browser worker downloads models at runtime. Install `onnxruntime-node` and place verified assets in `~/.cache/tach-redact/models/mozilla-smart-pii-v1/` (or set `TACH_REDACT_MODEL_DIR` / `--model-dir`):
 
+- **ONNX NER (`Mozilla/smart-pii-redactor-v1-onnx`, Apache-2.0):**
+  - Model URL: `https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx/resolve/main/onnx/model_q4.onnx`
+    - SHA-256: `d4d7a4f984bd57032bc9a8d4c642879d5b460b995a317082f22d6e5d964c0357`
+  - Tokenizer URL: `https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx/resolve/main/tokenizer.json`
+    - SHA-256: `34db0a1703b637fb1be0fd0a16496d73a0ef728fb37f35bbcfa4936a8f331fe1`
 - **OCR (`tessdata_fast` v4.1.0, Apache-2.0):**
   - URL: `https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata`
-  - Expected SHA-256: `7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2`
+  - SHA-256: `7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2`
   - Default path: `~/.cache/tach-redact/eng.traineddata` (or `TACH_REDACT_OCR_DATA` / `--ocr-data`)
-- **ONNX NER (`Mozilla/smart-pii-redactor-v1-onnx`, Apache-2.0):**
-  - Model URL: `https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx/resolve/main/onnx/model_q4.onnx` (SHA-256 `d4d7a4f984bd57032bc9a8d4c642879d5b460b995a317082f22d6e5d964c0357`)
-  - Tokenizer URL: `https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx/resolve/main/tokenizer.json` (SHA-256 `34db0a1703b637fb1be0fd0a16496d73a0ef728fb37f35bbcfa4936a8f331fe1`)
-  - Default dir: `~/.cache/tach-redact/models/mozilla-smart-pii-v1/` (or `TACH_REDACT_MODEL_DIR` / `--model-dir`)
 
 ### CLI Flags
 
 | Flag | Description |
 | --- | --- |
-| `--out <path>` | Output PDF file or directory (required; must differ from input) |
-| `--report-json` | Emit JSON report to stdout (basenames, counts, normalized boxes, NER, OCR & audit status) |
+| `-o, --out <path>` | Output PDF file or directory (required; must differ from input and cannot be inside input directory) |
+| `--report-json` | Emit JSON summary to stdout (neutral `file-N` IDs, counts, normalized boxes, OCR & assurance status) |
+| `--include-filenames` | Include original input basenames in `--report-json` output (omitted by default to avoid echoing PII filenames) |
 | `--text-out <path>` | Write line-preserving redacted plain text file or directory |
 | `--redact-ein` | Also redact employer/payer EINs (kept visible by default so forms stay distinguishable) |
-| `--no-ner` | Disable optional local ONNX NER layer (run deterministic + 2D spatial only) |
-| `--model-dir <dir>` | Path to local SHA-256-verified `Mozilla/smart-pii-redactor-v1-onnx` directory (or set `TACH_REDACT_MODEL_DIR`) |
-| `--ocr-data <path>` | Path to local SHA-256-verified `eng.traineddata` (or `.gz`) for offline OCR (or set `TACH_REDACT_OCR_DATA`) |
-| `--ocr <auto\|always\|never>` | Local OCR fallback policy (default: `auto`) |
-| `--allow-unverified` | Write output files even if self-audit or OCR verification flags an issue |
+| `--no-ner` | Disable optional local ONNX NER layer (adds `NER_DISABLED` review reason) |
+| `--model-dir <dir>` | Path to local SHA-256-verified `Mozilla/smart-pii-redactor-v1-onnx` directory (or `TACH_REDACT_MODEL_DIR`) |
+| `--ocr-data <path>` | Path to local SHA-256-verified `eng.traineddata` (or `.gz`) (or `TACH_REDACT_OCR_DATA`) |
+| `--ocr <auto\|always\|never>` | Local input OCR policy for scanned pages (default: `auto`; does not disable post-burn pixel verification) |
+| `--no-pixel-verify` | Skip post-burn output pixel OCR verification (adds `PIXEL_VERIFY_SKIPPED` review reason) |
+| `--accept-review` | Exit `0` (instead of `3`) when assurance level is `review` |
+| `--allow-unverified` | Write output files even when assurance level is `blocked` (still exits `1`) |
+| `--keep-filenames` | Preserve relative input paths in directory mode instead of privacy-safe `redacted-N.pdf` names |
+| `-h, --help` | Show CLI usage and exit `0` |
 
-## Programmatic Exports
+### CLI Exit Codes
+
+| Exit Code | Meaning | Output Written by Default |
+| --- | --- | --- |
+| `0` | `verified` (all checks including NER and post-burn pixel verification passed), or `review` with `--accept-review` | Yes |
+| `1` | `blocked` (audit leak, residual pixel finding, unscanned image-only page, image decode failure, or visual bar failure) or fatal runtime error | No (unless `--allow-unverified`, which still exits `1`) |
+| `2` | Invalid or missing CLI arguments | No |
+| `3` | `review` required (missing NER, skipped pixel verification, zero redactions, unmet per-page form floor, unread regions, etc.) | Yes |
+
+## Programmatic Usage
+
+### Exports
 
 - `@tach-tax/redact` / `@tach-tax/redact/core`: Runtime-neutral pure-TypeScript core (zero Node built-ins; runs in browsers, Web Workers, and Node).
 - `@tach-tax/redact/browser`: Browser `OffscreenCanvas`, `pdfjs-dist`, `onnxruntime-web`, and in-thread `tesseract.js-core` OCR adapters.
-- `@tach-tax/redact/worker`: Browser `connect-src 'none'` Web Worker entrypoint.
-- `@tach-tax/redact/cli`: Node.js file/buffer helpers and headless CLI runner.
+- `@tach-tax/redact/worker`: Browser `connect-src 'none'` Web Worker entrypoint (verifies SHA-256 asset digests and returns `type: 'blocked'` without bytes on blocked jobs).
+- `@tach-tax/redact/cli`: Node.js adapters, `redactPdfBufferNode`, `redactPdfFile`, and `runCli`.
+
+### Node Example
+
+```ts
+import { readFileSync, writeFileSync } from 'node:fs';
+import { redactPdfBufferNode, runCli } from '@tach-tax/redact/cli';
+
+const inputBytes = new Uint8Array(readFileSync('sample-w2.pdf'));
+const result = await redactPdfBufferNode(inputBytes, {
+  enableNer: false,
+  ocrMode: 'auto',
+});
+
+if (result.report.assurance.level !== 'blocked') {
+  writeFileSync('sample-w2.redacted.pdf', result.pdfBytes);
+}
+console.log(result.report.assurance.level, result.report.countsByCategory);
+
+// Or invoke the CLI runner programmatically:
+const exitCode = await runCli(['sample-w2.pdf', '--out', 'out.pdf', '--no-ner', '--accept-review']);
+```
+
+### Runtime-Neutral Core Example
+
+```ts
+import { redactPdf } from '@tach-tax/redact';
+
+const result = await redactPdf(pdfBytes, { pdf, canvas, ocr, ner }, {
+  ocrMode: 'auto',
+  verifyOutputPixels: true,
+});
+```
 
 ## License
 
-Apache-2.0 — see [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md). All runtime dependencies use permissive licenses (Apache-2.0, MIT, BSD, ISC, 0BSD, Zlib).
+Apache-2.0 — see [LICENSE](./LICENSE), [NOTICE](./NOTICE), and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md). All runtime dependencies use permissive licenses (Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, 0BSD, ISC, Zlib).

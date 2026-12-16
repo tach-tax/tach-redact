@@ -97,6 +97,10 @@ export interface PageToken {
   readonly widgetRect?: BBox;
   readonly widgetCategory?: 'SSN' | 'COMB9';
   readonly isSubSpanSplit?: boolean;
+  /** True when the PDF operator list drew this text with Tr=3/7 or fill/stroke alpha 0. */
+  readonly invisibleText?: boolean;
+  /** True when a later opaque raster image painted over this text in operator order. */
+  readonly occludedByLaterPaint?: boolean;
 }
 
 export interface PageCoverage {
@@ -125,6 +129,7 @@ export interface PageData {
   readonly hasOpaqueAnnotations?: boolean;
   readonly hasVectorOutlinedText?: boolean;
   readonly hasUnparseableOps?: boolean;
+  readonly hasImageDecodeError?: boolean;
   readonly hasXfa?: boolean;
   readonly appearanceRects?: readonly BBox[];
   readonly emptyAppearanceRects?: readonly BBox[];
@@ -175,6 +180,7 @@ export type AssuranceReasonCode =
   | 'RESIDUAL_PIXEL_FINDING'
   | 'UNSCANNED_PAGE'
   | 'VISUAL_BAR_FAILED'
+  | 'IMAGE_DECODE_FAILED'
   | 'ZERO_REDACTIONS'
   | 'EXPECTED_IDENTIFIER_MISSING'
   | 'NER_UNAVAILABLE'
@@ -184,6 +190,8 @@ export type AssuranceReasonCode =
   | 'PIXEL_VERIFY_SKIPPED'
   | 'OUTPUT_PIXEL_REBURN'
   | 'IDENTIFIER_REJECTED_BY_PROTECTION'
+  | 'PROTECTED_TOKEN_DROPPED'
+  | 'UNVERIFIED_RESIDUAL_CONTENT'
   | 'XFA_UNSUPPORTED';
 
 export interface AssuranceReason {
@@ -200,12 +208,20 @@ export interface AssuranceVerdict {
 
 export type AuditVerdict = 'pass' | 'fail' | 'unverified';
 
+export interface PageFormInstance {
+  readonly pageIndex: number;
+  readonly formTypes: readonly string[];
+  readonly isContinuation?: boolean;
+  readonly minTins?: number;
+}
+
 export interface SelfAuditResult {
   readonly passed: boolean;
   readonly verdict: AuditVerdict;
   readonly leakedValueCount: number;
   readonly leakedBytesCount: number;
   readonly residualPatternCount: number;
+  readonly residualSuspiciousCount?: number;
   readonly residualPixelFindings?: number;
   readonly unverifiedPixelPages?: readonly number[];
   readonly pixelVerificationRun?: boolean;
@@ -215,6 +231,7 @@ export interface SelfAuditResult {
   readonly structuralClean: boolean;
   readonly protectedTokensInput: number;
   readonly protectedTokensPreserved: number;
+  readonly protectedTokensExpected?: number;
   readonly visualBarsVerified: boolean;
   readonly issues: readonly string[];
 }
@@ -227,6 +244,7 @@ export interface RedactionReport {
   readonly nerStatus?: 'loaded' | 'disabled' | 'unavailable';
   readonly redactEin: boolean;
   readonly formTypesDetected: readonly string[];
+  readonly formsByPage?: readonly PageFormInstance[];
   readonly countsByCategory: Readonly<Record<RedactionCategory, number>>;
   readonly totalRedactions: number;
   readonly boxes: readonly PublicRedactionBox[];
@@ -245,6 +263,7 @@ export interface RedactOptions {
   readonly enableNer?: boolean;
   readonly checkInk?: boolean;
   readonly verifyOutputPixels?: boolean;
+  readonly allowUnverified?: boolean;
   readonly manualBoxes?: readonly RedactionSpan[];
 }
 
@@ -253,6 +272,7 @@ export interface RedactResult {
   readonly redactedText: string;
   readonly pageTexts: readonly string[];
   readonly report: RedactionReport;
+  readonly withheld?: boolean;
 }
 
 export interface RenderedPageImage {

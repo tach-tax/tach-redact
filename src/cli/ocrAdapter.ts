@@ -57,7 +57,7 @@ function loadVerifiedTraineddata(filePath: string): Uint8Array {
 
 /**
  * 100% offline Node Tesseract LSTM OCR adapter using tesseract.js-core WASM directly.
- * Delegates rotation + sparse-pass orchestration to shared `core/ocrOrchestrate.ts` (P1-9).
+ * Delegates rotation + sparse-pass orchestration to shared `core/ocrOrchestrate.ts`.
  */
 export class NodeTesseractOcrAdapter implements OcrAdapter {
   private readonly explicitOcrDataPath: string | undefined;

@@ -1,6 +1,6 @@
 import { computeAssurance } from './assurance.ts';
 import { runSelfAudit, verifyOutputPixels } from './audit.ts';
-import { burnAndRebuildPdf } from './burn.ts';
+import { burnAndRebuildPdf, type BurnedPageSurface } from './burn.ts';
 import { bboxIou, normalizeBBox } from './geometry.ts';
 import { detectNerSpans } from './ner.ts';
 import { enrichPagesWithOcr } from './ocr.ts';
@@ -16,6 +16,7 @@ import { detectProtectedSpans, enforceZeroCorruption } from './protect.ts';
 import {
   collectIssuerOwnedTokenIndices,
   detectFormTypes,
+  detectPageFormInstances,
   detectSpatialSpans,
 } from './spatial.ts';
 import { UnigramTokenizer } from './tokenizer.ts';
@@ -152,7 +153,9 @@ export async function redactPdf(
   );
   const pages = ocrOutcome.pages;
   const warnings = [...ocrOutcome.warnings];
+  const formsByPage = detectPageFormInstances(pages);
   const formTypesDetected = detectFormTypes(pages);
+  const imageDecodeErrorPages = pages.filter((p) => p.hasImageDecodeError === true).map((p) => p.pageIndex);
   const hasXfa = pages.some((p) => p.hasXfa === true);
   if (hasXfa) {
     warnings.push('PDF contains an XFA form layer; pdf.js renders an XFA placeholder. Verify output visually.');
@@ -172,7 +175,7 @@ export async function redactPdf(
   for (const page of pages) {
     for (const s of detectPatternSpans(page, { redactEin })) rawCandidates.push(s);
     for (const s of detectSpatialSpans(page, { redactEin })) rawCandidates.push(s);
-    // P1-7: Redact detected 2D barcodes (QR / PDF417) by default
+    // Redact detected 2D barcodes (QR / PDF417) by default
     for (const bb of page.barcodeBoxes ?? []) {
       rawCandidates.push({
         id: `bc_p${page.pageIndex}_${barcodeCounter}`,
@@ -232,20 +235,66 @@ export async function redactPdf(
     checkInk,
   );
 
-  // P0-3: Non-tautological output-pixel OCR closure with 1 automatic re-burn
+  // Post-burn output-pixel OCR closure on the RE-ENCODED output PDF bytes (with 1 automatic re-burn)
   let pixelVerificationRun = false;
   let pixelReburnCount = 0;
   let residualPixelFindings = 0;
   let pixelIssues: readonly string[] = [];
   let unverifiedPixelPages: readonly number[] = [];
+  let postEncodeBarsVerified = burned.visualBarsVerified;
+
+  const renderEncodedSurfacesAndVerifyBars = async (
+    encodedPdfBytes: Uint8Array,
+    barsByPage: ReadonlyMap<number, readonly import('./geometry.ts').RasterBBox[]>,
+    pageCount: number,
+  ): Promise<{ readonly surfaces: BurnedPageSurface[]; readonly barsOk: boolean }> => {
+    const surfaces: BurnedPageSurface[] = [];
+    let barsOk = true;
+    const VERIFY_DPI = 200;
+    for (let pi = 0; pi < pageCount; pi += 1) {
+      const rendered = await adapters.pdf.renderPageToSurface(
+        encodedPdfBytes,
+        pi,
+        VERIFY_DPI,
+        4096,
+        adapters.canvas,
+        false,
+      );
+      const sx = rendered.scaleX ?? rendered.scale;
+      const sy = rendered.scaleY ?? rendered.scale;
+      for (const bar of barsByPage.get(pi) ?? []) {
+        const ink = rendered.surface.sampleInkRatio(
+          Math.floor(bar.x * sx),
+          Math.floor(bar.y * sy),
+          Math.max(2, Math.ceil(bar.w * sx)),
+          Math.max(2, Math.ceil(bar.h * sy)),
+        );
+        if (ink < 0.50) {
+          barsOk = false;
+        }
+      }
+      surfaces.push({
+        pageIndex: pi,
+        surface: rendered.surface,
+        pageWidth: rendered.pageWidth,
+        pageHeight: rendered.pageHeight,
+        scaleX: sx,
+        scaleY: sy,
+        dpi: VERIFY_DPI,
+      });
+    }
+    return { surfaces, barsOk };
+  };
 
   if (shouldVerifyPixels && adapters.ocr !== undefined) {
     pixelVerificationRun = true;
-    const firstClosure = await verifyOutputPixels(burned.burnedSurfaces, finalSpans, redactEin, adapters.ocr);
+    const firstEncoded = await renderEncodedSurfacesAndVerifyBars(burned.pdfBytes, burned.burnedBarsByPage, pages.length);
+    postEncodeBarsVerified = burned.visualBarsVerified && firstEncoded.barsOk;
+    const firstClosure = await verifyOutputPixels(firstEncoded.surfaces, finalSpans, redactEin, adapters.ocr);
     unverifiedPixelPages = firstClosure.unverifiedPages;
     pixelIssues = firstClosure.issues;
     if (firstClosure.findings.length > 0) {
-      // Automatically re-burn ONCE with the newly caught output-pixel spans, then verify again.
+      // Automatically re-burn ONCE with the newly caught output-pixel spans, then verify re-encoded bytes again.
       pixelReburnCount = 1;
       finalSpans = deduplicateSpans([...finalSpans, ...firstClosure.findings]);
       burned = await burnAndRebuildPdf(
@@ -257,7 +306,9 @@ export async function redactPdf(
         adapters.canvas,
         checkInk,
       );
-      const secondClosure = await verifyOutputPixels(burned.burnedSurfaces, finalSpans, redactEin, adapters.ocr);
+      const secondEncoded = await renderEncodedSurfacesAndVerifyBars(burned.pdfBytes, burned.burnedBarsByPage, pages.length);
+      postEncodeBarsVerified = burned.visualBarsVerified && secondEncoded.barsOk;
+      const secondClosure = await verifyOutputPixels(secondEncoded.surfaces, finalSpans, redactEin, adapters.ocr);
       residualPixelFindings = secondClosure.findings.length;
       pixelIssues = secondClosure.issues;
       unverifiedPixelPages = secondClosure.unverifiedPages;
@@ -271,7 +322,7 @@ export async function redactPdf(
     redactEin,
     adapters.pdf,
     {
-      visualBarsVerified: burned.visualBarsVerified,
+      visualBarsVerified: postEncodeBarsVerified,
       barStraddleClean: burned.barStraddleClean,
       unscannedPageCount: ocrOutcome.imageOnlyUnscannedPages.length,
       residualPixelFindings,
@@ -279,6 +330,7 @@ export async function redactPdf(
       pixelReburnCount,
       pixelIssues,
       unverifiedPixelPages,
+      expectedPreservedProtectedTokens: burned.expectedPreservedProtectedTokens,
     },
   );
 
@@ -302,11 +354,16 @@ export async function redactPdf(
       },
   );
 
+  const publicBoxes = toPublicBoxes(finalSpans, pages);
+
   const assurance = computeAssurance({
     formTypesDetected,
+    formsByPage,
+    boxes: publicBoxes,
     countsByCategory: counts,
     totalRedactions,
     imageOnlyUnscannedPages: ocrOutcome.imageOnlyUnscannedPages,
+    imageDecodeErrorPages,
     nerStatus,
     rejectedProtectedCount,
     coverage,
@@ -322,9 +379,10 @@ export async function redactPdf(
     nerStatus,
     redactEin,
     formTypesDetected,
+    formsByPage,
     countsByCategory: counts,
     totalRedactions,
-    boxes: toPublicBoxes(finalSpans, pages),
+    boxes: publicBoxes,
     protectedTokenCount: allProtected.length,
     rejectedProtectedCount,
     droppedHiddenTokenCount: burned.droppedHiddenTokenCount,
@@ -334,10 +392,13 @@ export async function redactPdf(
     warnings,
   };
 
+  // Fail-closed output withholding: withhold PDF bytes and text when assurance is blocked unless explicitly authorized.
+  const withheld = assurance.level === 'blocked' && options.allowUnverified !== true;
   return {
-    pdfBytes: burned.pdfBytes,
-    redactedText: burned.redactedText,
-    pageTexts: burned.pageTexts,
+    pdfBytes: withheld ? new Uint8Array(0) : burned.pdfBytes,
+    redactedText: withheld ? '' : burned.redactedText,
+    pageTexts: withheld ? [] : burned.pageTexts,
     report,
+    ...(withheld ? { withheld: true } : {}),
   };
 }

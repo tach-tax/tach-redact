@@ -63,7 +63,7 @@ async function encodeCanvasBlob(
 
 /**
  * Browser/WebWorker CanvasSurface using OffscreenCanvas (with HTMLCanvasElement fallback).
- * Shares identical luma conversion, ink thresholds, and bar colors with NodeCanvasSurface (P1-9).
+ * Shares identical luma conversion, ink thresholds, and bar colors with NodeCanvasSurface.
  */
 export class BrowserCanvasSurface implements CanvasSurface {
   public readonly width: number;

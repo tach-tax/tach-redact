@@ -1,5 +1,8 @@
-import type { TextLine } from './geometry.ts';
+import { readingGapBetweenTokens, type TextLine } from './geometry.ts';
 import type { OcrWordBox, PageToken } from './types.ts';
+
+const IRS_FORM_TOKEN_RE = /^(?:W-?2[CG]?|W-?4|W-?9|1099-[A-Z]{1,4}|1098(?:-[A-Z])?|1095-[A-Z]|1040(?:-[A-Z]+)?|1042-S|8949|8938|8889|8606|8995|8960|5498(?:-SA)?|3921|3922|K-1|1065|1120-?S|1041)$/i;
+const TAX_YEAR_TOKEN_RE = /^(?:199\d|20[0-3]\d)$/;
 
 function median(values: readonly number[]): number {
   if (values.length === 0) return 0;
@@ -23,7 +26,7 @@ export function isIdentifierShapedOcrWord(text: string): boolean {
 
 /**
  * Drops giant OCR border artifacts (e.g. a table border misread as "L", "E", or "D" with a cell-sized box)
- * that would otherwise wipe out real inner cell words during sparse merge or veto redactions (P1-4).
+ * that would otherwise wipe out real inner cell words during sparse merge or veto redactions.
  */
 export function sanitizeOcrWords(words: readonly OcrWordBox[]): OcrWordBox[] {
   if (words.length === 0) return [];
@@ -73,7 +76,7 @@ function boxIntersects(a: OcrWordBox, b: OcrWordBox, pad: number): boolean {
 }
 
 /**
- * Hardened PSM 3 + PSM 11 OCR word merger (P1-4):
+ * Hardened PSM 3 + PSM 11 OCR word merger:
  *  - Sanitizes giant border-artifact boxes before merging
  *  - Suppresses a sparse word ONLY when >= 50% of its area is covered by kept primary words of similar height
  *  - Admits identifier-shaped sparse words at ANY confidence, and sparse-only alphanumeric words >= 25
@@ -144,9 +147,13 @@ const DIGIT_CONFUSABLE_MAP: Readonly<Record<string, string>> = {
 /**
  * Produces a 1:1 length-preserving digit-confusable view of an OCR token when the token is
  * mostly digits, separators, and confusable glyphs (e.g. `OOO-OO-1234` -> `000-00-1234`,
- * `000-00-l234` -> `000-00-1234`) so regex offsets map directly back to original tokens (P1-4).
+ * `000-00-l234` -> `000-00-1234`) so regex offsets map directly back to original tokens.
  */
 export function confusableDigitView(token: string, forceDigitContext = false): string {
+  const cleanEdge = token.trim().replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
+  if (!forceDigitContext && IRS_FORM_TOKEN_RE.test(cleanEdge)) {
+    return token;
+  }
   if (!forceDigitContext) {
     // Require at least 3 actual digits OR an SSN-like 3-2-4 hyphenated shape with >= 2 digits
     const realDigits = (token.match(/\d/g) ?? []).length;
@@ -179,12 +186,17 @@ export interface CompactDigitRun {
 /**
  * Joins adjacent digit/separator fragments within a single visual segment (respecting column gaps
  * so three separate amount columns `123` | `45` | `6789` are NEVER joined) to recover comb-split
- * or hyphen-split OCR SSNs like `000-00-` + `1234` or `0 0 0 0 0 1 2 3 4` (P1-4).
+ * or hyphen-split OCR SSNs like `000-00-` + `1234` or `0 0 0 0 0 1 2 3 4`.
  */
-export function compactDigitRuns(line: TextLine, forceDigitContext = false): CompactDigitRun[] {
+export function compactDigitRuns(
+  line: TextLine,
+  forceDigitContext = false,
+  ocrUsed = false,
+): CompactDigitRun[] {
   const runs: CompactDigitRun[] = [];
   let curTokens: PageToken[] = [];
   let curDigits = '';
+  let prevWasIrsForm = false;
 
   const flush = (): void => {
     if (curTokens.length >= 2 && curDigits.length >= 9) {
@@ -200,9 +212,25 @@ export function compactDigitRuns(line: TextLine, forceDigitContext = false): Com
 
   for (let i = 0; i < line.tokens.length; i += 1) {
     const tok = line.tokens[i]!;
+    const cleanTok = tok.str.trim().replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
+
+    // Never allow recognized IRS form identifiers (e.g. "1099-B", "1042-S") or their adjacent tax year ("2025")
+    // to enter compact digit-run concatenation.
+    if (!forceDigitContext && IRS_FORM_TOKEN_RE.test(cleanTok)) {
+      flush();
+      prevWasIrsForm = true;
+      continue;
+    }
+    if (!forceDigitContext && prevWasIrsForm && TAX_YEAR_TOKEN_RE.test(cleanTok)) {
+      flush();
+      prevWasIrsForm = false;
+      continue;
+    }
+    prevWasIrsForm = false;
+
     const prev = curTokens[curTokens.length - 1];
     if (prev !== undefined) {
-      const gap = tok.x - (prev.x + prev.w);
+      const gap = readingGapBetweenTokens(prev, tok);
       // Single-digit comb boxes (e.g. W-2 Box a 3-2-4 comb cells) can have ~22pt gaps between the 3-2-4 groups,
       // while multi-digit table columns use a tighter segment threshold.
       const isSingleCharComb = prev.str.length === 1 && tok.str.length === 1;
@@ -218,7 +246,10 @@ export function compactDigitRuns(line: TextLine, forceDigitContext = false): Com
       continue;
     }
 
-    const mapped = confusableDigitView(tok.str, forceDigitContext || (curTokens.length > 0 && tok.str.length <= 4));
+    const mapped =
+      ocrUsed || forceDigitContext
+        ? confusableDigitView(tok.str, forceDigitContext || (curTokens.length > 0 && tok.str.length <= 4))
+        : tok.str;
     const isDigitFragment = /^[\d-\u2010-\u2014]+$/.test(mapped) && /\d/.test(mapped);
     if (isDigitFragment) {
       curTokens.push(tok);

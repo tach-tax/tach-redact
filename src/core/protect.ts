@@ -199,7 +199,7 @@ export function isFinancialInstitutionText(text: string): boolean {
 
 /**
  * Returns the matched normalized financial-institution phrase (if any) so callers can check
- * `isAmbiguousBrandPhrase(phrase)` and require corroboration for person/street-shaped brands (P0-5).
+ * `isAmbiguousBrandPhrase(phrase)` and require corroboration for person/street-shaped brands.
  */
 export function findMatchedFinancialBrandPhrase(text: string): string | null {
   const norm = normalizePhrase(text);
@@ -219,7 +219,7 @@ export function findMatchedFinancialBrandPhrase(text: string): string | null {
 }
 
 /**
- * P0-5: Require strictly MORE than half the words (`> 0.5`) to be boilerplate so 2-word
+ * Require strictly MORE than half the words (`> 0.5`) to be boilerplate so 2-word
  * taxpayer names containing one boilerplate word (`GRANT HILL`, `LARRY PAGE`, `BILL GROSS`,
  * `JOHNNY CASH`) are never suppressed.
  */
@@ -367,7 +367,7 @@ function detectPhraseProtectedSpans(
         const toks = lineTokens.slice(start, start + len);
         const { segTokens } = getLocalSegmentAround(lineTokens, start);
         const segText = segTokens.map((t) => t.str).join(' ');
-        // P0-5: Person-shaped and street-shaped brands require corroboration before being protected.
+        // Person-shaped and street-shaped brands require corroboration before being protected.
         if (isAmbiguousBrandPhrase(matchedBrand) && !hasIssuerCorroboration(segText, lineLower, prevLineLower)) {
           continue;
         }
@@ -521,7 +521,7 @@ function classifySingleTokenProtection(
     return { kind: 'FORM_8949_CODE', tier: 'CONTEXTUAL' };
   }
 
-  // P0-5: Tickers require exact uppercase AND tabular or brokerage/security context (never "JON SNOW").
+  // Tickers require exact uppercase AND tabular or brokerage/security context (never "JON SNOW").
   if (clean === upper && KNOWN_TICKERS.has(upper)) {
     const hasTickerContext =
       isTabularLine ||
@@ -532,7 +532,7 @@ function classifySingleTokenProtection(
     }
   }
 
-  // P0-5: 2-letter US state codes require city-state-ZIP, standalone cell, or state hint without surname shape.
+  // 2-letter US state codes require city-state-ZIP, standalone cell, or state hint without surname shape.
   if (US_STATE_CODES.has(clean)) {
     const nextClean = nextSegTok !== undefined ? stripEdgePunctuation(nextSegTok.str) : '';
     const nextIsZip = /^\d{5}(?:-\d{4})?$/.test(nextClean);
@@ -555,7 +555,7 @@ function classifySingleTokenProtection(
     }
   }
 
-  // P0-5: Full US state and country names need context; never protected inside person names or street names!
+  // Full US state and country names need context; never protected inside person names or street names!
   if (US_STATE_NAMES.has(lower)) {
     const prevClean = prevSegTok !== undefined ? stripEdgePunctuation(prevSegTok.str) : '';
     const nextClean = nextSegTok !== undefined ? stripEdgePunctuation(nextSegTok.str) : '';
@@ -645,7 +645,7 @@ function getTier(prot: ProtectedSpan): ProtectionTier {
 }
 
 /**
- * Single-owner override rule (P0-5):
+ * Single-owner override rule:
  *  - `CONTEXTUAL` never blocks a span whose source is `spatial`, `manual`, or `acroform`.
  *  - `HARD` blocks only on token identity (never box-only overlap), with explicit overrides
  *    for anchored DOB vs TRADE_DATE, anchored ACCOUNT_NUMBER vs SHARE_COUNT/CUSIP, and
@@ -656,6 +656,9 @@ function isAllowedProtectedOverride(candidate: RedactionSpan, prot: ProtectedSpa
 
   const tier = getTier(prot);
   if (tier === 'CONTEXTUAL') {
+    if (prot.kind === 'IRS_FORM_LABEL') {
+      return false;
+    }
     if (candidate.source === 'spatial' || candidate.source === 'acroform' || candidate.source === 'output_closure') {
       return true;
     }
@@ -663,6 +666,10 @@ function isAllowedProtectedOverride(candidate: RedactionSpan, prot: ProtectedSpa
       (candidate.category === 'SSN' || candidate.category === 'ITIN') &&
       candidate.source === 'pattern'
     ) {
+      // Never allow an unanchored pattern SSN/ITIN to override a protected tax year without explicit anchor evidence.
+      if (prot.kind === 'TAX_YEAR') {
+        return candidate.anchorLabel === 'anchored_ssn';
+      }
       return true;
     }
   }
@@ -700,7 +707,7 @@ function isProtectedFromCandidate(candidate: RedactionSpan, prot: ProtectedSpan)
 }
 
 /**
- * Two-tier Zero-Corruption Filter (P0-5):
+ * Two-tier Zero-Corruption Filter:
  *  - `CONTEXTUAL` protections never veto `spatial`, `manual`, or `acroform` spans.
  *  - `HARD` protections veto ONLY on token identity, NEVER on box-only overlap (adjacent boxes
  *    are accepted so `safePaddedBar` clamps padding; hard base-box overlaps increment `rejectedCount`
@@ -749,7 +756,7 @@ export function enforceZeroCorruption(
     const overlapsProtectedToken = cand.tokenIndices.some((idx) => blockedTokenSet.has(idx));
 
     if (!overlapsProtectedToken) {
-      // P0-5 #3: Box-only overlap NEVER rejects an identifier; accept it (bar padding clamps in burn.ts).
+      // Box-only overlap NEVER rejects an identifier; accept it (bar padding clamps in burn.ts).
       // Record review flag only if the candidate's own base box physically overlaps a HARD protected box.
       if (hardActiveProt.some((p) => bboxIntersects(cand.bbox, p.bbox, 0))) unverified += 1;
       else burned += 1;

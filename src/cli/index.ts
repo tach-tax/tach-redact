@@ -1,8 +1,9 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import './ortEnv.ts';
+import { readFileSync } from 'node:fs';
 import { redactPdf } from '../core/pipeline.ts';
 import type { OcrMode, PipelineAdapters, RedactResult } from '../core/types.ts';
 import { NodeCanvasAdapter } from './canvasAdapter.ts';
+import { isSameRealPathOrInode, writeFileAtomic } from './fsSafety.ts';
 import { NodeTesseractOcrAdapter, resolveOcrDataPath } from './ocrAdapter.ts';
 import { NodeOnnxNerAdapter, resolveModelPaths } from './onnxAdapter.ts';
 import { NodePdfJsAdapter } from './pdfjsAdapter.ts';
@@ -31,16 +32,18 @@ export async function createNodeAdapters(options: {
   readonly modelDir?: string;
   readonly ocrDataPath?: string;
   readonly ocrMode: OcrMode;
+  readonly verifyOutputPixels?: boolean;
 }): Promise<ManagedNodeAdapters> {
   const pdf = new NodePdfJsAdapter();
   const canvas = await NodeCanvasAdapter.create();
-  const ocrDataResolved = options.ocrMode === 'never' ? null : resolveOcrDataPath(options.ocrDataPath);
+  // Separate input OCR policy (`ocrMode`) from post-burn output pixel verification (`verifyOutputPixels`)
+  // so Node and Browser behave identically when `ocrMode: 'never'` and OCR assets are available.
+  const needsOcrAdapter = options.ocrMode !== 'never' || options.verifyOutputPixels !== false;
+  const ocrDataResolved = needsOcrAdapter ? resolveOcrDataPath(options.ocrDataPath) : null;
   const ocr =
-    options.ocrMode === 'never'
-      ? undefined
-      : ocrDataResolved !== null || options.ocrMode === 'always'
-        ? new NodeTesseractOcrAdapter(options.ocrDataPath)
-        : undefined;
+    needsOcrAdapter && (ocrDataResolved !== null || options.ocrMode === 'always')
+      ? new NodeTesseractOcrAdapter(options.ocrDataPath)
+      : undefined;
   let ner: NodeOnnxNerAdapter | undefined;
   let nerWarning: string | undefined;
 
@@ -79,9 +82,11 @@ export async function redactPdfBufferNode(
 ): Promise<RedactResult> {
   const enableNer = options.enableNer ?? true;
   const ocrMode = options.ocrMode ?? 'auto';
+  const verifyOutputPixels = options.verifyOutputPixels ?? true;
   const managed = await createNodeAdapters({
     enableNer,
     ocrMode,
+    verifyOutputPixels,
     ...(options.modelDir !== undefined ? { modelDir: options.modelDir } : {}),
     ...(options.ocrDataPath !== undefined ? { ocrDataPath: options.ocrDataPath } : {}),
   });
@@ -91,7 +96,8 @@ export async function redactPdfBufferNode(
       ocrMode,
       enableNer,
       checkInk: options.checkInk ?? true,
-      verifyOutputPixels: options.verifyOutputPixels ?? true,
+      verifyOutputPixels,
+      allowUnverified: options.allowUnverified ?? false,
     });
   } finally {
     await managed.dispose();
@@ -104,8 +110,11 @@ export async function redactPdfFile(
   options: NodeRedactOptions & { readonly textOutPath?: string } = {},
   sharedAdapters?: PipelineAdapters,
 ): Promise<{ readonly result: RedactResult; readonly written: boolean }> {
-  if (resolve(inputPath) === resolve(outputPath)) {
+  if (isSameRealPathOrInode(inputPath, outputPath)) {
     throw new Error('Refusing to overwrite input PDF: --out path must differ from input path.');
+  }
+  if (options.textOutPath !== undefined && isSameRealPathOrInode(inputPath, options.textOutPath)) {
+    throw new Error('Refusing to overwrite input PDF: --text-out path must differ from input path.');
   }
 
   const raw = readFileSync(inputPath);
@@ -119,6 +128,7 @@ export async function redactPdfFile(
       enableNer: options.enableNer ?? true,
       checkInk: options.checkInk ?? true,
       verifyOutputPixels: options.verifyOutputPixels ?? true,
+      allowUnverified: options.allowUnverified ?? false,
     });
   } else {
     result = await redactPdfBufferNode(inputBytes, options);
@@ -129,16 +139,15 @@ export async function redactPdfFile(
     return { result, written: false };
   }
 
-  mkdirSync(dirname(outputPath), { recursive: true });
-  writeFileSync(outputPath, result.pdfBytes);
+  writeFileAtomic(outputPath, result.pdfBytes);
   if (options.textOutPath !== undefined) {
-    mkdirSync(dirname(options.textOutPath), { recursive: true });
-    writeFileSync(options.textOutPath, result.redactedText, 'utf8');
+    writeFileAtomic(options.textOutPath, result.redactedText, 'utf8');
   }
   return { result, written: true };
 }
 
 export { NodeCanvasAdapter, NodeCanvasSurface } from './canvasAdapter.ts';
+export { CliUsageError, parseCliArgs, runCli, type CliIo, type ParsedCliArgs } from './cli.ts';
 export { NodeTesseractOcrAdapter, resolveOcrDataPath } from './ocrAdapter.ts';
 export { NodeOnnxNerAdapter, resolveModelPaths } from './onnxAdapter.ts';
 export { NodePdfJsAdapter } from './pdfjsAdapter.ts';

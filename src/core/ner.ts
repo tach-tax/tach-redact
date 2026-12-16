@@ -58,7 +58,7 @@ export function titleCaseAllCapsLinePreserveLength(line: string): string {
 }
 
 /**
- * P1-6: Do NOT skip 1095-A covered-individual or 1040 dependent rows just because they contain
+ * Do NOT skip 1095-A covered-individual or 1040 dependent rows just because they contain
  * 2+ dates (e.g. DOB + coverage start/end dates). Only skip true numeric/financial transaction rows.
  */
 function isPureTabularRow(seg: LineSegment): boolean {

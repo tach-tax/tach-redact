@@ -453,7 +453,7 @@ export const GOV_AND_TAX_AGENCY_PHRASES: readonly string[] = [
 /**
  * Tier 1: Unambiguous legal-entity suffixes (never a human surname or personal living trust).
  * Safe to run at 2D line-segment level in protect.ts / ner.ts (NOT just on the stripped NER span!).
- * P0-5: N.A., S.A., P.C., L.P. require dots (never bare "NA"/"SA" colliding with "KIM NA" / "ANA SA")
+ * N.A., S.A., P.C., L.P. require dots (never bare "NA"/"SA" colliding with "KIM NA" / "ANA SA")
  * or a preceding corporate noun, and never apply when recipient-anchored.
  */
 const TIER1_LEGAL_ENTITY_SUFFIX_RE =
@@ -492,7 +492,7 @@ const CORPORATE_OR_INSTITUTION_NOUN_RE =
 const STREET_WORD_BRAND_RE = /\b(?:street|road|avenue|lane|drive|boulevard|court|way|place|third)\b/i;
 
 /**
- * Generated at module load from CONFIRMED_NER_FINANCIAL_INSTITUTION_PHRASES (P0-5):
+ * Generated at module load from CONFIRMED_NER_FINANCIAL_INSTITUTION_PHRASES:
  * Two- or three-token alphabetic brand phrases with no corporate/financial noun
  * (e.g. "alex brown", "edward jones", "raymond james", "john hancock", "william blair")
  * plus street-word brand phrases ("sixth street", "laurel road", "jane street", "fifth third").

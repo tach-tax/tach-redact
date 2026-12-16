@@ -1,18 +1,35 @@
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { extractPagesWithPdfjs, type PdfJsModuleLike } from '../core/pdfjsExtract.ts';
 import type { CanvasAdapter, CanvasSurface, PageData, PdfExtractorAdapter } from '../core/types.ts';
 import { NodeCanvasSurface } from './canvasAdapter.ts';
 
+const require = createRequire(import.meta.url);
+const PDFJS_ROOT = dirname(require.resolve('pdfjs-dist/package.json'));
+
+function localPdfjsResourceOptions(): Record<string, unknown> {
+  return {
+    useSystemFonts: true,
+    wasmUrl: `${join(PDFJS_ROOT, 'wasm')}/`,
+    standardFontDataUrl: `${join(PDFJS_ROOT, 'standard_fonts')}/`,
+    cMapUrl: `${join(PDFJS_ROOT, 'cmaps')}/`,
+    cMapPacked: true,
+  };
+}
+
 /**
  * Node pdfjs-dist adapter: delegates extraction to shared core `extractPagesWithPdfjs`
- * and always renders pages through pdf.js onto `NodeCanvasSurface` (zero native-JPEG bypass drift).
+ * and always renders pages through pdf.js onto `NodeCanvasSurface` with local wasm/cmaps/fonts.
  */
 export class NodePdfJsAdapter implements PdfExtractorAdapter {
   public async extractPages(pdfBytes: Uint8Array): Promise<readonly PageData[]> {
     // pdfjs-dist legacy module implements getDocument/Util/OPS matching PdfJsModuleLike.
-    return extractPagesWithPdfjs(pdfjs as unknown as PdfJsModuleLike, pdfBytes, {
-      useSystemFonts: true,
-    });
+    return extractPagesWithPdfjs(
+      pdfjs as unknown as PdfJsModuleLike,
+      pdfBytes,
+      localPdfjsResourceOptions(),
+    );
   }
 
   public async renderPageToSurface(
@@ -33,7 +50,7 @@ export class NodePdfJsAdapter implements PdfExtractorAdapter {
     const dataCopy = new Uint8Array(pdfBytes);
     const loadingTask = pdfjs.getDocument({
       data: dataCopy,
-      useSystemFonts: true,
+      ...localPdfjsResourceOptions(),
       verbosity: 0,
     });
 

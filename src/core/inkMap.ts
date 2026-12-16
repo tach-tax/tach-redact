@@ -1,7 +1,7 @@
 import { asRasterBBox, type RasterBBox } from './geometry.ts';
 import type { BBox, LumaImage } from './types.ts';
 
-/** Unified bar colors and pixel ink thresholds shared by Node CLI and Browser Web Worker (P1-9). */
+/** Unified bar colors and pixel ink thresholds shared by Node CLI and Browser Web Worker. */
 export const BAR_FILL_COLOR = '#000000';
 export const BAR_LABEL_COLOR = '#FFFFFF';
 export const INK_LUMA_THRESHOLD = 200;
@@ -31,7 +31,7 @@ export interface InkAnalysisResult {
 
 /**
  * Converts RGBA ImageData bytes to 8-bit luma composited over white (0 = black, 255 = white).
- * Single shared implementation for both NodeCanvasSurface and BrowserCanvasSurface (P1-9).
+ * Single shared implementation for both NodeCanvasSurface and BrowserCanvasSurface.
  */
 export function rgbaToLuma(rgba: Uint8ClampedArray, width: number, height: number): Uint8Array {
   const count = width * height;
@@ -51,7 +51,7 @@ export function rgbaToLuma(rgba: Uint8ClampedArray, width: number, height: numbe
   return out;
 }
 
-/** Unified ink ratio computation over a LumaImage rect (P1-9). */
+/** Unified ink ratio computation over a LumaImage rect. */
 export function sampleInkRatioFromLuma(
   luma: LumaImage,
   px: number,
@@ -82,7 +82,7 @@ export function sampleInkRatioFromLuma(
 /**
  * Checks whether a non-OCR token's bounding box contains genuine 2D visible glyph ink on the
  * rule-free mask (not merely a 1-2 pt horizontal or vertical grid line with white text punching
- * holes through it, P1-2).
+ * holes through it).
  */
 export function hasVisibleGlyphInk(
   ruleFreeMask: Uint8Array,
@@ -132,7 +132,7 @@ export function hasVisibleGlyphInk(
   const ratio = count / totalPx;
   if (ratio < minInkRatio) return false;
 
-  // R-2 / R-2b / P1-2: Per-row local luma-contrast uniformity gate.
+  // Per-row local luma-contrast uniformity gate.
   // Any opaque cover (tight baseline-to-cap-height or overhanging drawRectangle / Square annotation)
   // produces uniform horizontal rows across the token box (low row-internal luma spread), even when
   // 1-4 rows of the ascent/descent token box remain white paper above or below a tight cover.
@@ -205,7 +205,7 @@ export function buildInkMask(luma: LumaImage, threshold = INK_LUMA_THRESHOLD): U
 /**
  * Strips horizontal and vertical grid rules (>= 18 pt long and <= 2 pt thick) from a binary ink mask.
  * Computes H and V rule pixels against the original mask before subtracting their union so grid
- * intersections and table borders vanish cleanly without affecting text glyphs (P0-1, P1-2).
+ * intersections and table borders vanish cleanly without affecting text glyphs.
  */
 export function removeGridRules(
   mask: Uint8Array,
@@ -539,8 +539,91 @@ export function mergeOcrRegions(
 }
 
 /**
- * Classifies unexplained residual regions with dense, two-directional module structure
- * (>= 0.5 x 0.2 in) as 2D barcodes (QR / PDF417) while rejecting numeric tables and shaded boxes (P1-7).
+ * Detects 1D vertical-bar barcodes (Code 128, Code 39, UPC, IMB) on the raw ink mask BEFORE
+ * grid-rule removal (which otherwise strips vertical bars >= 18pt tall and <= 2.4pt thick).
+ * Requires >= 10 tightly packed parallel vertical bars of consistent height and narrow inter-bar gaps,
+ * so table grids and form borders never trigger false positives.
+ */
+export function detect1DBarcodeRegions(
+  rawUnexplainedMask: Uint8Array,
+  width: number,
+  height: number,
+  scaleX: number,
+  scaleY: number,
+): BBox[] {
+  const comps = findConnectedComponents(rawUnexplainedMask, width, height);
+  interface BarSeg {
+    readonly x: number;
+    readonly y: number;
+    readonly w: number;
+    readonly h: number;
+  }
+  const bars: BarSeg[] = [];
+  for (const c of comps) {
+    const wPt = c.width / scaleX;
+    const hPt = c.height / scaleY;
+    // Tall solid vertical bar segment (0.3..5.5pt wide, 12..90pt tall, tall aspect ratio, mostly filled)
+    if (wPt >= 0.3 && wPt <= 5.5 && hPt >= 12 && hPt <= 90 && hPt >= wPt * 2.5 && c.fillRatio >= 0.78) {
+      bars.push({ x: c.minX / scaleX, y: c.minY / scaleY, w: wPt, h: hPt });
+    }
+  }
+  if (bars.length < 10) return [];
+
+  bars.sort((a, b) => (Math.abs(a.y - b.y) > 4 ? a.y - b.y : a.x - b.x));
+  const visited = new Uint8Array(bars.length);
+  const results: BBox[] = [];
+
+  for (let i = 0; i < bars.length; i += 1) {
+    if (visited[i] === 1) continue;
+    const seed = bars[i]!;
+    visited[i] = 1;
+    const group: BarSeg[] = [seed];
+    const queue: number[] = [i];
+
+    while (queue.length > 0) {
+      const idx = queue.pop()!;
+      const cur = bars[idx]!;
+      for (let j = 0; j < bars.length; j += 1) {
+        if (visited[j] === 1) continue;
+        const cand = bars[j]!;
+        // Bars in one 1D barcode share nearly identical top/bottom alignment and tight horizontal spacing (<= 6pt)
+        if (Math.abs(cand.y - cur.y) > 3.5 || Math.abs(cand.h - cur.h) > Math.max(4, cur.h * 0.25)) continue;
+        const hGap = Math.max(0, Math.max(cand.x - (cur.x + cur.w), cur.x - (cand.x + cand.w)));
+        if (hGap <= 6.0) {
+          visited[j] = 1;
+          group.push(cand);
+          queue.push(j);
+        }
+      }
+    }
+
+    if (group.length < 10) continue;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let barWidthSum = 0;
+    for (const b of group) {
+      if (b.x < minX) minX = b.x;
+      if (b.y < minY) minY = b.y;
+      if (b.x + b.w > maxX) maxX = b.x + b.w;
+      if (b.y + b.h > maxY) maxY = b.y + b.h;
+      barWidthSum += b.w;
+    }
+    const totalW = maxX - minX;
+    const totalH = maxY - minY;
+    const fillFrac = barWidthSum / Math.max(1, totalW);
+    const barsPerInch = group.length / Math.max(0.25, totalW / 72);
+    if (totalW >= 30 && totalH >= 12 && fillFrac >= 0.20 && fillFrac <= 0.80 && barsPerInch >= 12) {
+      results.push({ x: minX, y: minY, w: totalW, h: totalH });
+    }
+  }
+  return results;
+}
+
+/**
+ * Classifies unexplained residual regions with dense 2D module structure (QR / PDF417 / DataMatrix)
+ * while rejecting numeric tables and solid shaded boxes.
  */
 export function detectBarcodeRegions(
   unexplainedMask: Uint8Array,
@@ -588,8 +671,8 @@ export function detectBarcodeRegions(
     const bh = y1 - y0;
     const wPt = bw / scaleX;
     const hPt = bh / scaleY;
-    // Minimum 2D barcode footprint: ~0.50 in x 0.25 in (36pt x 18pt)
-    if (wPt < 36 || hPt < 18) continue;
+    // Allow compact QR (>= 24x24pt) or wide PDF417 (>= 36x14pt)
+    if (!((wPt >= 24 && hPt >= 24) || (wPt >= 36 && hPt >= 14))) continue;
     // Cap huge full-page scans from being misclassified as one giant barcode
     if (wPt > 420 && hPt > 420) continue;
 
@@ -615,13 +698,13 @@ export function detectBarcodeRegions(
     const th = tMaxY - tMinY + 1;
     const twPt = tw / scaleX;
     const thPt = th / scaleY;
-    if (twPt < 36 || thPt < 18) continue;
+    if (!((twPt >= 24 && thPt >= 24) || (twPt >= 36 && thPt >= 14))) continue;
 
     const fillRatio = inkTotal / Math.max(1, tw * th);
-    // 2D barcodes (QR / PDF417) have balanced dense black/white module density (0.30..0.72);
-    // normal text blocks, shaded boxes, and sparse numeric tables fall outside this envelope.
-    if (fillRatio < 0.30 || fillRatio > 0.72) continue;
+    if (fillRatio < 0.22 || fillRatio > 0.78) continue;
 
+    const minRowTrans = Math.max(4, Math.min(6, Math.floor(twPt / 8)));
+    const minColTrans = Math.max(3, Math.min(5, Math.floor(thPt / 8)));
     let totalHTrans = 0;
     let rowsWithHighHTrans = 0;
     let emptyRows = 0;
@@ -638,7 +721,7 @@ export function detectBarcodeRegions(
       }
       if (rowInk === 0) emptyRows += 1;
       totalHTrans += trans;
-      if (trans >= 8) rowsWithHighHTrans += 1;
+      if (trans >= minRowTrans) rowsWithHighHTrans += 1;
     }
 
     let totalVTrans = 0;
@@ -656,7 +739,7 @@ export function detectBarcodeRegions(
       }
       if (colInk === 0) emptyCols += 1;
       totalVTrans += trans;
-      if (trans >= 5) colsWithHighVTrans += 1;
+      if (trans >= minColTrans) colsWithHighVTrans += 1;
     }
 
     const emptyRowFrac = emptyRows / Math.max(1, th);
@@ -666,14 +749,22 @@ export function detectBarcodeRegions(
     const highHRowFrac = rowsWithHighHTrans / Math.max(1, th);
     const highVColFrac = colsWithHighVTrans / Math.max(1, tw);
 
-    if (
-      emptyRowFrac <= 0.05 &&
-      emptyColFrac <= 0.05 &&
-      meanHTransPerIn >= 12 &&
-      meanVTransPerIn >= 10 &&
-      highHRowFrac >= 0.70 &&
-      highVColFrac >= 0.60
-    ) {
+    const isQrOrMatrix =
+      emptyRowFrac <= 0.12 &&
+      emptyColFrac <= 0.12 &&
+      meanHTransPerIn >= 10 &&
+      meanVTransPerIn >= 8 &&
+      highHRowFrac >= 0.55 &&
+      highVColFrac >= 0.45;
+    const isPdf417Stacked =
+      emptyRowFrac <= 0.12 &&
+      emptyColFrac <= 0.12 &&
+      meanHTransPerIn >= 18 &&
+      meanVTransPerIn >= 4 &&
+      highHRowFrac >= 0.65 &&
+      highVColFrac >= 0.30;
+
+    if (isQrOrMatrix || isPdf417Stacked) {
       barcodes.push({
         x: tMinX / scaleX,
         y: tMinY / scaleY,
@@ -687,7 +778,7 @@ export function detectBarcodeRegions(
 }
 
 /**
- * Pixel-first unexplained-ink detector (P0-1, P1-7):
+ * Pixel-first unexplained-ink detector:
  *  1. Build ink mask (luma <= 200) and strip H/V grid rules (>= 18pt long, <= 2pt thick)
  *  2. Subtract explained boxes (trusted text-layer tokens dilated by 2 pt)
  *  3. Find glyph-like connected components & cluster by baseline (>= 3 glyphs, non-solid)
@@ -703,12 +794,27 @@ export function findUnexplainedGlyphClusters(
   scaleY = scaleX,
 ): InkAnalysisResult {
   const rawMask = buildInkMask(luma, INK_LUMA_THRESHOLD);
+  const dilateX = Math.max(2, Math.ceil(2 * scaleX));
+  const dilateY = Math.max(2, Math.ceil(2 * scaleY));
+
+  // Detect 1D vertical-bar barcodes BEFORE removeGridRules strips parallel vertical lines.
+  const rawUnexplainedMask = new Uint8Array(rawMask);
+  for (const box of explainedBoxesPt) {
+    const x0 = Math.max(0, Math.floor(box.x * scaleX) - dilateX);
+    const y0 = Math.max(0, Math.floor(box.y * scaleY) - dilateY);
+    const x1 = Math.min(luma.width, Math.ceil((box.x + box.w) * scaleX) + dilateX);
+    const y1 = Math.min(luma.height, Math.ceil((box.y + box.h) * scaleY) + dilateY);
+    for (let y = y0; y < y1; y += 1) {
+      const row = y * luma.width;
+      rawUnexplainedMask.fill(0, row + x0, row + x1);
+    }
+  }
+  const barcode1DBoxes = detect1DBarcodeRegions(rawUnexplainedMask, luma.width, luma.height, scaleX, scaleY);
+
   const ruleFreeMask = removeGridRules(rawMask, luma.width, luma.height, scaleX, scaleY);
 
   // Subtract explained text boxes dilated by 2 pt.
   const unexplainedMask = new Uint8Array(ruleFreeMask);
-  const dilateX = Math.max(2, Math.ceil(2 * scaleX));
-  const dilateY = Math.max(2, Math.ceil(2 * scaleY));
   for (const box of explainedBoxesPt) {
     const x0 = Math.max(0, Math.floor(box.x * scaleX) - dilateX);
     const y0 = Math.max(0, Math.floor(box.y * scaleY) - dilateY);
@@ -719,11 +825,22 @@ export function findUnexplainedGlyphClusters(
       unexplainedMask.fill(0, row + x0, row + x1);
     }
   }
+  // Exclude 1D barcode pixels from 2D barcode & glyph searches
+  for (const bb of barcode1DBoxes) {
+    const x0 = Math.max(0, Math.floor(bb.x * scaleX) - 1);
+    const y0 = Math.max(0, Math.floor(bb.y * scaleY) - 1);
+    const x1 = Math.min(luma.width, Math.ceil((bb.x + bb.w) * scaleX) + 1);
+    const y1 = Math.min(luma.height, Math.ceil((bb.y + bb.h) * scaleY) + 1);
+    for (let y = y0; y < y1; y += 1) {
+      unexplainedMask.fill(0, y * luma.width + x0, y * luma.width + x1);
+    }
+  }
 
   // Detect 2D barcodes on unexplained mask first, then exclude barcode pixels from glyph clustering.
-  const barcodeBoxes = detectBarcodeRegions(unexplainedMask, luma.width, luma.height, scaleX, scaleY);
+  const barcode2DBoxes = detectBarcodeRegions(unexplainedMask, luma.width, luma.height, scaleX, scaleY);
+  const barcodeBoxes = [...barcode1DBoxes, ...barcode2DBoxes];
   const glyphSearchMask = new Uint8Array(unexplainedMask);
-  for (const bb of barcodeBoxes) {
+  for (const bb of barcode2DBoxes) {
     const x0 = Math.max(0, Math.floor(bb.x * scaleX) - 1);
     const y0 = Math.max(0, Math.floor(bb.y * scaleY) - 1);
     const x1 = Math.min(luma.width, Math.ceil((bb.x + bb.w) * scaleX) + 1);
@@ -824,7 +941,7 @@ export function findUnexplainedGlyphClusters(
   };
 }
 
-/** Fast deterministic FNV-1a 64-bit (2x32) pixel hash for region OCR caching (P0-1). */
+/** Fast deterministic FNV-1a 64-bit (2x32) pixel hash for region OCR caching. */
 export function hashLumaRegion(luma: LumaImage, px: number, py: number, pw: number, ph: number): string {
   const x0 = Math.max(0, Math.min(luma.width - 1, Math.floor(px)));
   const y0 = Math.max(0, Math.min(luma.height - 1, Math.floor(py)));
@@ -855,7 +972,7 @@ export function hashLumaRegion(luma: LumaImage, px: number, py: number, pw: numb
 
 /**
  * Extends bar edges outward within the line band until reaching a blank column gap >= 0.25 em,
- * bounded by neighbor tokens so sub-span proportional drift never clips a leading or trailing glyph (P1-1).
+ * bounded by neighbor tokens so sub-span proportional drift never clips a leading or trailing glyph.
  */
 export function snapBarToInkGaps(
   ruleFreeMask: Uint8Array,
@@ -991,7 +1108,7 @@ function isHairlineBorderComponent(
 
 /**
  * Checks whether any non-rule ink component on the pre-burn rule-free mask straddles a redaction bar's edge
- * (i.e. intersects the bar AND extends outside it by > 1 px) (P1-1).
+ * (i.e. intersects the bar AND extends outside it by > 1 px).
  * Ignores straight 1-2px box-grid hairline borders so dense 3-up/4-up forms do not false-block.
  */
 export function componentsStraddling(
