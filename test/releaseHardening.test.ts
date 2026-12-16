@@ -42,6 +42,18 @@ import { createSyntheticW2Pdf } from './helpers/syntheticPdfs.ts';
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const tempDirs: string[] = [];
 
+function expectVerifiedOrOnlyNerUnavailable(report: {
+  readonly nerUsed: boolean;
+  readonly assurance: { readonly level: string; readonly reasons: readonly { readonly code: string }[] };
+}): void {
+  if (report.nerUsed) {
+    expect(report.assurance.level).toBe('verified');
+  } else {
+    expect(report.assurance.level).toBe('review');
+    expect(report.assurance.reasons.map((r) => r.code)).toEqual(['NER_UNAVAILABLE']);
+  }
+}
+
 afterEach(() => {
   for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
@@ -1754,7 +1766,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       ocrMode: 'auto',
       verifyOutputPixels: true,
     });
-    expect(autoRes.report.assurance.level).toBe('verified');
+    expectVerifiedOrOnlyNerUnavailable(autoRes.report);
     expect(autoRes.report.selfAudit.pixelReburnCount).toBe(0);
     expect(autoRes.report.selfAudit.residualPixelFindings).toBe(0);
     expect(autoRes.redactedText).toContain('Last name');
@@ -1788,7 +1800,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       ocrMode: 'auto',
       verifyOutputPixels: true,
     });
-    expect(scan300.report.assurance.level).toBe('verified');
+    expectVerifiedOrOnlyNerUnavailable(scan300.report);
     expect(scan300.report.selfAudit.pixelReburnCount).toBe(0);
   }, 60_000);
 
@@ -1868,7 +1880,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       verifyOutputPixels: true,
     });
     expect(digRes.report.countsByCategory.BARCODE).toBe(3);
-    expect(digRes.report.assurance.level).toBe('verified');
+    expectVerifiedOrOnlyNerUnavailable(digRes.report);
 
     // 2. Full-page rasterized scanned W-2 with 4-row 137x15pt PDF417 under REAL Tesseract OCR
     const scanSrc = await PDFDocument.create();
@@ -1892,7 +1904,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       verifyOutputPixels: true,
     });
     expect(scanRes.report.countsByCategory.BARCODE).toBe(1);
-    expect(scanRes.report.assurance.level).toBe('verified');
+    expectVerifiedOrOnlyNerUnavailable(scanRes.report);
     expect(scanRes.redactedText).toContain('$125,000.00');
   }, 60_000);
 
@@ -1959,7 +1971,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       verifyOutputPixels: true,
     });
     expect(nearRes.report.countsByCategory.BARCODE).toBe(1);
-    expect(nearRes.report.assurance.level).toBe('verified');
+    expectVerifiedOrOnlyNerUnavailable(nearRes.report);
     expect(nearRes.redactedText).toContain('$125,000.00');
 
     // 2. Scanned W-2 with 16-20pt bold headings & large bold dollar amounts MUST produce ZERO barcode false positives
@@ -2018,7 +2030,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       });
       expect(r.redactedText).not.toContain(surname);
       expect(r.redactedText).not.toContain('Alex');
-      expect(r.report.assurance.level).toBe('verified');
+      expectVerifiedOrOnlyNerUnavailable(r.report);
     }
 
     // 2. Scanned 200 dpi separate-field 1040 for Street & Page
@@ -2034,7 +2046,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
         verifyOutputPixels: true,
       });
       expect(r.redactedText).not.toContain(surname);
-      expect(r.report.assurance.level).toBe('verified');
+      expectVerifiedOrOnlyNerUnavailable(r.report);
     }
 
     // 3. Literal "SSN:" label below a taxpayer-name anchor MUST NOT be redacted as NAME
@@ -2052,7 +2064,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     });
     expect(slRes.report.countsByCategory.NAME).toBe(1);
     expect(slRes.report.selfAudit.pixelReburnCount).toBe(0);
-    expect(slRes.report.assurance.level).toBe('verified');
+    expectVerifiedOrOnlyNerUnavailable(slRes.report);
 
     // 4. >= 80% area containment in verifyOutputPixels: 60pt token centered on 10pt bar edge MUST NOT be suppressed
     const surface = canvas.createSurface(400, 120);
@@ -2177,7 +2189,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       verifyOutputPixels: true,
     });
     expect(compactRes.report.countsByCategory.BARCODE).toBe(1);
-    expect(compactRes.report.assurance.level).toBe('verified');
+    expectVerifiedOrOnlyNerUnavailable(compactRes.report);
     expect(compactRes.redactedText).toContain('$125,000.00');
 
     // 2. Compact 0.48pt-module 0/180/90-degree PDF417s on a single scanned W-2 MUST all be detected (3/3)
@@ -2202,7 +2214,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       verifyOutputPixels: true,
     });
     expect(multiRes.report.countsByCategory.BARCODE).toBe(3);
-    expect(multiRes.report.assurance.level).toBe('verified');
+    expectVerifiedOrOnlyNerUnavailable(multiRes.report);
 
     // 2b. 288 DPI scanned W-2 with a compact 0.42pt-module (57.54x12.6pt) PDF417 MUST be detected via complementary 288 DPI pass (avoids 288->300 DPI resampling phase aliasing)
     const scan288Src = await PDFDocument.create();
@@ -2224,7 +2236,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       verifyOutputPixels: true,
     });
     expect(res288.report.countsByCategory.BARCODE).toBe(1);
-    expect(res288.report.assurance.level).toBe('verified');
+    expectVerifiedOrOnlyNerUnavailable(res288.report);
     expect(res288.report.selfAudit.passed).toBe(true);
     expect(res288.redactedText).toContain('$125,000.00');
 

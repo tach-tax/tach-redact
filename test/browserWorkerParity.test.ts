@@ -400,13 +400,18 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     if (nodeOcr !== undefined) await nodeOcr.dispose();
     if (cdp !== null) await cdp.close();
     if (chromeProc !== null && !chromeProc.killed) {
+      const exitPromise = new Promise<void>((r) => {
+        chromeProc!.once('exit', () => r());
+        setTimeout(r, 1500);
+      });
       chromeProc.kill('SIGKILL');
+      await exitPromise;
     }
     if (server !== null) {
       await new Promise<void>((r) => server!.close(() => r()));
     }
     if (tmpDir.length > 0) {
-      rmSync(tmpDir, { recursive: true, force: true });
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
