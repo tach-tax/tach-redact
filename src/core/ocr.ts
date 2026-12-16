@@ -1,16 +1,27 @@
-import { asRasterBBox, bboxFromToken, bboxIntersects, rotateBBoxToUpright, type RasterBBox } from './geometry.ts';
 import {
+  asRasterBBox,
+  bboxFromToken,
+  bboxIntersects,
+  bboxOverlapArea,
+  rotateBBoxToUpright,
+  type RasterBBox,
+} from './geometry.ts';
+import {
+  INK_LUMA_THRESHOLD,
   INK_SCAN_DPI,
   INK_SCAN_MAX_DIM_PX,
+  buildInkMask,
   findUnexplainedGlyphClusters,
   mergeOcrRegions,
 } from './inkMap.ts';
 import { orchestrateRegionOcr } from './ocrOrchestrate.ts';
 import { sanitizeOcrWords } from './ocrText.ts';
+import { detectPdf417ByStartStopPatterns } from './pdf417Detect.ts';
 import { hasUntrustedChars } from './pdfjsExtract.ts';
 import type {
   BBox,
   CanvasAdapter,
+  CanvasSurface,
   OcrAdapter,
   OcrMode,
   OcrRecognitionResult,
@@ -26,7 +37,53 @@ const OCR_AUTO_MIN_CHARS = 10;
 const OCR_IMAGE_COVERAGE_THRESHOLD = 0.5;
 const OCR_MIN_CONFIDENCE_LOW_WORDS = 35;
 const OCR_RENDER_DPI = 300;
+const HIGH_RES_PDF417_DPI = 288;
 const OCR_MAX_DIM_PX = 4096;
+
+function mergeHighResPdf417(
+  surface: CanvasSurface,
+  scaleX: number,
+  scaleY: number,
+  existingBarcodes: readonly RasterBBox[],
+  existingClusters: readonly RasterBBox[],
+): {
+  readonly barcodeBoxes: readonly RasterBBox[];
+  readonly unexplainedClusters: readonly RasterBBox[];
+  readonly addedCount: number;
+} {
+  const luma = surface.readLuma?.();
+  if (luma === undefined) {
+    return { barcodeBoxes: existingBarcodes, unexplainedClusters: existingClusters, addedCount: 0 };
+  }
+  const rawMask = buildInkMask(luma, INK_LUMA_THRESHOLD);
+  const detected = detectPdf417ByStartStopPatterns(rawMask, luma.width, luma.height, scaleX, scaleY);
+  if (detected.length === 0) {
+    return { barcodeBoxes: existingBarcodes, unexplainedClusters: existingClusters, addedCount: 0 };
+  }
+  const merged = [...existingBarcodes];
+  const added: RasterBBox[] = [];
+  for (const box of detected) {
+    const rb = asRasterBBox(box);
+    const dup = merged.some((existing) => {
+      const inter = bboxOverlapArea(rb, existing);
+      if (inter <= 0) return false;
+      const minArea = Math.max(1, Math.min(rb.w * rb.h, existing.w * existing.h));
+      return inter / minArea >= 0.40;
+    });
+    if (!dup) {
+      merged.push(rb);
+      added.push(rb);
+    }
+  }
+  if (added.length === 0) {
+    return { barcodeBoxes: existingBarcodes, unexplainedClusters: existingClusters, addedCount: 0 };
+  }
+  const filteredClusters = existingClusters.filter((uc) => {
+    const ucArea = Math.max(1, uc.w * uc.h);
+    return !added.some((ab) => bboxOverlapArea(uc, ab) / ucArea >= 0.40);
+  });
+  return { barcodeBoxes: merged, unexplainedClusters: filteredClusters, addedCount: added.length };
+}
 
 function isUntrustedToken(t: PageToken): boolean {
   return t.untrusted === true || hasUntrustedChars(t.str);
@@ -356,6 +413,34 @@ export async function enrichPagesWithOcr(
     const needsOcrAuto = hasPagePreSignal || unexplainedClusterBoxes.length > 0 || ocrRegions.length > 0;
     const needsOcr = ocrMode === 'always' ? true : ocrMode === 'never' ? false : needsOcrAuto;
 
+    // On pages that will not take the 300 DPI OCR render path below, run a targeted 288 DPI
+    // structural PDF417 pass whenever raster images, unexplained ink, or barcodes are present so
+    // compact (0.40-0.55 pt module) PDF417 symbols lost at 144 DPI are still caught with zero cost
+    // on plain text-only digital pages.
+    if (
+      (!needsOcr || ocrAdapter === undefined) &&
+      pdfBytes.byteLength > 0 &&
+      (page.hasRasterImages === true || unexplainedClusterBoxes.length > 0 || barcodeBoxes.length > 0)
+    ) {
+      const hiResRendered = await pdfAdapter.renderPageToSurface(
+        pdfBytes,
+        page.pageIndex,
+        HIGH_RES_PDF417_DPI,
+        OCR_MAX_DIM_PX,
+        canvasAdapter,
+        false,
+      );
+      const hiResMerged = mergeHighResPdf417(
+        hiResRendered.surface,
+        hiResRendered.scaleX ?? hiResRendered.scale,
+        hiResRendered.scaleY ?? hiResRendered.scale,
+        barcodeBoxes,
+        unexplainedClusterBoxes,
+      );
+      barcodeBoxes = hiResMerged.barcodeBoxes;
+      unexplainedClusterBoxes = hiResMerged.unexplainedClusters;
+    }
+
     if (!needsOcr) {
       const blockingUnscanned =
         ocrMode === 'never' && (hasPagePreSignal || unexplainedClusterBoxes.length > 0);
@@ -435,6 +520,18 @@ export async function enrichPagesWithOcr(
       false,
     );
 
+    // Reuse the 300 DPI OCR render surface to catch compact PDF417 symbols (0.40-0.55 pt modules
+    // or lightly skewed scans) whose 1-module guard runs blur at the 144 DPI ink-map scan.
+    const hiResOcrMerged = mergeHighResPdf417(
+      rendered.surface,
+      rendered.scaleX ?? rendered.scale,
+      rendered.scaleY ?? rendered.scale,
+      barcodeBoxes,
+      unexplainedClusterBoxes,
+    );
+    barcodeBoxes = hiResOcrMerged.barcodeBoxes;
+    unexplainedClusterBoxes = hiResOcrMerged.unexplainedClusters;
+
     const isPureRasterScan =
       page.tokens.length === 0 && page.hasOpaqueAnnotations !== true && page.hasVectorOutlinedText !== true;
 
@@ -442,23 +539,39 @@ export async function enrichPagesWithOcr(
     if (!isFullPageOcr && rendered.surface.cropRegion !== undefined) {
       const sX = rendered.scaleX ?? rendered.scale;
       const sY = rendered.scaleY ?? rendered.scale;
-      const regionResults = await orchestrateRegionOcr(
-        ocrAdapter,
-        rendered.surface,
-        sX,
-        sY,
-        ocrRegions,
-        regionHashCache,
-        OCR_RENDER_DPI,
-      );
-
-      const allRegionWords: OcrWordBox[] = [];
-      for (const rr of regionResults) {
-        for (const w of rr.words) allRegionWords.push(w);
-      }
+      const activeOcrRegions = ocrRegions.filter((r) => {
+        const area = Math.max(1, r.w * r.h);
+        return !barcodeBoxes.some((bb) => bboxOverlapArea(r, bb) / area >= 0.80);
+      });
+      const regionResults =
+        activeOcrRegions.length > 0
+          ? await orchestrateRegionOcr(
+              ocrAdapter,
+              rendered.surface,
+              sX,
+              sY,
+              activeOcrRegions,
+              regionHashCache,
+              OCR_RENDER_DPI,
+            )
+          : [];
 
       const ptScaleX = rendered.pageWidth / Math.max(1, rendered.surface.width);
       const ptScaleY = rendered.pageHeight / Math.max(1, rendered.surface.height);
+      const allRegionWords: OcrWordBox[] = [];
+      for (const rr of regionResults) {
+        for (const w of rr.words) {
+          if (barcodeBoxes.length > 0) {
+            const cx = ((w.x0 + w.x1) * 0.5) * ptScaleX;
+            const cy = ((w.y0 + w.y1) * 0.5) * ptScaleY;
+            if (barcodeBoxes.some((bb) => cx >= bb.x && cx <= bb.x + bb.w && cy >= bb.y && cy <= bb.y + bb.h)) {
+              continue;
+            }
+          }
+          allRegionWords.push(w);
+        }
+      }
+
       const converted = ocrWordsToPageTokens(allRegionWords, page.pageIndex, ptScaleX, ptScaleY);
       const unreadClusters = unexplainedClusterBoxes.filter((uc) => !clusterHasOcrWord(uc, converted.tokens));
       const explainedByOcr = Math.max(0, unexplainedClusterBoxes.length - unreadClusters.length);
@@ -468,7 +581,7 @@ export async function enrichPagesWithOcr(
         page.tokens,
         converted.tokens,
         page.textWidgetRects ?? [],
-        ocrRegions,
+        activeOcrRegions,
       );
 
       const ocrMeanConf = converted.tokens.length > 0 ? converted.meanConf : null;

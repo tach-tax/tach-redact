@@ -7,7 +7,7 @@ import {
   decodePDFRawStream,
 } from 'pdf-lib';
 import type { BurnedPageSurface } from './burn.ts';
-import { bboxFromToken, bboxOverlapArea, groupTokensIntoLines } from './geometry.ts';
+import { bboxFromToken, groupTokensIntoLines } from './geometry.ts';
 import { sanitizeOcrWords } from './ocrText.ts';
 import { detectPatternSpans, normalizeForPatternDetection } from './patterns.ts';
 import { isTaxFormBoilerplate, isValidCusip, isValidIsin } from './protect.ts';
@@ -31,6 +31,63 @@ const BARE_ZIP_OR_SHORT_NUM_RE = /^\d{4,5}(?:-\d{4})?$/;
 const CURRENCY_OR_NUMERIC_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$/;
 const BAR_PLACEHOLDER_RE = /^\[?(?:REDACTED:)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN|EMAIL|PHONE|BARCODE)\]?$/i;
 const BAR_EXPLICIT_PLACEHOLDER_RE = /^\[(?:REDACTED:)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN|EMAIL|PHONE|BARCODE)\]$/i;
+
+interface ClippedRect {
+  readonly x0: number;
+  readonly y0: number;
+  readonly x1: number;
+  readonly y1: number;
+}
+
+function unionIntervalLength(intervals: [number, number][]): number {
+  if (intervals.length === 0) return 0;
+  intervals.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let curS = intervals[0]![0];
+  let curE = intervals[0]![1];
+  for (let i = 1; i < intervals.length; i += 1) {
+    const [s, e] = intervals[i]!;
+    if (s <= curE) {
+      curE = Math.max(curE, e);
+    } else {
+      total += curE - curS;
+      curS = s;
+      curE = e;
+    }
+  }
+  return total + (curE - curS);
+}
+
+/** Exact 2D geometric union area of axis-aligned rectangles (zero double-counting on overlaps). */
+function unionRectArea(rects: readonly ClippedRect[]): number {
+  if (rects.length === 0) return 0;
+  if (rects.length === 1) {
+    const r = rects[0]!;
+    return Math.max(0, r.x1 - r.x0) * Math.max(0, r.y1 - r.y0);
+  }
+  const xs: number[] = [];
+  for (const r of rects) {
+    xs.push(r.x0, r.x1);
+  }
+  xs.sort((a, b) => a - b);
+  let area = 0;
+  for (let i = 0; i + 1 < xs.length; i += 1) {
+    const xL = xs[i]!;
+    const xR = xs[i + 1]!;
+    const dx = xR - xL;
+    if (dx <= 0) continue;
+    const yIntervals: [number, number][] = [];
+    for (const r of rects) {
+      if (r.x0 <= xL && r.x1 >= xR) {
+        yIntervals.push([r.y0, r.y1]);
+      }
+    }
+    if (yIntervals.length > 0) {
+      area += dx * unionIntervalLength(yIntervals);
+    }
+  }
+  return area;
+}
 
 function isOcrBarTagArtifact(trimmed: string, insideVerifiedBurnedBar: boolean): boolean {
   // Any token with ':', '@', '/', '-', or 2+ digits (e.g. "SSN:900-00-1234", "DOB:04/17/1986",
@@ -439,55 +496,46 @@ export async function verifyOutputPixels(
       const y = Math.max(0, w.y0 * scaleToPtY);
       const width = Math.max(2, (w.x1 - w.x0) * scaleToPtX);
       const height = Math.max(6, (w.y1 - w.y0) * scaleToPtY);
-      const tokBox = { x, y, w: width, h: height };
       const tokArea = Math.max(1, width * height);
       const cx = x + width * 0.5;
       const cy = y + height * 0.5;
-      // Require substantial bounding-box containment inside opacity-verified burned bar(s)
-      // (>= 80% area, OR >= 75% horizontal width overlap with center inside a bar and >= 55% vertical
-      // overlap, accounting for Tesseract PSM 11 vertical box slack around solid black bars) so a
-      // protruding token (e.g. a 60pt name centered on a 10pt bar edge) is NEVER suppressed.
-      let coveredArea = 0;
+      // Require substantial geometric-union containment inside opacity-verified burned bar(s)
+      // (>= 80% exact 2D union area, OR >= 75% horizontal union width with center inside a bar and
+      // >= 50% vertical token-height union coverage, accounting for Tesseract PSM 11 vertical box
+      // slack around solid black bars) so overlapping bars never double-count area and neither
+      // protruding tokens nor thin bars are falsely suppressed.
+      const clippedRects: ClippedRect[] = [];
       const hIntervals: [number, number][] = [];
-      let maxVFrac = 0;
+      const vIntervals: [number, number][] = [];
       let centerInBar = false;
       if (pageBars !== undefined) {
         for (const b of pageBars) {
-          const inter = bboxOverlapArea(tokBox, b);
-          if (inter <= 0) continue;
-          coveredArea += inter;
-          const vOv = Math.min(y + height, b.y + b.h) - Math.max(y, b.y);
-          if (vOv > 0) {
-            const vFrac = Math.max(vOv / Math.max(1, height), vOv / Math.max(1, b.h));
-            if (vFrac > maxVFrac) maxVFrac = vFrac;
-            if (vOv / Math.max(1, Math.min(height, b.h)) >= 0.5) {
-              hIntervals.push([Math.max(x, b.x), Math.min(x + width, b.x + b.w)]);
-            }
+          const ix0 = Math.max(x, b.x);
+          const iy0 = Math.max(y, b.y);
+          const ix1 = Math.min(x + width, b.x + b.w);
+          const iy1 = Math.min(y + height, b.y + b.h);
+          if (ix1 <= ix0 || iy1 <= iy0) continue;
+          clippedRects.push({ x0: ix0, y0: iy0, x1: ix1, y1: iy1 });
+          const hOv = ix1 - ix0;
+          const vOv = iy1 - iy0;
+          if (vOv / Math.max(1, height) >= 0.50) {
+            hIntervals.push([ix0, ix1]);
+          }
+          if (hOv / Math.max(1, width) >= 0.50) {
+            vIntervals.push([iy0, iy1]);
           }
           if (cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h) {
             centerInBar = true;
           }
         }
       }
-      let coveredW = 0;
-      if (hIntervals.length > 0) {
-        hIntervals.sort((a, b) => a[0] - b[0]);
-        let curS = hIntervals[0]![0];
-        let curE = hIntervals[0]![1];
-        for (let hi = 1; hi < hIntervals.length; hi += 1) {
-          const [s, e] = hIntervals[hi]!;
-          if (s <= curE) curE = Math.max(curE, e);
-          else {
-            coveredW += curE - curS;
-            curS = s;
-            curE = e;
-          }
-        }
-        coveredW += curE - curS;
-      }
+      const coveredArea = unionRectArea(clippedRects);
+      const coveredW = unionIntervalLength(hIntervals);
+      const coveredH = unionIntervalLength(vIntervals);
       const insideBurnedBar =
         pageBars !== undefined &&
-        (coveredArea / tokArea >= 0.80 || (centerInBar && coveredW / Math.max(1, width) >= 0.75 && maxVFrac >= 0.55));
+        (coveredArea / tokArea >= 0.80 ||
+          (centerInBar && coveredW / Math.max(1, width) >= 0.75 && coveredH / Math.max(1, height) >= 0.50));
       if (isOcrBarTagArtifact(trimmed, insideBurnedBar)) continue;
       tokens.push({
         str: trimmed,

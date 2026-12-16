@@ -33,7 +33,7 @@ function matchesStartRuns(
   const total = b0 + w1 + b1 + w2 + b2 + w3 + b3 + w4;
   const modPx = total / 17;
   const modPt = modPx / scaleAxis;
-  if (modPt < 0.45 || modPt > 2.5) return 0;
+  if (modPt < 0.36 || modPt > 2.5) return 0;
 
   if (b0 < 5.2 * modPx || b0 > 10.8 * modPx) return 0;
   const maxNarrowB = Math.max(b1, b2, b3);
@@ -70,7 +70,7 @@ function matchesStopRuns(
   const total = b0 + w1 + b1 + w2 + b2 + w3 + b3 + w4 + b4;
   const modPx = total / 18;
   const modPt = modPx / scaleAxis;
-  if (modPt < 0.45 || modPt > 2.5) return 0;
+  if (modPt < 0.36 || modPt > 2.5) return 0;
 
   if (b0 < 4.5 * modPx || b0 > 9.5 * modPx) return 0;
   const maxNarrowB = Math.max(b1, b2, b3, b4);

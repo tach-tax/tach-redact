@@ -1896,7 +1896,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(scanRes.redactedText).toContain('$125,000.00');
   }, 60_000);
 
-  it('detects ISO/IEC 15438 PDF417 placed directly adjacent to printed text (0/90/180 deg) with zero false positives on 16-20pt bold headings, logos, and large dollar amounts', async () => {
+  it('detects ISO/IEC 15438 PDF417 placed directly adjacent to printed text with zero false positives on 16-20pt bold headings, logos, and large dollar amounts', async () => {
     const codewords = [
       [3, 1, 1, 1, 1, 1, 2, 7],
       [2, 2, 1, 2, 3, 1, 2, 4],
@@ -2089,4 +2089,171 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(contRes.findings.some((f) => f.value === 'ExampleName')).toBe(true);
     expect(contRes.findings.some((f) => f.value === 'Piss)')).toBe(false);
   }, 60_000);
+
+  it('catches compact 0.48-0.50pt scanned PDF417s via high-DPI start/stop pass (0/90/180 deg) and enforces exact 2D geometric union bar containment in verifyOutputPixels', async () => {
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
+    const codewords = [
+      [3, 1, 1, 1, 1, 1, 2, 7],
+      [2, 2, 1, 2, 3, 1, 2, 4],
+      [1, 3, 2, 1, 1, 2, 4, 3],
+      [4, 1, 2, 1, 1, 3, 2, 3],
+      [2, 1, 3, 2, 1, 1, 5, 2],
+      [1, 2, 4, 1, 2, 1, 3, 3],
+    ] as const;
+    const startRuns = [8, 1, 1, 1, 1, 1, 1, 3] as const;
+    const stopRuns = [7, 1, 1, 3, 1, 1, 1, 2, 1] as const;
+
+    const drawPdf417 = (
+      page: import('pdf-lib').PDFPage,
+      ox: number,
+      yTop: number,
+      pageH: number,
+      mod: number,
+      rows: number,
+      rowH: number,
+      cwPerRow: number,
+      orient: 0 | 90 | 180,
+    ) => {
+      const totalAlong = (17 + cwPerRow * 17 + 18) * mod;
+      const totalPerp = rows * rowH;
+      const drawRect = (a: number, p: number, da: number, dp: number) => {
+        if (orient === 0) {
+          page.drawRectangle({ x: ox + a, y: pageH - yTop - p - dp, width: da, height: dp, color: rgb(0, 0, 0) });
+        } else if (orient === 180) {
+          page.drawRectangle({
+            x: ox + (totalAlong - a - da),
+            y: pageH - yTop - (totalPerp - p - dp) - dp,
+            width: da,
+            height: dp,
+            color: rgb(0, 0, 0),
+          });
+        } else {
+          page.drawRectangle({ x: ox + p, y: pageH - yTop - a - da, width: dp, height: da, color: rgb(0, 0, 0) });
+        }
+      };
+      let cursor = 0;
+      for (let i = 0; i < startRuns.length; i += 1) {
+        const w = startRuns[i]! * mod;
+        if (i % 2 === 0) drawRect(cursor, 0, w, totalPerp);
+        cursor += w;
+      }
+      for (let r = 0; r < rows; r += 1) {
+        let rc = cursor;
+        for (let cw = 0; cw < cwPerRow; cw += 1) {
+          const runs = codewords[(r * 3 + cw * 5) % codewords.length]!;
+          for (let i = 0; i < runs.length; i += 1) {
+            const w = runs[i]! * mod;
+            if (i % 2 === 0) drawRect(rc, r * rowH, w, rowH);
+            rc += w;
+          }
+        }
+      }
+      cursor += cwPerRow * 17 * mod;
+      for (let i = 0; i < stopRuns.length; i += 1) {
+        const w = stopRuns[i]! * mod;
+        if (i % 2 === 0) drawRect(cursor, 0, w, totalPerp);
+        cursor += w;
+      }
+    };
+
+    // 1. 300 DPI scanned W-2 with a single compact 0.50pt-module (~68.5x15pt) PDF417 (lost at 144 DPI, caught at 300 DPI)
+    const compactSrc = await PDFDocument.create();
+    const cp = compactSrc.addPage([612, 792]);
+    const cf = await compactSrc.embedFont(StandardFonts.Helvetica);
+    cp.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font: cf });
+    cp.drawText('Employee SSN: 900-00-1234', { x: 40, y: 700, size: 11, font: cf });
+    cp.drawText('Employee Name: Alex Example', { x: 40, y: 676, size: 11, font: cf });
+    cp.drawText('Employee Address: 123 Main Street', { x: 40, y: 652, size: 11, font: cf });
+    cp.drawText('Box 1 Wages: $125,000.00', { x: 40, y: 620, size: 11, font: cf });
+    drawPdf417(cp, 72, 697, 792, 0.5, 4, 3.75, 6, 0);
+    const compactRen = await pdf.renderPageToSurface(new Uint8Array(await compactSrc.save()), 0, 300, 4096, canvas, false);
+    const compactScan = await PDFDocument.create();
+    const csp = compactScan.addPage([612, 792]);
+    csp.drawImage(await compactScan.embedPng(await compactRen.surface.toPngBytes()), { x: 0, y: 0, width: 612, height: 792 });
+    const compactRes = await redactPdfBufferNode(new Uint8Array(await compactScan.save()), {
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(compactRes.report.countsByCategory.BARCODE).toBe(1);
+    expect(compactRes.report.assurance.level).toBe('verified');
+    expect(compactRes.redactedText).toContain('$125,000.00');
+
+    // 2. Compact 0.48pt-module 0/180/90-degree PDF417s on a single scanned W-2 MUST all be detected (3/3)
+    const multiSrc = await PDFDocument.create();
+    const mp = multiSrc.addPage([612, 792]);
+    const mf = await multiSrc.embedFont(StandardFonts.Helvetica);
+    mp.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font: mf });
+    mp.drawText('Employee SSN: 900-00-1234', { x: 40, y: 700, size: 11, font: mf });
+    mp.drawText('Employee Name: Alex Example', { x: 40, y: 676, size: 11, font: mf });
+    mp.drawText('Employee Address: 123 Main Street', { x: 40, y: 652, size: 11, font: mf });
+    mp.drawText('Box 1 Wages: $125,000.00', { x: 40, y: 620, size: 11, font: mf });
+    drawPdf417(mp, 72, 500, 792, 0.48, 4, 3.75, 6, 0);
+    drawPdf417(mp, 72, 590, 792, 0.48, 4, 3.75, 6, 180);
+    drawPdf417(mp, 420, 500, 792, 0.55, 4, 3.75, 6, 90);
+    const multiRen = await pdf.renderPageToSurface(new Uint8Array(await multiSrc.save()), 0, 300, 4096, canvas, false);
+    const multiScan = await PDFDocument.create();
+    const msp = multiScan.addPage([612, 792]);
+    msp.drawImage(await multiScan.embedPng(await multiRen.surface.toPngBytes()), { x: 0, y: 0, width: 612, height: 792 });
+    const multiRes = await redactPdfBufferNode(new Uint8Array(await multiScan.save()), {
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(multiRes.report.countsByCategory.BARCODE).toBe(3);
+    expect(multiRes.report.assurance.level).toBe('verified');
+
+    // 3. Exact 2D geometric union containment in verifyOutputPixels (no double-counting overlapping bars, no thin-bar bypass)
+    const surface = canvas.createSurface(1200, 700);
+    const bp = { pageIndex: 0, surface, pageWidth: 432, pageHeight: 252, scaleX: 200 / 72, scaleY: 200 / 72, dpi: 200 };
+    const mkWord = (text: string, x: number, y: number, w: number) => ({
+      text,
+      confidence: 99,
+      x0: (x * 200) / 72,
+      x1: ((x + w) * 200) / 72,
+      y0: (y * 200) / 72,
+      y1: ((y + 10) * 200) / 72,
+    });
+    const unionOcr = {
+      async recognizePage() {
+        return [];
+      },
+      async recognizePng() {
+        return [
+          mkWord('Taxpayer', 20, 30, 40),
+          mkWord('Name:', 65, 30, 30),
+          mkWord('Example', 100, 30, 60),
+          mkWord('Summary', 20, 100, 40),
+        ];
+      },
+    };
+    // Two overlapping bars each intersecting 50% of "Example" (summed = 100%, true geometric union = 55% < 80%) MUST retain finding!
+    const overlapRes = await verifyOutputPixels(
+      [bp],
+      [],
+      false,
+      unionOcr,
+      new Map([[0, [{ x: 100, y: 15, w: 30, h: 25 }, { x: 103, y: 30, w: 30, h: 25 }]]]),
+    );
+    expect(overlapRes.findings.some((f) => f.category === 'NAME' && f.value === 'Example')).toBe(true);
+    // Thin 2pt-tall horizontal bar spanning 83% width but only 20% height (< 50%) MUST retain finding!
+    const thinRes = await verifyOutputPixels(
+      [bp],
+      [],
+      false,
+      unionOcr,
+      new Map([[0, [{ x: 105, y: 34, w: 50, h: 2 }]]]),
+    );
+    expect(thinRes.findings.some((f) => f.category === 'NAME' && f.value === 'Example')).toBe(true);
+    // Full 100% containment bar MUST suppress the OCR artifact inside the bar!
+    const fullRes = await verifyOutputPixels(
+      [bp],
+      [],
+      false,
+      unionOcr,
+      new Map([[0, [{ x: 100, y: 29, w: 60, h: 12 }]]]),
+    );
+    expect(fullRes.findings.some((f) => f.value === 'Example')).toBe(false);
+  }, 90_000);
 });
