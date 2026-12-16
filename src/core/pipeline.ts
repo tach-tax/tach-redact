@@ -296,7 +296,7 @@ export async function redactPdf(
       finalSpans,
       redactEin,
       adapters.ocr,
-      burned.burnedBarsByPage,
+      postEncodeBarsVerified ? burned.burnedBarsByPage : undefined,
     );
     unverifiedPixelPages = firstClosure.unverifiedPages;
     pixelIssues = firstClosure.issues;
@@ -329,7 +329,7 @@ export async function redactPdf(
           finalSpans,
           redactEin,
           adapters.ocr,
-          burned.burnedBarsByPage,
+          postEncodeBarsVerified ? burned.burnedBarsByPage : undefined,
         );
         residualPixelFindings = secondClosure.findings.length;
         pixelIssues = secondClosure.issues;

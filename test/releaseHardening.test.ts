@@ -37,6 +37,7 @@ import { detectWasmCodecPages } from '../src/core/pdfjsExtract.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { detectProtectedSpans, enforceZeroCorruption } from '../src/core/protect.ts';
 import type { PageData, PageToken } from '../src/core/types.ts';
+import { createSyntheticW2Pdf } from './helpers/syntheticPdfs.ts';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const tempDirs: string[] = [];
@@ -1726,5 +1727,172 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(skewRes.report.selfAudit.visualBarsVerified).toBe(true);
     expect(skewRes.report.selfAudit.barStraddleClean).toBe(true);
     expect(skewRes.report.assurance.level).not.toBe('blocked');
+  }, 60_000);
+
+  it('keeps digital realistic 1040 and clean 300 dpi W-2 scan verified without bar-label or Lastname re-burn misfires, and keeps forced-OCR --no-ner 1040 at review (not blocked)', async () => {
+    const doc1040 = await PDFDocument.create();
+    const p = doc1040.addPage([612, 792]);
+    const font = await doc1040.embedFont(StandardFonts.Helvetica);
+    p.drawText('Form 1040 U.S. Individual Income Tax Return 2025', { x: 40, y: 740, size: 12, font });
+    p.drawText('Your first name and middle initial   Last name   Your social security number', { x: 40, y: 716, size: 8, font });
+    p.drawText('Alex M   Example   900-00-1234', { x: 40, y: 702, size: 10, font });
+    p.drawText("If joint return, spouse's first name   Last name   Spouse's social security number", { x: 40, y: 680, size: 8, font });
+    p.drawText('Jordan   Sample   900-00-1235', { x: 40, y: 666, size: 10, font });
+    p.drawText('Home address (number and street)   Apt. no.', { x: 40, y: 644, size: 8, font });
+    p.drawText('742 Evergreen Terrace', { x: 40, y: 630, size: 10, font });
+    p.drawText('City, town, or post office, state, and ZIP code', { x: 40, y: 608, size: 8, font });
+    p.drawText('Bellweather, CO 80301-4455', { x: 40, y: 594, size: 10, font });
+    p.drawText('Dependents:', { x: 40, y: 572, size: 8, font });
+    p.drawText('Riley Example   900-00-1236', { x: 40, y: 558, size: 10, font });
+    p.drawText('1a Wages, salaries, tips .... $125,000.00', { x: 40, y: 526, size: 10, font });
+    p.drawText('35a Refund .... $2,310.00', { x: 40, y: 506, size: 10, font });
+    const bytes1040 = new Uint8Array(await doc1040.save());
+
+    // 1. Default automatic + NER on realistic digital 1040 MUST be verified (0 re-burns, 0 residuals)
+    const autoRes = await redactPdfBufferNode(bytes1040, {
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(autoRes.report.assurance.level).toBe('verified');
+    expect(autoRes.report.selfAudit.pixelReburnCount).toBe(0);
+    expect(autoRes.report.selfAudit.residualPixelFindings).toBe(0);
+    expect(autoRes.redactedText).toContain('Last name');
+    expect(autoRes.redactedText).toContain('$125,000.00');
+    expect(autoRes.redactedText).toContain('$2,310.00');
+
+    // 2. Forced OCR without NER MUST return review (NOT blocked!)
+    const forcedNoNer = await redactPdfBufferNode(bytes1040, {
+      enableNer: false,
+      ocrMode: 'always',
+      verifyOutputPixels: true,
+    });
+    expect(forcedNoNer.report.assurance.level).toBe('review');
+    expect(forcedNoNer.report.selfAudit.residualPixelFindings).toBe(0);
+
+    // 3. Clean 300 dpi W-2 scan with NER + pixel verification MUST return verified (0 re-burns)
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
+    const w2 = await createSyntheticW2Pdf();
+    const ren = await pdf.renderPageToSurface(w2, 0, 300, 4096, canvas, false);
+    const scanDoc = await PDFDocument.create();
+    const sp = scanDoc.addPage([ren.pageWidth, ren.pageHeight]);
+    sp.drawImage(await scanDoc.embedPng(await ren.surface.toPngBytes()), {
+      x: 0,
+      y: 0,
+      width: ren.pageWidth,
+      height: ren.pageHeight,
+    });
+    const scan300 = await redactPdfBufferNode(new Uint8Array(await scanDoc.save()), {
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(scan300.report.assurance.level).toBe('verified');
+    expect(scan300.report.selfAudit.pixelReburnCount).toBe(0);
+  }, 60_000);
+
+  it('detects 3-row and 4-row X=1.0-1.5pt compact PDF417 strips on both digital pages and real-OCR scanned W-2s', async () => {
+    const codewords = [
+      [3, 1, 1, 1, 1, 1, 2, 7],
+      [2, 2, 1, 2, 3, 1, 2, 4],
+      [1, 3, 2, 1, 1, 2, 4, 3],
+      [4, 1, 2, 1, 1, 3, 2, 3],
+      [2, 1, 3, 2, 1, 1, 5, 2],
+      [1, 2, 4, 1, 2, 1, 3, 3],
+      [3, 2, 1, 3, 1, 2, 1, 4],
+      [2, 3, 1, 1, 3, 2, 2, 3],
+    ] as const;
+    const startRuns = [8, 1, 1, 1, 1, 1, 1, 3] as const;
+    const stopRuns = [7, 1, 1, 3, 1, 1, 1, 2, 1] as const;
+
+    const drawPdf417OnPdf = (
+      page: import('pdf-lib').PDFPage,
+      ox: number,
+      yTop: number,
+      pageH: number,
+      mod: number,
+      rows: number,
+      rowH: number,
+      cwPerRow: number,
+    ) => {
+      const totalH = rows * rowH;
+      const yBottom = pageH - yTop - totalH;
+      let x = ox;
+      for (let i = 0; i < startRuns.length; i += 1) {
+        if (i % 2 === 0) page.drawRectangle({ x, y: yBottom, width: startRuns[i]! * mod, height: totalH, color: rgb(0, 0, 0) });
+        x += startRuns[i]! * mod;
+      }
+      for (let r = 0; r < rows; r += 1) {
+        let rx = x;
+        for (let cw = 0; cw < cwPerRow; cw += 1) {
+          const runs = codewords[(r * 3 + cw * 5) % codewords.length]!;
+          for (let i = 0; i < runs.length; i += 1) {
+            if (i % 2 === 0) {
+              page.drawRectangle({
+                x: rx,
+                y: yBottom + (rows - 1 - r) * rowH,
+                width: runs[i]! * mod,
+                height: rowH,
+                color: rgb(0, 0, 0),
+              });
+            }
+            rx += runs[i]! * mod;
+          }
+        }
+      }
+      let sx = x + cwPerRow * 17 * mod;
+      for (let i = 0; i < stopRuns.length; i += 1) {
+        if (i % 2 === 0) page.drawRectangle({ x: sx, y: yBottom, width: stopRuns[i]! * mod, height: totalH, color: rgb(0, 0, 0) });
+        sx += stopRuns[i]! * mod;
+      }
+    };
+
+    // 1. Digital W-2 with 3-row (171x15pt, X=1.0), 4-row (137x15pt, X=1.0), AND 3-row X=1.5 (13.5pt) PDF417 strips
+    const doc = await PDFDocument.create();
+    const p = doc.addPage([612, 792]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    p.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font });
+    p.drawText('Employee SSN: 900-00-1234', { x: 40, y: 700, size: 11, font });
+    p.drawText('Employee Name: Alex Example', { x: 40, y: 676, size: 11, font });
+    p.drawText('Employee Address: 123 Main Street', { x: 40, y: 652, size: 11, font });
+    p.drawText('Box 1 Wages: $125,000.00', { x: 40, y: 620, size: 11, font });
+    drawPdf417OnPdf(p, 60, 345, 792, 1.0, 3, 5.0, 8); // 3-row ~171 x 15pt
+    drawPdf417OnPdf(p, 60, 410, 792, 1.0, 4, 3.75, 6); // 4-row ~137 x 15pt
+    drawPdf417OnPdf(p, 60, 475, 792, 1.5, 3, 4.5, 4); // 3-row X=1.5 ~154 x 13.5pt
+    const digBytes = new Uint8Array(await doc.save());
+
+    const digRes = await redactPdfBufferNode(digBytes, {
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(digRes.report.countsByCategory.BARCODE).toBe(3);
+    expect(digRes.report.assurance.level).toBe('verified');
+
+    // 2. Full-page rasterized scanned W-2 with 4-row 137x15pt PDF417 under REAL Tesseract OCR
+    const scanSrc = await PDFDocument.create();
+    const sp0 = scanSrc.addPage([612, 792]);
+    const sf = await scanSrc.embedFont(StandardFonts.Helvetica);
+    sp0.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font: sf });
+    sp0.drawText('Employee SSN: 900-00-1234', { x: 40, y: 700, size: 11, font: sf });
+    sp0.drawText('Employee Name: Alex Example', { x: 40, y: 676, size: 11, font: sf });
+    sp0.drawText('Employee Address: 123 Main Street', { x: 40, y: 652, size: 11, font: sf });
+    sp0.drawText('Box 1 Wages: $125,000.00', { x: 40, y: 620, size: 11, font: sf });
+    drawPdf417OnPdf(sp0, 60, 395, 792, 1.0, 4, 3.75, 6); // 4-row ~137 x 15pt
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
+    const ren = await pdf.renderPageToSurface(new Uint8Array(await scanSrc.save()), 0, 200, 4096, canvas, false);
+    const scanDoc = await PDFDocument.create();
+    const sp = scanDoc.addPage([612, 792]);
+    sp.drawImage(await scanDoc.embedPng(await ren.surface.toPngBytes()), { x: 0, y: 0, width: 612, height: 792 });
+    const scanRes = await redactPdfBufferNode(new Uint8Array(await scanDoc.save()), {
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
+    });
+    expect(scanRes.report.countsByCategory.BARCODE).toBe(1);
+    expect(scanRes.report.assurance.level).toBe('verified');
+    expect(scanRes.redactedText).toContain('$125,000.00');
   }, 60_000);
 });

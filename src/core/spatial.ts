@@ -378,7 +378,7 @@ function detect1040ExpectedPersonRows(
     if (t.length < 2) return false;
     // Reject another header line (e.g. "If joint return, spouse's first name...", "Home address...", "Income", "Attach Form...")
     if (
-      /\b(?:first\s+name|last\s+name|social\s+security|home\s+address|city,\s*town|dependents:|filing\s+status|wages,\s*salaries|attach\s+form|standard\s+deduction|sign\s+here|refund)\b/i.test(
+      /\b(?:first\s*name|last\s*name|social\s+security|home\s+address|city,\s*town|dependents:|filing\s+status|wages,\s*salaries|total\s+income|digital\s+assets|attach\s+form|standard\s+deduction|sign\s+here|refund)\b/i.test(
         t,
       ) ||
       /^\s*(?:income|deductions|tax\s+and\s+credits|payments|refund|amount\s+you\s+owe)\s*$/i.test(t)
@@ -742,8 +742,12 @@ function isValidSingleWordName(text: string, isRecipientAnchored: boolean): bool
   if (!/^[\p{L}][\p{L}'-]{1,35}$/u.test(cleaned)) return false;
   if (isCorporateEntityText(cleaned, true)) return false;
   if (!isRecipientAnchored && isTaxFormBoilerplate(cleaned)) return false;
-  // Even when recipient-anchored, reject pure form-label words standing alone
-  if (/^(?:first|last|name|initial|middle|none|n\/a|see|instructions|box|line|page|form|total)$/i.test(cleaned)) {
+  // Even when recipient-anchored, reject pure form-label words (including OCR-joined "Lastname"/"Firstname")
+  if (
+    /^(?:first|last|name|firstname|lastname|middle|middleinitial|initial|none|n\/a|see|instructions|box|line|page|form|total|spouse|dependent|taxpayer|employee|recipient|social|security|number|address|street|city|state|zip|wages|refund|income|occupation|signature)$/i.test(
+      cleaned,
+    )
+  ) {
     return false;
   }
   return true;
@@ -1110,7 +1114,9 @@ function resolveAnchorValue(
     const cleanInlineText = cleanInline.map((t) => t.str).join(' ');
     const isColonLessBoilerplateContinuation =
       inlineColonToks.length === 0 &&
-      (/^(?:and|or|of|street|address|zip|code|initial|middle|see|instructions|including|\()/i.test(cleanInlineText) ||
+      (/^(?:and|or|of|street|address|zip|code|initial|middle|first\s*name|last\s*name|see|instructions|including|\()/i.test(
+        cleanInlineText,
+      ) ||
         isTaxFormBoilerplate(cleanInlineText));
     if (
       cleanInline.length > 0 &&
@@ -1134,7 +1140,7 @@ function resolveAnchorValue(
       // Never treat numbered tax lines ("1a Wages, salaries, tips", "35a Refund") or form field headers as person names!
       if (
         /^\s*\d{1,2}[a-z]?\s+[A-Za-z]/i.test(trimmedB) ||
-        /\b(?:wages|salaries|tips|refund|taxable\s+income|total\s+income|adjusted\s+gross|standard\s+deduction|federal\s+income\s+tax|interest\s+income|dividends|withheld|total\s+tax|amount\s+you\s+owe|overpaid|attach\s+form|routing\s+number|filing\s+status|first\s+name|last\s+name|middle\s+initial|if\s+joint\s+return|employee(?:'s|s)?\s+(?:ssn|social\s+security|address)|recipient(?:'s|s)?\s+address|street\s+address|mailing\s+address|social\s+security\s+number|home\s+address|city,\s*town|sign\s+here)\b/i.test(
+        /\b(?:wages|salaries|tips|refund|taxable\s+income|total\s+income|other\s+income|adjusted\s+gross|standard\s+deduction|federal\s+income\s+tax|interest\s+income|dividends|withheld|total\s+tax|amount\s+you\s+owe|overpaid|attach\s+form|routing\s+number|filing\s+status|first\s*name|last\s*name|middle\s*initial|if\s+joint\s+return|digital\s+assets|presidential\s+election|capital\s+gain|estimated\s+tax|schedule\s+[a-z0-9]|third\s+party\s+designee|child\s+tax\s+credit|occupation\b|employee(?:'s|s)?\s+(?:ssn|social\s+security|address)|recipient(?:'s|s)?\s+address|street\s+address|mailing\s+address|social\s+security\s+number|home\s+address|city,\s*town|sign\s+here)\b/i.test(
           trimmedB,
         )
       ) {

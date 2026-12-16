@@ -904,6 +904,7 @@ export function detectBarcodeRegions(
     const minColTrans = thPt < 18 ? 2 : thPt < twPt ? Math.max(3, Math.min(5, Math.floor(thPt / 14))) : Math.max(4, Math.min(6, Math.floor(thPt / 14)));
     let totalHTrans = 0;
     let rowsWithHighHTrans = 0;
+    let rowsWith2HTrans = 0;
     let emptyRows = 0;
     for (let py = tMinY; py <= tMaxY; py += 1) {
       const row = py * width;
@@ -919,10 +920,12 @@ export function detectBarcodeRegions(
       if (rowInk === 0) emptyRows += 1;
       totalHTrans += trans;
       if (trans >= minRowTrans) rowsWithHighHTrans += 1;
+      if (trans >= 2) rowsWith2HTrans += 1;
     }
 
     let totalVTrans = 0;
     let colsWithHighVTrans = 0;
+    let colsWith2VTrans = 0;
     let emptyCols = 0;
     for (let px = tMinX; px <= tMaxX; px += 1) {
       let prev = unexplainedMask[tMinY * width + px] ?? 0;
@@ -937,6 +940,7 @@ export function detectBarcodeRegions(
       if (colInk === 0) emptyCols += 1;
       totalVTrans += trans;
       if (trans >= minColTrans) colsWithHighVTrans += 1;
+      if (trans >= 2) colsWith2VTrans += 1;
     }
 
     const aspect = twPt / Math.max(1, thPt);
@@ -946,6 +950,55 @@ export function detectBarcodeRegions(
     const meanVTransPerIn = (totalVTrans / Math.max(1, tw)) / (thPt / 72);
     const highHRowFrac = rowsWithHighHTrans / Math.max(1, th);
     const highVColFrac = colsWithHighVTrans / Math.max(1, tw);
+    const highH2RowFrac = rowsWith2HTrans / Math.max(1, th);
+    const highV2ColFrac = colsWith2VTrans / Math.max(1, tw);
+
+    // Check for PDF417 solid full-height start/stop bars (>= 85% ink across symbol height near left/right edge
+    // in rawUnexplainedMask ?? unexplainedMask) to separate genuine 3-6 row PDF417 strips from prose/headlines.
+    const barCheckMask = rawUnexplainedMask ?? unexplainedMask;
+    const hasVerticalStartStopBars = (() => {
+      if (!(aspect > 1.35 && twPt >= 40 && thPt >= 12)) return false;
+      const edgePx = Math.max(4, Math.round(tw * 0.25));
+      const padOutPx = Math.ceil(12 * scaleX);
+      let solidCols = 0;
+      const scanRange = (sx0: number, sx1: number) => {
+        for (let px = sx0; px <= sx1; px += 1) {
+          let ink = 0;
+          for (let py = tMinY; py <= tMaxY; py += 1) {
+            if (barCheckMask[py * width + px] === 1) ink += 1;
+          }
+          if (ink / Math.max(1, th) >= 0.85) {
+            solidCols += 1;
+            if (solidCols >= 2) return;
+          }
+        }
+      };
+      scanRange(Math.max(0, tMinX - padOutPx), Math.min(tMaxX, tMinX + edgePx));
+      if (solidCols < 2) scanRange(Math.max(tMinX, tMaxX - edgePx), Math.min(width - 1, tMaxX + padOutPx));
+      return solidCols >= 2;
+    })();
+    const hasHorizontalStartStopBars = (() => {
+      if (!(aspect < 0.74 && thPt >= 40 && twPt >= 12)) return false;
+      const edgePx = Math.max(4, Math.round(th * 0.25));
+      const padOutPx = Math.ceil(12 * scaleY);
+      let solidRows = 0;
+      const scanRange = (sy0: number, sy1: number) => {
+        for (let py = sy0; py <= sy1; py += 1) {
+          const row = py * width;
+          let ink = 0;
+          for (let px = tMinX; px <= tMaxX; px += 1) {
+            if (barCheckMask[row + px] === 1) ink += 1;
+          }
+          if (ink / Math.max(1, tw) >= 0.85) {
+            solidRows += 1;
+            if (solidRows >= 2) return;
+          }
+        }
+      };
+      scanRange(Math.max(0, tMinY - padOutPx), Math.min(tMaxY, tMinY + edgePx));
+      if (solidRows < 2) scanRange(Math.max(tMinY, tMaxY - edgePx), Math.min(height - 1, tMaxY + padOutPx));
+      return solidRows >= 2;
+    })();
 
     // Square 2D matrix (QR / DataMatrix / Aztec): works from 24pt compact up to 90pt+ Version-1 QR
     const isQrOrMatrix =
@@ -960,37 +1013,65 @@ export function detectBarcodeRegions(
       highHRowFrac >= 0.65 &&
       highVColFrac >= 0.60;
 
-    // Stacked 2D barcode (PDF417 & wide 2D module grids): wide aspect, dense horizontal transitions
-    // (>= 16/in for >= 16pt tall; for compact 12-16pt 3-row symbols require >= 35/in, fill >= 0.42,
-    // and highHRowFrac >= 0.88 so single-line 10-12pt scanned text/amounts can NEVER match!).
-    const isCompactPdf417H = thPt < 16;
-    const isPdf417Stacked =
+    // Stacked 2D barcode (PDF417 & wide 2D module grids):
+    //  - Standard tall PDF417 (>= 16pt): >= 16 H-trans/in, >= 3.5 V-trans/in, highVColFrac >= 0.30.
+    //  - Short/compact 3-6 row PDF417 strip (12-28pt, X = 0.6-1.5pt): >= 20 H-trans/in, fill >= 0.42,
+    //    emptyRowFrac <= 0.06, highHRowFrac >= 0.90, >= 1.8 V-trans/in, highV2ColFrac >= 0.12, AND solid
+    //    full-height PDF417 start/stop bar columns (eliminating text/headline/table false positives).
+    const isPdf417StandardH =
       aspect > 1.35 &&
       twPt >= 40 &&
-      thPt >= 12 &&
-      fillRatio >= (isCompactPdf417H ? 0.42 : 0.30) &&
+      thPt >= 16 &&
+      fillRatio >= 0.30 &&
       fillRatio <= 0.78 &&
       emptyRowFrac <= 0.12 &&
       emptyColFrac <= 0.28 &&
-      meanHTransPerIn >= (isCompactPdf417H ? 35 : 16) &&
+      meanHTransPerIn >= 16 &&
       meanVTransPerIn >= 3.5 &&
-      highHRowFrac >= (isCompactPdf417H ? 0.88 : 0.65) &&
+      highHRowFrac >= 0.65 &&
       highVColFrac >= 0.30;
+    const isPdf417ShortH =
+      aspect > 1.35 &&
+      twPt >= 40 &&
+      thPt >= 12 &&
+      fillRatio >= 0.42 &&
+      fillRatio <= 0.78 &&
+      emptyRowFrac <= 0.06 &&
+      emptyColFrac <= 0.28 &&
+      meanHTransPerIn >= 20 &&
+      meanVTransPerIn >= 1.8 &&
+      highHRowFrac >= 0.90 &&
+      highV2ColFrac >= 0.08 &&
+      hasVerticalStartStopBars;
+    const isPdf417Stacked = isPdf417StandardH || isPdf417ShortH;
 
     // 90-degree rotated (vertical) PDF417 symbol: exact transpose of isPdf417Stacked.
-    const isCompactPdf417V = twPt < 16;
-    const isPdf417Vertical =
+    const isPdf417StandardV =
       aspect < 0.74 &&
       thPt >= 40 &&
-      twPt >= 12 &&
-      fillRatio >= (isCompactPdf417V ? 0.42 : 0.30) &&
+      twPt >= 16 &&
+      fillRatio >= 0.30 &&
       fillRatio <= 0.78 &&
       emptyColFrac <= 0.12 &&
       emptyRowFrac <= 0.28 &&
-      meanVTransPerIn >= (isCompactPdf417V ? 35 : 16) &&
+      meanVTransPerIn >= 16 &&
       meanHTransPerIn >= 3.5 &&
-      highVColFrac >= (isCompactPdf417V ? 0.88 : 0.65) &&
+      highVColFrac >= 0.65 &&
       highHRowFrac >= 0.30;
+    const isPdf417ShortV =
+      aspect < 0.74 &&
+      thPt >= 40 &&
+      twPt >= 12 &&
+      fillRatio >= 0.42 &&
+      fillRatio <= 0.78 &&
+      emptyColFrac <= 0.06 &&
+      emptyRowFrac <= 0.28 &&
+      meanVTransPerIn >= 20 &&
+      meanHTransPerIn >= 1.8 &&
+      highVColFrac >= 0.90 &&
+      highH2RowFrac >= 0.08 &&
+      hasHorizontalStartStopBars;
+    const isPdf417Vertical = isPdf417StandardV || isPdf417ShortV;
 
     if (isQrOrMatrix || isPdf417Stacked || isPdf417Vertical) {
       let bx = tMinX / scaleX;
