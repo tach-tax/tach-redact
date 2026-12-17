@@ -6,8 +6,8 @@ import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import TesseractCore from 'tesseract.js-core/tesseract-core-simd-lstm.js';
 import { orchestratePageOcr } from '../core/tesseractEngine.ts';
+import { EXPECTED_ENG_TRAINEDDATA_SHA256 } from '../core/assets.ts';
 import {
-  EXPECTED_ENG_TRAINEDDATA_SHA256,
   parseTesseractTsvWords,
   type TesseractCoreInstance,
 } from '../core/tesseractTsv.ts';

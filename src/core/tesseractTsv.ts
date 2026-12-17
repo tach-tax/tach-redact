@@ -1,42 +1,6 @@
 import { mergeOcrPasses } from './ocrText.ts';
 import type { OcrWordBox, RotationDegrees } from './types.ts';
 
-/**
- * Expected SHA-256 digest of upstream Apache-2.0 tesseract-ocr/tessdata_fast v4.1.0 eng.traineddata (4,113,088 bytes).
- * Source: https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata
- */
-export const EXPECTED_ENG_TRAINEDDATA_SHA256 =
-  '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2';
-
-/**
- * Expected SHA-256 digests of Mozilla/smart-pii-redactor-v1-onnx q4 assets.
- * Source: https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx
- */
-export const EXPECTED_NER_MODEL_Q4_SHA256 =
-  'd4d7a4f984bd57032bc9a8d4c642879d5b460b995a317082f22d6e5d964c0357';
-export const EXPECTED_NER_TOKENIZER_SHA256 =
-  '34db0a1703b637fb1be0fd0a16496d73a0ef728fb37f35bbcfa4936a8f331fe1';
-
-/** Pinned SHA-256 digests of tesseract.js-core@7.0.0 SIMD LSTM WASM binary. */
-export const EXPECTED_TESSERACT_WASM_SHA256 =
-  '34e8d50cac216427d86bf397d610fdd9f49492539bbcdfbfccc4eda20c810bea';
-
-/** Pinned SHA-256 digests of onnxruntime-web@1.31.1 WASM binaries. */
-export const EXPECTED_ORT_WASM_SHA256S: ReadonlySet<string> = new Set([
-  '4b884c203b0fa48d057be3332c65513ff85aa3c5bddd6946acc0fab7ecda001d', // ort-wasm-simd-threaded.wasm
-  '5ab8361783822d02a57d1e97cf2514bceb451a628f2b29ae0d7b6e618201ff8f', // ort-wasm-simd-threaded.jsep.wasm
-  'b89a3efceeb6df2ba29a66fef59f48fd7b7c22a62af54c3cfe05e63863a07fd5', // ort-wasm-simd-threaded.jspi.wasm
-  'ca319e9539cd0f1e291cf56074760121eaf39650f5dbf84b6e52c07f4b2944ec', // ort-wasm-simd-threaded.asyncify.wasm
-]);
-
-/** Pinned SHA-256 digests of pdfjs-dist@5.6.205 / 6.x decoder WASM binaries. */
-export const EXPECTED_PDFJS_WASM_SHA256S: Readonly<Record<string, string>> = {
-  'jbig2.wasm': 'e6bee67724a7b5436fe8162638e3708cfc8d52b6342db69a49715e30ff27cfdc',
-  'openjpeg.wasm': '004a0e62db930ba9ff2a22212f4554d0bb57a0635a8287caf70f98117cee14ba',
-  'qcms_bg.wasm': '663d86126d5f5fcb1c61490f94353e2a8375660b8c5498ab3ebab5a34b08800e',
-  'quickjs-eval.wasm': '7bcacc9f22cacf7e9b23866d2a6d1639693d40c7f144e41b7c69ed37ba9cbe8f',
-};
-
 const TAX_OCR_KEYWORDS = new Set<string>([
   'form', 'w-2', 'w2', '1099', '1099-b', '1099-div', '1099-int', '1099-nec', '1099-sa', '5498-sa',
   '1040', 'ssn', 'tin', 'ein', 'wages', 'tax', 'box', 'recipient', 'employee', 'employer',

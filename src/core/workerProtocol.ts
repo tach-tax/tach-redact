@@ -1,10 +1,14 @@
+import type { PaddleAssets } from './assets.ts';
 import type { OcrMode, RedactionReport } from './types.ts';
+
+export type { PaddleAssets, PaddleVariant } from './assets.ts';
 
 export type WorkerStage = 'init' | 'extract' | 'detect' | 'burn' | 'audit' | 'preview';
 
 export interface InitWorkerRequest {
   readonly type: 'init';
   readonly ortWasmBytes?: ArrayBuffer;
+  readonly paddleAssets?: PaddleAssets;
   readonly nerModelBytes?: ArrayBuffer;
   readonly nerTokenizerJson?: string;
   readonly tesseractWasmBytes?: ArrayBuffer;

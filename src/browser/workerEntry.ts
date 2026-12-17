@@ -6,12 +6,12 @@ import * as pdfjsWorkerModule from 'pdfjs-dist/build/pdf.worker.min.mjs';
 import { redactPdf } from '../core/pipeline.ts';
 import {
   EXPECTED_ENG_TRAINEDDATA_SHA256,
-  EXPECTED_NER_MODEL_Q4_SHA256,
-  EXPECTED_NER_TOKENIZER_SHA256,
-  EXPECTED_ORT_WASM_SHA256S,
+  PADDLE_MODELS,
   EXPECTED_PDFJS_WASM_SHA256S,
   EXPECTED_TESSERACT_WASM_SHA256,
-} from '../core/tesseractTsv.ts';
+} from '../core/assets.ts';
+import { PaddleOcrEngine } from '../core/paddle.ts';
+import { browserOrtRuntime, verifyAssetDigest } from './ortRuntime.ts';
 import type {
   DisposeJobRequest,
   InitWorkerRequest,
@@ -36,6 +36,7 @@ const PREVIEW_MAX_DIM_PX = 1280;
 const pdfAdapter = new BrowserPdfJsAdapter();
 const canvasAdapter = new BrowserCanvasAdapter();
 let nerAdapter: BrowserOnnxNerAdapter | null = null;
+let paddle: PaddleOcrEngine | null = null;
 let ocrAdapter: BrowserTesseractOcrAdapter | null = null;
 
 interface StoredJobPdfs {
@@ -81,30 +82,11 @@ async function renderSinglePreview(pdfBytes: Uint8Array, pageIndex: number): Pro
   }
 }
 
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  if (typeof globalThis.crypto?.subtle?.digest !== 'function') {
-    throw new Error('Web Crypto SHA-256 verification is unavailable in this worker environment.');
-  }
-  const copy = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(copy).set(bytes);
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', copy);
-  const out = new Uint8Array(digest);
-  let hex = '';
-  for (let i = 0; i < out.length; i += 1) {
-    hex += out[i]!.toString(16).padStart(2, '0');
-  }
-  return hex;
-}
-
-async function verifyAssetDigest(bytes: Uint8Array, expected: string | ReadonlySet<string>, label: string): Promise<void> {
-  const actual = await sha256Hex(bytes);
-  const ok = typeof expected === 'string' ? actual === expected : expected.has(actual);
-  if (!ok) {
-    throw new Error(`SHA-256 integrity mismatch for ${label}: received digest ${actual}.`);
-  }
-}
-
 async function handleInit(req: InitWorkerRequest): Promise<void> {
+  if (paddle !== null) {
+    await paddle.dispose();
+    paddle = null;
+  }
   if (nerAdapter !== null) {
     await nerAdapter.dispose();
     nerAdapter = null;
@@ -147,11 +129,7 @@ async function handleInit(req: InitWorkerRequest): Promise<void> {
         throw new Error('Preloaded ortWasmBytes is required for zero-network browser NER initialization.');
       }
       const modelBytes = new Uint8Array(req.nerModelBytes);
-      const tokenizerBytes = new TextEncoder().encode(req.nerTokenizerJson);
       const wasmBinary = new Uint8Array(req.ortWasmBytes);
-      await verifyAssetDigest(modelBytes, EXPECTED_NER_MODEL_Q4_SHA256, 'ONNX NER model');
-      await verifyAssetDigest(tokenizerBytes, EXPECTED_NER_TOKENIZER_SHA256, 'ONNX NER tokenizer');
-      await verifyAssetDigest(wasmBinary, EXPECTED_ORT_WASM_SHA256S, 'ONNX Runtime Web WASM');
       nerAdapter = await BrowserOnnxNerAdapter.loadFromBuffers({
         modelBytes,
         tokenizerJson: req.nerTokenizerJson,
@@ -166,7 +144,26 @@ async function handleInit(req: InitWorkerRequest): Promise<void> {
   }
 
   let ocrWarning: string | undefined;
-  if (req.tesseractWasmBytes !== undefined && req.tesseractLangBytes !== undefined) {
+  if (req.paddleAssets !== undefined) {
+    try {
+      if (!req.ortWasmBytes?.byteLength) throw new Error('Preloaded ortWasmBytes required for Paddle OCR.');
+      const { variant, detBytes, recBytes, dictText } = req.paddleAssets;
+      if (variant !== 'tiny' && variant !== 'small') throw new Error('Invalid Paddle OCR variant.');
+      if (!(detBytes instanceof ArrayBuffer) || !(recBytes instanceof ArrayBuffer) || typeof dictText !== 'string') {
+        throw new Error('Expected owned Paddle model buffers and UTF-8 recognition YAML.');
+      }
+      const config = PADDLE_MODELS[variant];
+      const det = new Uint8Array(detBytes);
+      const rec = new Uint8Array(recBytes);
+      await verifyAssetDigest(det, config.det.onnx, 'PP-OCRv6 detector');
+      await verifyAssetDigest(rec, config.rec.onnx, 'PP-OCRv6 recognizer');
+      await verifyAssetDigest(new TextEncoder().encode(dictText), config.rec.yml, 'PP-OCRv6 dictionary');
+      const runtime = await browserOrtRuntime(new Uint8Array(req.ortWasmBytes));
+      paddle = await PaddleOcrEngine.create(runtime, variant, det, rec, dictText);
+    } catch (err) {
+      ocrWarning = `Local Paddle OCR could not initialize: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  } else if (req.tesseractWasmBytes !== undefined && req.tesseractLangBytes !== undefined) {
     try {
       const wasmBinary = new Uint8Array(req.tesseractWasmBytes);
       const langBytes = new Uint8Array(req.tesseractLangBytes);
@@ -188,7 +185,7 @@ async function handleInit(req: InitWorkerRequest): Promise<void> {
     type: 'ready',
     nerReady: nerAdapter !== null,
     ...(nerWarning !== undefined ? { nerWarning } : {}),
-    ocrReady: ocrAdapter !== null,
+    ocrReady: paddle !== null || ocrAdapter !== null,
     ...(ocrWarning !== undefined ? { ocrWarning } : {}),
     ...(pdfjsWasmWarning !== undefined ? { pdfjsWasmWarning } : {}),
   });
@@ -216,6 +213,7 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
     {
       pdf: pdfAdapter,
       canvas: canvasAdapter,
+      ...(paddle !== null ? { ocrEngine: paddle } : {}),
       ...(ocrAdapter !== null ? { ocr: ocrAdapter } : {}),
       ...(req.enableNer && nerAdapter !== null ? { ner: nerAdapter } : {}),
     },
@@ -320,36 +318,22 @@ globalThis.addEventListener('messageerror', () => {
   });
 });
 
+// Serialize re-initialization with inference so an active session cannot be released mid-job.
+let pending = Promise.resolve();
 globalThis.addEventListener('message', (event: Event) => {
   const data: unknown = Reflect.get(event, 'data');
   if (!isWorkerRequest(data)) return;
-  if (data.type === 'init') {
-    void handleInit(data).catch((err: unknown) => {
-      postWorkerMessage({
-        type: 'error',
-        message: err instanceof Error ? err.message : String(err),
-      });
-    });
-    return;
-  }
-  if (data.type === 'dispose_job') {
-    handleDisposeJob(data);
-    return;
-  }
-  if (data.type === 'render_page') {
-    void handleRenderPage(data).catch((err: unknown) => {
-      postWorkerMessage({
-        type: 'error',
-        jobId: data.jobId,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    });
-    return;
-  }
-  void handleRedact(data).catch((err: unknown) => {
+  pending = pending.then(async () => {
+    switch (data.type) {
+      case 'init': return handleInit(data);
+      case 'dispose_job': return handleDisposeJob(data);
+      case 'render_page': return handleRenderPage(data);
+      case 'redact': return handleRedact(data);
+    }
+  }).catch((err: unknown) => {
     postWorkerMessage({
       type: 'error',
-      jobId: data.jobId,
+      ...(data.type !== 'init' ? { jobId: data.jobId } : {}),
       message: err instanceof Error ? err.message : String(err),
     });
   });

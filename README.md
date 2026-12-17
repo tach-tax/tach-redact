@@ -6,14 +6,14 @@ Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/S
 
 1. **Zero-network local execution:**
    - **Browser Worker (`@tach-tax/redact/worker`):** Runs inside a `connect-src 'none'` Web Worker using preloaded, SHA-256-verified ArrayBuffers for OCR, ONNX Runtime Web WASM, NER weights, and optional PDF.js WASM image decoders (`openjpeg.wasm`, `jbig2.wasm`, `qcms_bg.wasm`) with zero `fetch()` calls.
-   - **Node CLI (`tach-redact`) & Node API (`@tach-tax/redact/cli`):** Sets `ORT_DISABLE_TELEMETRY=1` on the main thread prior to loading optional `onnxruntime-node` so ONNX Runtime telemetry stays off, verifies SHA-256 digests of local OCR and NER assets, and performs zero runtime CDN downloads. When running inside Node `worker_threads` with NER enabled, set `ORT_DISABLE_TELEMETRY=1` in the parent process environment before spawning the worker (otherwise NER fails closed to unavailable rather than loading `onnxruntime-node`).
+   - **Node CLI (`tach-redact`) & Node API (`@tach-tax/redact/cli`):** Sets `ORT_DISABLE_TELEMETRY=1` on the main thread prior to loading optional `onnxruntime-node` so ONNX Runtime telemetry stays off, verifies SHA-256 digests of local OCR and NER assets, and performs zero runtime CDN downloads. When running inside Node `worker_threads` with NER or Paddle enabled, set `ORT_DISABLE_TELEMETRY=1` in the parent process environment before spawning the worker (otherwise NER fails closed to unavailable rather than loading `onnxruntime-node`).
 2. **Three-layer PII detection (including filled AcroForm fields & annotations):**
    - **Layer 1 (Deterministic patterns):** SSN (dashed, dotted, space/comb-split, label-anchored 9-digit, IRS 9-digit comb widgets), ITIN, masked SSN (`XXX-XX-1234`, `***-**-1234`, `###-##-1234`), label-anchored DOB (`MM/DD/YYYY`, `YYYY-MM-DD`, `Month DD, YYYY`, `DD Month YYYY`), anchored account/checking/savings/customer/ABA routing numbers, valid IBANs, label-anchored driver's license / passport / state ID numbers, email, phone, and opt-in EIN.
    - **Layer 2 (2D box-anchor spatial engine):** Form-aware IRS box anchors (including taxpayer, spouse, and dependent roles), AcroForm widget field & appearance extraction, inline key-value extraction, rotated text normalization (`0°/90°/180°/270°`), header/footer repetition, and document-wide propagation.
    - **Layer 3 (Optional local ONNX NER):** Plugs into Apache-2.0 `Mozilla/smart-pii-redactor-v1-onnx` (`model_q4.onnx`, SHA-256 verified) on non-tabular blocks for `PERSON` and `STREET_ADDRESS`, paired with a verified financial-institution allowlist and legal-entity suffix guard.
 3. **Tax-figure protection:** Dollar amounts, share counts, percentages, non-DOB trade dates, U.S. state codes (in state/address context), IRS form titles and tax years, W-2 Box 12/14 codes, Form 8949 codes, valid CUSIPs/ISINs, and employer/payer names and EINs (by default) are protected from automated removal during detection, output-pixel re-burn, and overlapping-bar merging. Rebuilt text-layer preservation is audited per page alongside a threshold-based visual check flagging the union of painted bars covering `>= 20%` of an expected protected token's area; any protected-token conflict, drop, or flagged occlusion downgrades assurance to `review`.
 4. **Raster burn + rebuilt clean text layer:** Each page is rendered via `pdfjs-dist` (with local `wasmUrl` in Node and preloaded SHA-256-verified WASM decoders in Browser for CCITT G4 / JBIG2 / JPEG2000 scans; missing decoders on JPX/JBIG2 pages fail closed with `IMAGE_DECODE_FAILED`), redacted with solid black masks (categories remain in the report and synthetic text placeholders), and written into a brand-new `pdf-lib` PDF with no original content streams, XMP `/Metadata`, AcroForm fields, annotations, or `CreationDate`/`ModDate` timestamps (`Producer` is set to `tach-redact`). Render-mode-3/7 (`Tr=3`), zero-opacity (`ca=0`), and later opaque image or white-out rectangle occluded tokens are filtered per word token before rebuilding the text layer or `--text-out`.
-5. **Offline local OCR & post-burn pixel verification:** Uses `tesseract.js-core` WASM with SHA-256-verified `tessdata_fast` v4.1.0 `eng.traineddata` for scanned/hybrid/vector-outlined pages and for post-burn OCR verification on the re-encoded output PDF bytes.
+5. **Offline local OCR & post-burn pixel verification:** Defaults to `tesseract.js-core` WASM with SHA-256-verified `tessdata_fast` v4.1.0 `eng.traineddata` for scanned/hybrid/vector-outlined pages and for post-burn OCR verification on the re-encoded output PDF bytes.
 6. **Fail-closed assurance & output withholding:** Re-reads the rebuilt PDF text layer and Flate-decoded content streams, checks per-page and stacked same-page form identifier floors for standard IRS forms (including Form 1040 taxpayer/spouse/dependent rows), verifies bar opacity on re-encoded pages, and checks for unprotected residual patterns or suspicious digit runs. Blocked jobs withhold output files/bytes unless `--allow-unverified` (or `allowUnverified: true`) is explicitly passed.
 
 ## Honest Scope & Limits
@@ -24,7 +24,7 @@ Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/S
 
 ## Quick Start (CLI)
 
-The Node CLI requires `@napi-rs/canvas` for rendering. Local OCR data (`eng.traineddata`) is **required** to redact scanned PDFs and to run post-burn pixel verification (without OCR data or local NER assets, digital runs complete with assurance level `review` and exit code `3` unless `--accept-review` is passed).
+The Node CLI requires `@napi-rs/canvas` for rendering. The default Tesseract backend requires local OCR data (`eng.traineddata`) to redact scanned PDFs and to run post-burn pixel verification (without OCR data or local NER assets, digital runs complete with assurance level `review` and exit code `3` unless `--accept-review` is passed).
 
 ```bash
 # 1. Install CLI + native canvas renderer (add onnxruntime-node to enable local NER)
@@ -49,9 +49,23 @@ tach-redact ~/taxes-raw/ --out ~/taxes-redacted/ --text-out ~/taxes-text/ --no-n
 tach-redact ./1099B.pdf --out ./1099B.redacted.pdf --report-json --no-ner --accept-review
 ```
 
+### Experimental PP-OCRv6
+
+Tesseract remains the default. To try Paddle, install the optional `onnxruntime-node` peer alongside the CLI. Only the explicit setup command downloads model files. It verifies the SHA-256 of each detector, recognizer and configuration before atomically installing it.
+
+```bash
+tach-redact setup --variant small
+tach-redact setup --check
+tach-redact input.pdf --out output.pdf --ocr-engine paddle --ocr auto
+```
+
+Setup and redaction both accept `--variant small|tiny` (default `small`) and `--cache-dir <dir>` (default `$XDG_CACHE_HOME/tach-redact/ppocrv6`, normally `~/.cache/tach-redact/ppocrv6`). Redaction and `setup --check` are offline. Missing or corrupt Paddle files give exit code 2. The Node API accepts `ocrEngine`, `variant` and `cacheDir`. Input OCR policy and post-burn verification remain independent. Both passes use the selected engine and may share recognition errors.
+
+For the browser worker, preload `ortWasmBytes` and `paddleAssets: { variant: 'tiny', detBytes, recBytes, dictText }` in the init request. Supply both ONNX files as ArrayBuffers and the full, unmodified recognizer `inference.yml` as UTF-8 text. The worker checks each digest before loading a model. Omit `paddleAssets` to use the existing Tesseract assets. A rejected Paddle group leaves OCR unavailable. Terminate the worker when finished.
+
 ### Downloading Optional Local ONNX NER Assets (SHA-256 Verified)
 
-Neither the CLI nor the browser worker downloads models at runtime. Install `onnxruntime-node` and place verified assets in `~/.cache/tach-redact/models/mozilla-smart-pii-v1/` (or set `TACH_REDACT_MODEL_DIR` / `--model-dir`):
+Redaction never downloads models. Install `onnxruntime-node` and place verified assets in `~/.cache/tach-redact/models/mozilla-smart-pii-v1/` (or set `TACH_REDACT_MODEL_DIR` / `--model-dir`):
 
 - **ONNX NER (`Mozilla/smart-pii-redactor-v1-onnx`, Apache-2.0):**
   - Model URL: `https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx/resolve/main/onnx/model_q4.onnx`

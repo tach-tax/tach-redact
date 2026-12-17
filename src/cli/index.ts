@@ -1,4 +1,8 @@
 import './ortEnv.ts';
+import type { PaddleVariant } from '../core/assets.ts';
+import { readPaddleAssets } from './paddleAssets.ts';
+import { PaddleOcrEngine } from '../core/paddle.ts';
+import { nodeOrtRuntime } from './ortRuntime.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { redactPdf } from '../core/pipeline.ts';
 import type { OcrMode, PipelineAdapters, RedactResult } from '../core/types.ts';
@@ -10,6 +14,9 @@ import { canSafelyLoadOrtInCurrentThread } from './ortEnv.ts';
 import { NodePdfJsAdapter } from './pdfjsAdapter.ts';
 
 export interface NodeRedactOptions {
+  readonly ocrEngine?: 'tesseract' | 'paddle';
+  readonly variant?: PaddleVariant;
+  readonly cacheDir?: string;
   readonly redactEin?: boolean;
   readonly ocrMode?: OcrMode;
   readonly enableNer?: boolean;
@@ -28,19 +35,17 @@ export interface ManagedNodeAdapters {
   dispose(): Promise<void>;
 }
 
-export async function createNodeAdapters(options: {
+export async function createNodeAdapters(options: NodeRedactOptions & {
   readonly enableNer: boolean;
-  readonly modelDir?: string;
-  readonly ocrDataPath?: string;
   readonly ocrMode: OcrMode;
-  readonly verifyOutputPixels?: boolean;
 }): Promise<ManagedNodeAdapters> {
+  const paddle = options.ocrEngine === 'paddle' ? readPaddleAssets(options.variant, options.cacheDir) : undefined;
   const pdf = new NodePdfJsAdapter();
   const canvas = await NodeCanvasAdapter.create();
   // Separate input OCR policy (`ocrMode`) from post-burn output pixel verification (`verifyOutputPixels`)
   // so Node and Browser behave identically when `ocrMode: 'never'` and OCR assets are available.
   const needsOcrAdapter = options.ocrMode !== 'never' || options.verifyOutputPixels !== false;
-  const ocrDataResolved = needsOcrAdapter ? resolveOcrDataPath(options.ocrDataPath) : null;
+  const ocrDataResolved = needsOcrAdapter && !paddle ? resolveOcrDataPath(options.ocrDataPath) : null;
   // Parity with browser worker: never construct a throwing OCR adapter when eng.traineddata is absent;
   // let pipeline.ts emit a structured `blocked` result (`OCR_UNAVAILABLE`) for `ocrMode: 'always'`.
   const ocr =
@@ -65,7 +70,18 @@ export async function createNodeAdapters(options: {
     }
   }
 
+  let ocrEngine: PipelineAdapters['ocrEngine'];
+  try {
+    if (needsOcrAdapter && paddle) {
+      ocrEngine = await PaddleOcrEngine.create(await nodeOrtRuntime(), paddle.variant, paddle.det, paddle.rec, paddle.yaml);
+    }
+  } catch (err) {
+    await ner?.dispose();
+    throw err;
+  }
+
   const adapters: PipelineAdapters = {
+    ...(ocrEngine ? { ocrEngine } : {}),
     pdf,
     canvas,
     ...(ocr !== undefined ? { ocr } : {}),
@@ -75,11 +91,10 @@ export async function createNodeAdapters(options: {
   return {
     adapters,
     modelLoaded: ner !== undefined,
-    ocrDataAvailable: ocrDataResolved !== null,
+    ocrDataAvailable: ocrDataResolved !== null || ocrEngine !== undefined,
     ...(nerWarning !== undefined ? { nerWarning } : {}),
     async dispose(): Promise<void> {
-      if (ocr !== undefined) await ocr.dispose();
-      if (ner !== undefined) await ner.dispose();
+      await Promise.all([ocr?.dispose(), ocrEngine?.dispose(), ner?.dispose()]);
     },
   };
 }
@@ -91,13 +106,7 @@ export async function redactPdfBufferNode(
   const enableNer = options.enableNer ?? true;
   const ocrMode = options.ocrMode ?? 'auto';
   const verifyOutputPixels = options.verifyOutputPixels ?? true;
-  const managed = await createNodeAdapters({
-    enableNer,
-    ocrMode,
-    verifyOutputPixels,
-    ...(options.modelDir !== undefined ? { modelDir: options.modelDir } : {}),
-    ...(options.ocrDataPath !== undefined ? { ocrDataPath: options.ocrDataPath } : {}),
-  });
+  const managed = await createNodeAdapters({ ...options, enableNer, ocrMode, verifyOutputPixels });
   try {
     return await redactPdf(pdfBytes, managed.adapters, {
       redactEin: options.redactEin ?? false,

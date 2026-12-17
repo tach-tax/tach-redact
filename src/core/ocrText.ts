@@ -1,5 +1,44 @@
 import { readingGapBetweenTokens, type TextLine } from './geometry.ts';
+import { glyphUncertainty } from './textGeometry.ts';
 import type { OcrWordBox, PageToken } from './types.ts';
+
+/** Shared by input OCR and verification. Keep localization uncertainty in
+ * pixels until the final (possibly anisotropic) raster-to-page transform. */
+export function ocrWordToToken(
+  w: OcrWordBox, pageIndex: number, tokenIndex: number, scaleX: number, scaleY: number,
+): PageToken | undefined {
+  const trimmed = w.text.trim();
+  if (trimmed.length === 0) return undefined;
+  const x = Math.max(0, w.x0 * scaleX);
+  const y = Math.max(0, w.y0 * scaleY);
+  const width = Math.max(2, (w.x1 - w.x0) * scaleX);
+  const height = Math.max(6, (w.y1 - w.y0) * scaleY);
+  const fontSize = Math.max(6, height * 0.85);
+  const conf = Number.isFinite(w.confidence) ? w.confidence : 0;
+
+  return {
+    str: trimmed,
+    recognitionConfidence: conf,
+    ...(w.characters?.length && trimmed === w.text ? {
+      characters: w.characters.map(({ start, end, bbox, uncertaintyPx, estimated }) => ({
+        start, end, estimated, uncertaintyPt: uncertaintyPx * Math.max(scaleX, scaleY),
+        bbox: { x: bbox.x * scaleX, y: bbox.y * scaleY, w: bbox.w * scaleX, h: bbox.h * scaleY },
+      })),
+    } : {
+      estimatedCharacters: true,
+      uncertaintyPt: glyphUncertainty({ str: trimmed, w: width, h: height, angleDeg: w.angleDeg ?? 0 }),
+    }),
+    ...(w.angleDeg ? { angleDeg: w.angleDeg } : {}),
+    x,
+    y,
+    w: width,
+    h: height,
+    fontSize,
+    page: pageIndex,
+    tokenIndex,
+    provenance: 'ocr',
+  };
+}
 
 const IRS_FORM_TOKEN_RE = /^(?:W-?2[CG]?|W-?4|W-?9|1099-[A-Z]{1,4}|1098(?:-[A-Z])?|1095-[A-Z]|1040(?:-[A-Z]+)?|1042-S|8949|8938|8889|8606|8995|8960|5498(?:-SA)?|3921|3922|K-1|1065|1120-?S|1041)$/i;
 const TAX_YEAR_TOKEN_RE = /^(?:199\d|20[0-3]\d)$/;

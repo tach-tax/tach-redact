@@ -20,7 +20,7 @@ export function enforceOrtTelemetryDisabled(): void {
   if (!isMainThread) {
     if (!INHERITED_ORT_DISABLE_TELEMETRY) {
       throw new Error(
-        'Refusing to load onnxruntime-node inside a Node worker_thread without ORT_DISABLE_TELEMETRY=1 inherited from the parent process. Set ORT_DISABLE_TELEMETRY=1 in the parent environment before spawning the worker (or run with enableNer: false).',
+        'Refusing to load onnxruntime-node inside a Node worker_thread without ORT_DISABLE_TELEMETRY=1 inherited from the parent process. Set ORT_DISABLE_TELEMETRY=1 in the parent environment before spawning the worker (or use Tesseract with enableNer: false).',
       );
     }
     return;

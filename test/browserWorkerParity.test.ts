@@ -1,3 +1,4 @@
+import { paddleCacheDir, paddleFiles } from '../src/cli/paddleAssets.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -306,14 +307,25 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     const langBytes = readFileSync(langPath);
     const workerBundleBytes = readFileSync(join(tmpDir, 'worker.bundle.mjs'));
 
+    const files = paddleFiles('tiny', paddleCacheDir());
+    const assets = new Map([
+      ['/tiny-det', files.det.path],
+      ['/tiny-rec', files.rec.path],
+      ['/tiny-yaml', files.recConfig.path],
+      ['/ort.wasm', join(REPO_ROOT, 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm')],
+    ]);
+
     // 2. Serve harness HTML, worker bundle, and local Tesseract WASM/traineddata on 127.0.0.1
     server = createServer((req, res) => {
       if (req.url === '/' || req.url === '/index.html') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(HARNESS_HTML);
       } else if (req.url === '/worker.bundle.mjs') {
-        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Content-Security-Policy': "connect-src 'none'" });
         res.end(workerBundleBytes);
+      } else if (req.url && assets.has(req.url)) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(readFileSync(assets.get(req.url)!));
       } else if (req.url === '/tesseract-core-simd-lstm.wasm') {
         res.writeHead(200, { 'Content-Type': 'application/wasm' });
         res.end(wasmBytes);
@@ -631,4 +643,39 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     expect(jpxBlocked.pdfByteLength).toBe(0);
     expect(jpxBlocked.redactedText).toBe('');
   }, 60_000);
+
+  it.skipIf(!existsSync(paddleFiles('tiny', paddleCacheDir()).det.path))(
+    'runs preloaded Tiny in Chromium under connect-src none and rejects a changed dictionary', async () => {
+      const status = await evalBrowser<{ ocrReady: boolean; ocrWarning?: string }>(`(async () => {
+        const [ortWasmBytes,detBytes,recBytes,yml] = await Promise.all(
+          ['/ort.wasm','/tiny-det','/tiny-rec','/tiny-yaml'].map(async p => (await fetch(p)).arrayBuffer()));
+        window.tiny = { ortWasmBytes, paddleAssets: { variant: 'tiny', detBytes, recBytes, dictText: new TextDecoder().decode(yml) } };
+        return window.__initWorkerCustom(window.tiny);
+      })()`);
+      expect(status.ocrReady, status.ocrWarning).toBe(true);
+      const { createCanvas } = await import('@napi-rs/canvas');
+      const c = createCanvas(800, 300);
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, 800, 300);
+      ctx.fillStyle = 'black';
+      ctx.font = '42px DejaVu Sans';
+      ctx.fillText('SSN:000-00-1234$85,000', 80, 150);
+      const doc = await PDFDocument.create();
+      const image = await doc.embedPng(c.toBuffer('image/png'));
+      doc.addPage([192, 72]).drawImage(image, { width: 192, height: 72 });
+      const scan = Buffer.from(await doc.save()).toString('base64');
+      const result = await evalBrowser<WorkerRunResult>(
+        `window.__runWorkerRedact("tiny", "${scan}", {ocrMode:"always"})`,
+      );
+      expect(result.report.countsByCategory.SSN).toBe(1);
+      expect(result.redactedText).toContain('$85,000');
+      expect(result.redactedText).not.toContain('1234');
+      const bad = await evalBrowser<typeof status>(
+        `(window.tiny.paddleAssets.dictText += ' ', window.__initWorkerCustom(window.tiny))`,
+      );
+      expect(bad.ocrReady).toBe(false);
+      expect(bad.ocrWarning).toMatch(/SHA-256/);
+    },
+  );
 });

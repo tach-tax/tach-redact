@@ -17,7 +17,7 @@ import {
 import { orchestrateRegionOcr } from './ocrOrchestrate.ts';
 import { asOcrEngine } from './tesseractEngine.ts';
 import { validOrientation, type OcrEngine, type OcrResult } from './ocrEngine.ts';
-import { glyphUncertainty } from './textGeometry.ts';
+import { ocrWordToToken } from './ocrText.ts';
 import { detectPdf417ByStartStopPatterns } from './pdf417Detect.ts';
 import { hasUntrustedChars } from './pdfjsExtract.ts';
 import type {
@@ -223,39 +223,16 @@ function ocrWordsToPageTokens(
   const tokens: PageToken[] = [];
   let charCount = 0;
   let confSum = 0;
-  let confCount = 0;
 
   for (const w of words) {
-    const trimmed = w.text.trim();
-    if (trimmed.length === 0) continue;
-    const x = Math.max(0, w.x0 * scaleX);
-    const y = Math.max(0, w.y0 * scaleY);
-    const width = Math.max(2, (w.x1 - w.x0) * scaleX);
-    const height = Math.max(6, (w.y1 - w.y0) * scaleY);
-    const fontSize = Math.max(6, height * 0.85);
-    const conf = Number.isFinite(w.confidence) ? w.confidence : 0;
-
-    tokens.push({
-      str: trimmed,
-      recognitionConfidence: conf,
-      estimatedCharacters: true,
-      uncertaintyPt: glyphUncertainty({ str: trimmed, w: width, h: height, angleDeg: w.angleDeg ?? 0 }),
-      ...(w.angleDeg ? { angleDeg: w.angleDeg } : {}),
-      x,
-      y,
-      w: width,
-      h: height,
-      fontSize,
-      page: pageIndex,
-      tokenIndex: tokens.length,
-      provenance: 'ocr',
-    });
-    charCount += trimmed.length;
-    confSum += conf;
-    confCount += 1;
+    const token = ocrWordToToken(w, pageIndex, tokens.length, scaleX, scaleY);
+    if (!token) continue;
+    tokens.push(token);
+    charCount += token.str.length;
+    confSum += token.recognitionConfidence ?? 0;
   }
 
-  const meanConf = confCount > 0 ? confSum / confCount : 0;
+  const meanConf = tokens.length > 0 ? confSum / tokens.length : 0;
   return { tokens, charCount, meanConf };
 }
 
@@ -636,7 +613,10 @@ export async function enrichPagesWithOcr(
         x: w.x0, y: w.y0, w: w.x1 - w.x0, h: w.y1 - w.y0,
       }), width, height, rotDeg);
       return { ...w, x0: b.x, y0: b.y, x1: b.x + b.w, y1: b.y + b.h,
-        angleDeg: (w.angleDeg ?? -rotDeg) + rotDeg };
+        ...(w.characters && { characters: w.characters.map(g => ({
+          ...g, bbox: rotateBBoxToUpright(asRasterBBox(g.bbox), width, height, rotDeg),
+        })) }),
+        angleDeg: ((w.angleDeg ?? -rotDeg) + rotDeg + 540) % 360 - 180 };
     });
 
     const convertedRaw = ocrWordsToPageTokens(words, page.pageIndex, scaleX, scaleY);

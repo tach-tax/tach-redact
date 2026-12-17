@@ -42,6 +42,9 @@ export async function orchestrateRegionOcr(
       const orientation = validOrientation(result.orientation);
       const shifted = result.runs.map(w => ({
         ...w,
+        ...(w.characters && { characters: w.characters.map(g => ({
+          ...g, bbox: { ...g.bbox, x: g.bbox.x + px, y: g.bbox.y + py },
+        })) }),
         ...(orientation ? { angleDeg: w.angleDeg ?? -orientation } : {}),
         x0: w.x0 + px, y0: w.y0 + py, x1: w.x1 + px, y1: w.y1 + py,
       }));

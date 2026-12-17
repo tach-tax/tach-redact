@@ -95,7 +95,7 @@ export function locateRange(
     uncertaintyPt = Math.max(uncertaintyPt, t.uncertaintyPt ?? 0);
     let covered = start;
     for (const g of selected) if (g.start <= covered) covered = Math.max(covered, g.end);
-    if (t.estimatedCharacters || covered < end) {
+    if (t.estimatedCharacters || selected.some(g => g.estimated) || covered < end) {
       aligned = false;
       uncertaintyPt = Math.max(uncertaintyPt, glyphUncertainty(t));
     }

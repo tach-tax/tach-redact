@@ -1,9 +1,11 @@
+import type { PaddleVariant } from '../core/assets.ts';
+import { PaddleAssetError } from './paddleAssets.ts';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { buildSafeOutputFilename } from '../core/assurance.ts';
 import type { AssuranceLevel, OcrMode, RedactionReport } from '../core/types.ts';
 import { isPathInsideOrSameDir, isSameRealPathOrInode, resolveCanonicalPath } from './fsSafety.ts';
-import { createNodeAdapters, redactPdfFile } from './index.ts';
+import { createNodeAdapters, redactPdfFile, type ManagedNodeAdapters } from './index.ts';
 
 export class CliUsageError extends Error {
   public constructor(message: string) {
@@ -23,6 +25,9 @@ export interface ParsedCliArgs {
   readonly modelDir?: string;
   readonly ocrDataPath?: string;
   readonly ocrMode: OcrMode;
+  readonly ocrEngine: 'tesseract' | 'paddle';
+  readonly variant?: PaddleVariant;
+  readonly cacheDir?: string;
   readonly verifyOutputPixels: boolean;
   readonly acceptReview: boolean;
   readonly allowUnverified: boolean;
@@ -43,6 +48,7 @@ const DEFAULT_IO: CliIo = {
 
 const HELP_TEXT = [
   'Usage:',
+  '  tach-redact setup [--variant small|tiny] [--cache-dir <dir>] [--check]',
   '  tach-redact <input.pdf|dir> --out <output.pdf|dir> [options]',
   '',
   'Options:',
@@ -53,6 +59,9 @@ const HELP_TEXT = [
   '  --redact-ein              Also redact employer/payer EINs (kept visible by default)',
   '  --no-ner                  Disable local ONNX NER layer (assurance -> review: NER_DISABLED)',
   '  --model-dir <dir>         Directory containing Mozilla/smart-pii-redactor-v1-onnx assets',
+  '  --ocr-engine <engine>     tesseract (default) or paddle (experimental, requires setup)',
+  '  --variant <small|tiny>    PP-OCRv6 model size (default: small)',
+  '  --cache-dir <dir>         PP-OCRv6 cache root (same as setup)',
   '  --ocr-data <path>         Path to local SHA-256-verified eng.traineddata (or .gz) for OCR',
   '  --ocr <auto|always|never> Local input OCR policy for scanned pages (default: auto)',
   '  --no-pixel-verify         Skip post-burn output pixel OCR verification (assurance -> review)',
@@ -65,7 +74,7 @@ const HELP_TEXT = [
   'Exit codes:',
   '  0  verified (or review with --accept-review)',
   '  1  blocked (audit leak, residual pixel finding, unscanned page, or visual bar failure)',
-  '  2  invalid arguments',
+  '  2  invalid arguments, setup failed, or missing/corrupt Paddle assets',
   '  3  review required (zero redactions, missing expected identifier, NER off/unavailable, unread regions, etc.)',
 ].join('\n');
 
@@ -79,6 +88,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let enableNer = true;
   let modelDir: string | undefined;
   let ocrDataPath: string | undefined;
+  let ocrEngine: 'tesseract' | 'paddle' = 'tesseract';
+  let variant: PaddleVariant | undefined;
+  let cacheDir: string | undefined;
   let ocrMode: OcrMode = 'auto';
   let verifyOutputPixels = true;
   let acceptReview = false;
@@ -130,6 +142,18 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       if (val === undefined) throw new CliUsageError('--ocr-data requires a file path argument.');
       ocrDataPath = val;
       i += 1;
+    } else if (arg === '--ocr-engine') {
+      const val = argv[++i];
+      if (val !== 'tesseract' && val !== 'paddle') throw new CliUsageError('Expected --ocr-engine tesseract or paddle.');
+      ocrEngine = val;
+    } else if (arg === '--variant') {
+      const val = argv[++i];
+      if (val !== 'small' && val !== 'tiny') throw new CliUsageError('Expected --variant small or tiny.');
+      variant = val;
+    } else if (arg === '--cache-dir') {
+      const val = argv[++i];
+      if (!val?.trim() || val.startsWith('-')) throw new CliUsageError('Expected --cache-dir <dir>.');
+      cacheDir = val;
     } else if (arg === '--ocr') {
       const val = argv[i + 1];
       if (val !== 'auto' && val !== 'always' && val !== 'never') {
@@ -157,6 +181,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     ...(modelDir !== undefined ? { modelDir } : {}),
     ...(ocrDataPath !== undefined ? { ocrDataPath } : {}),
     ocrMode,
+    ocrEngine,
+    ...(variant && { variant }),
+    ...(cacheDir && { cacheDir }),
     verifyOutputPixels,
     acceptReview,
     allowUnverified,
@@ -304,6 +331,20 @@ interface PublicJobSummary {
 }
 
 export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): Promise<number> {
+  if (argv[0] === 'setup') {
+    if (argv.includes('--help') || argv.includes('-h')) {
+      io.writeOut(HELP_TEXT);
+      return 0;
+    }
+    try {
+      const { setup } = await import('./setup.ts');
+      io.writeOut(await setup(argv.slice(1)));
+      return 0;
+    } catch (err) {
+      io.writeErr(err instanceof Error && !('code' in err) ? err.message : 'PP-OCRv6 setup failed.');
+      return 2;
+    }
+  }
   let parsed: ParsedCliArgs;
   try {
     parsed = parseCliArgs(argv);
@@ -326,13 +367,14 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   }
 
   const jobs = collectPdfJobs(parsed.input, parsed.out, parsed.textOut, parsed.keepFilenames, parsed.force);
-  const managed = await createNodeAdapters({
-    enableNer: parsed.enableNer,
-    ocrMode: parsed.ocrMode,
-    verifyOutputPixels: parsed.verifyOutputPixels,
-    ...(parsed.modelDir !== undefined ? { modelDir: parsed.modelDir } : {}),
-    ...(parsed.ocrDataPath !== undefined ? { ocrDataPath: parsed.ocrDataPath } : {}),
-  });
+  let managed: ManagedNodeAdapters;
+  try {
+    managed = await createNodeAdapters(parsed);
+  } catch (err) {
+    if (!(err instanceof PaddleAssetError)) throw err;
+    io.writeErr(err.message);
+    return 2;
+  }
 
   if (parsed.enableNer && !managed.modelLoaded && managed.nerWarning !== undefined) {
     io.writeErr(`Warning: ${managed.nerWarning}`);

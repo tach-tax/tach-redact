@@ -92,6 +92,7 @@ export interface TextRange {
 }
 
 export interface CharacterSpan {
+  readonly estimated?: boolean;
   readonly start: number;
   readonly end: number;
   readonly bbox: BBox;
@@ -368,6 +369,14 @@ export interface PdfExtractorAdapter {
 }
 
 export interface OcrWordBox {
+  /** UTF-16 offsets within text, in the same input pixels as the word. */
+  readonly characters?: readonly {
+    readonly start: number;
+    readonly end: number;
+    readonly bbox: BBox;
+    readonly uncertaintyPx: number;
+    readonly estimated: boolean;
+  }[];
   readonly angleDeg?: number;
   readonly text: string;
   readonly x0: number;

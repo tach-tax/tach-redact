@@ -8,7 +8,8 @@ import {
 } from 'pdf-lib';
 import type { BurnedPageSurface } from './burn.ts';
 import { bboxFromToken, groupTokensIntoLines, maskCoverage } from './geometry.ts';
-import { glyphUncertainty, sensitiveEnvelope } from './textGeometry.ts';
+import { ocrWordToToken } from './ocrText.ts';
+import { sensitiveEnvelope } from './textGeometry.ts';
 import { asOcrEngine } from './tesseractEngine.ts';
 import { pixelImage, validOrientation, type OcrEngine, type OcrResult } from './ocrEngine.ts';
 import { detectPatternSpans, normalizeForPatternDetection } from './patterns.ts';
@@ -418,32 +419,13 @@ export async function verifyOutputPixels(
     const pageBars = bp.verifiedBars;
     const tokens: PageToken[] = [];
     for (const w of words) {
-      const trimmed = w.text.trim();
-      if (trimmed.length === 0) continue;
-      const x = Math.max(0, w.x0 * scaleToPtX);
-      const y = Math.max(0, w.y0 * scaleToPtY);
-      const width = Math.max(2, (w.x1 - w.x0) * scaleToPtX);
-      const height = Math.max(6, (w.y1 - w.y0) * scaleToPtY);
+      const angleDeg = w.angleDeg ?? -validOrientation(recognized.orientation);
+      const token = ocrWordToToken({ ...w, angleDeg }, bp.pageIndex, tokens.length, scaleToPtX, scaleToPtY);
+      if (!token) continue;
       // Only discard non-identifier OCR noise wholly inside a verified solid mask.
       // Protruding text, digits and joined label/value tokens remain evidence.
-      if (pageBars && !/[0-9:@/-]/.test(trimmed) &&
-          maskCoverage({ x, y, w: width, h: height }, pageBars) >= 1 - 1e-9) continue;
-      const angleDeg = w.angleDeg ?? -validOrientation(recognized.orientation);
-      tokens.push({
-        str: trimmed,
-        angleDeg,
-        estimatedCharacters: true,
-        uncertaintyPt: glyphUncertainty({ str: trimmed, w: width, h: height, angleDeg }),
-        recognitionConfidence: w.confidence,
-        x,
-        y,
-        w: width,
-        h: height,
-        fontSize: Math.max(6, height * 0.85),
-        page: bp.pageIndex,
-        tokenIndex: tokens.length,
-        provenance: 'ocr',
-      });
+      if (pageBars && !/[0-9:@/-]/.test(token.str) && maskCoverage(token, pageBars) >= 1 - 1e-9) continue;
+      tokens.push(token);
     }
 
     if (tokens.length === 0) {

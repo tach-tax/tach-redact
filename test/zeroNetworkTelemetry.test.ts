@@ -1,3 +1,4 @@
+import { paddleCacheDir, paddleFiles } from '../src/cli/paddleAssets.ts';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -138,6 +139,29 @@ describe('Zero-network egress & ONNX telemetry hard wall', () => {
     expect([0, 3]).toContain(res.status);
     expect(existsSync(outPdf)).toBe(true);
   }, 45_000);
+
+  it.skipIf(!existsSync(paddleFiles('small', paddleCacheDir()).det.path))(
+    'built CLI verifies and uses cached Paddle assets with no outbound connections', async () => {
+      const dir = makeTempDir('tach-redact-zero-net-paddle-');
+      const input = join(dir, 'scan.pdf');
+      const output = join(dir, 'clean.pdf');
+      const doc = await PDFDocument.create();
+      const font = await doc.embedFont(StandardFonts.Helvetica);
+      doc.addPage([288, 144]).drawText('SSN: 900-00-1234', { x: 20, y: 90, font, size: 11 });
+      writeFileSync(input, await doc.save());
+      const trap = writeNetworkTrapPreload(dir);
+      const env = { ...process.env };
+      delete env['ORT_DISABLE_TELEMETRY'];
+      for (const args of [['setup', '--check'], [input, '--out', output, '--ocr-engine', 'paddle', '--ocr', 'always', '--accept-review']]) {
+        const res = runWithOptionalStrace(process.execPath, ['--import', trap, DIST_BIN, ...args], env, join(dir, 'paddle.strace'));
+        expect(res.stderr).not.toContain('[NET_TRAP]');
+        expect(res.externalSyscalls).toEqual([]);
+        expect(res.status, res.stderr).toBe(0);
+      }
+      expect(existsSync(output)).toBe(true);
+    },
+    90_000,
+  );
 
   it.skipIf(resolveModelPaths() === null)(
     'programmatic NodeOnnxNerAdapter.load() + inference makes zero outbound telemetry attempts',

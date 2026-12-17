@@ -2002,27 +2002,24 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(headRes.redactedText).toContain('$185,400.00');
   }, 60_000);
 
-  it('redacts real surnames matching form words (Street, Page, State, City) on separate-field 1040, never treats SSN: as NAME, and enforces >= 80% bar containment in verifyOutputPixels', async () => {
-    const pdf = new NodePdfJsAdapter();
-    const canvas = await NodeCanvasAdapter.create();
+  const buildSeparate1040 = async (surname: string): Promise<Uint8Array> => {
+    const d = await PDFDocument.create();
+    const p = d.addPage([612, 792]);
+    const f = await d.embedFont(StandardFonts.Helvetica);
+    p.drawText('Form 1040 U.S. Individual Income Tax Return 2025', { x: 40, y: 740, size: 12, font: f });
+    p.drawText('Your first name and middle initial', { x: 40, y: 710, size: 8, font: f });
+    p.drawText('Last name', { x: 220, y: 710, size: 8, font: f });
+    p.drawText('Your social security number', { x: 340, y: 710, size: 8, font: f });
+    p.drawText('Alex M', { x: 40, y: 696, size: 10, font: f });
+    p.drawText(surname, { x: 220, y: 696, size: 10, font: f });
+    p.drawText('900-00-1234', { x: 340, y: 696, size: 10, font: f });
+    p.drawText('1a Wages, salaries, tips .... $125,000.00', { x: 40, y: 650, size: 10, font: f });
+    return new Uint8Array(await d.save());
+  };
 
-    const buildSeparate1040 = async (surname: string): Promise<Uint8Array> => {
-      const d = await PDFDocument.create();
-      const p = d.addPage([612, 792]);
-      const f = await d.embedFont(StandardFonts.Helvetica);
-      p.drawText('Form 1040 U.S. Individual Income Tax Return 2025', { x: 40, y: 740, size: 12, font: f });
-      p.drawText('Your first name and middle initial', { x: 40, y: 710, size: 8, font: f });
-      p.drawText('Last name', { x: 220, y: 710, size: 8, font: f });
-      p.drawText('Your social security number', { x: 340, y: 710, size: 8, font: f });
-      p.drawText('Alex M', { x: 40, y: 696, size: 10, font: f });
-      p.drawText(surname, { x: 220, y: 696, size: 10, font: f });
-      p.drawText('900-00-1234', { x: 340, y: 696, size: 10, font: f });
-      p.drawText('1a Wages, salaries, tips .... $125,000.00', { x: 40, y: 650, size: 10, font: f });
-      return new Uint8Array(await d.save());
-    };
-
-    // 1. Digital separate-field 1040 for Street, Page, State, City
-    for (const surname of ['Street', 'Page', 'State', 'City']) {
+  it.each(['Street', 'Page', 'State', 'City'])(
+    'redacts the surname %s on a separate-field digital 1040',
+    async surname => {
       const r = await redactPdfBufferNode(await buildSeparate1040(surname), {
         enableNer: true,
         ocrMode: 'auto',
@@ -2031,10 +2028,14 @@ describe('Release hardening regressions (v0.3.0)', () => {
       expect(r.redactedText).not.toContain(surname);
       expect(r.redactedText).not.toContain('Alex');
       expectVerifiedOrOnlyNerUnavailable(r.report);
-    }
+    }, 60_000,
+  );
 
-    // 2. Scanned 200 dpi separate-field 1040 for Street & Page
-    for (const surname of ['Street', 'Page']) {
+  it.each(['Street', 'Page'])(
+    'redacts the surname %s on a separate-field 200 DPI scanned 1040',
+    async surname => {
+      const pdf = new NodePdfJsAdapter();
+      const canvas = await NodeCanvasAdapter.create();
       const dig = await buildSeparate1040(surname);
       const ren = await pdf.renderPageToSurface(dig, 0, 200, 4096, canvas, false);
       const sd = await PDFDocument.create();
@@ -2047,9 +2048,10 @@ describe('Release hardening regressions (v0.3.0)', () => {
       });
       expect(r.redactedText).not.toContain(surname);
       expectVerifiedOrOnlyNerUnavailable(r.report);
-    }
+    }, 60_000,
+  );
 
-    // 3. Literal "SSN:" label below a taxpayer-name anchor MUST NOT be redacted as NAME
+  it('keeps the literal SSN label below a taxpayer name anchor', async () => {
     const ssnLabelDoc = await PDFDocument.create();
     const slp = ssnLabelDoc.addPage([612, 792]);
     const slf = await ssnLabelDoc.embedFont(StandardFonts.Helvetica);
@@ -2065,8 +2067,10 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(slRes.report.countsByCategory.NAME).toBe(1);
     expect(slRes.report.selfAudit.pixelReburnCount).toBe(0);
     expectVerifiedOrOnlyNerUnavailable(slRes.report);
+  }, 60_000);
 
-    // 4. >= 80% area containment in verifyOutputPixels: 60pt token centered on 10pt bar edge MUST NOT be suppressed
+  it('retains a 60pt OCR token centered on a 10pt bar edge', async () => {
+    const canvas = await NodeCanvasAdapter.create();
     const surface = canvas.createSurface(400, 120);
     const barMap = new Map([[0, [{ x: 100, y: 20, w: 10, h: 16 }]]]);
     const protrudingOcr = {
@@ -2101,73 +2105,73 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(contRes.findings.some((f) => f.value === 'Piss)')).toBe(false);
   }, 60_000);
 
-  it('catches compact 0.48-0.50pt scanned PDF417s via high-DPI start/stop pass (0/90/180 deg) and enforces exact 2D geometric union bar containment in verifyOutputPixels', async () => {
-    const pdf = new NodePdfJsAdapter();
-    const canvas = await NodeCanvasAdapter.create();
-    const codewords = [
-      [3, 1, 1, 1, 1, 1, 2, 7],
-      [2, 2, 1, 2, 3, 1, 2, 4],
-      [1, 3, 2, 1, 1, 2, 4, 3],
-      [4, 1, 2, 1, 1, 3, 2, 3],
-      [2, 1, 3, 2, 1, 1, 5, 2],
-      [1, 2, 4, 1, 2, 1, 3, 3],
-    ] as const;
-    const startRuns = [8, 1, 1, 1, 1, 1, 1, 3] as const;
-    const stopRuns = [7, 1, 1, 3, 1, 1, 1, 2, 1] as const;
+  const codewords = [
+    [3, 1, 1, 1, 1, 1, 2, 7],
+    [2, 2, 1, 2, 3, 1, 2, 4],
+    [1, 3, 2, 1, 1, 2, 4, 3],
+    [4, 1, 2, 1, 1, 3, 2, 3],
+    [2, 1, 3, 2, 1, 1, 5, 2],
+    [1, 2, 4, 1, 2, 1, 3, 3],
+  ] as const;
+  const startRuns = [8, 1, 1, 1, 1, 1, 1, 3] as const;
+  const stopRuns = [7, 1, 1, 3, 1, 1, 1, 2, 1] as const;
 
-    const drawPdf417 = (
-      page: import('pdf-lib').PDFPage,
-      ox: number,
-      yTop: number,
-      pageH: number,
-      mod: number,
-      rows: number,
-      rowH: number,
-      cwPerRow: number,
-      orient: 0 | 90 | 180,
-    ) => {
-      const totalAlong = (17 + cwPerRow * 17 + 18) * mod;
-      const totalPerp = rows * rowH;
-      const drawRect = (a: number, p: number, da: number, dp: number) => {
-        if (orient === 0) {
-          page.drawRectangle({ x: ox + a, y: pageH - yTop - p - dp, width: da, height: dp, color: rgb(0, 0, 0) });
-        } else if (orient === 180) {
-          page.drawRectangle({
-            x: ox + (totalAlong - a - da),
-            y: pageH - yTop - (totalPerp - p - dp) - dp,
-            width: da,
-            height: dp,
-            color: rgb(0, 0, 0),
-          });
-        } else {
-          page.drawRectangle({ x: ox + p, y: pageH - yTop - a - da, width: dp, height: da, color: rgb(0, 0, 0) });
-        }
-      };
-      let cursor = 0;
-      for (let i = 0; i < startRuns.length; i += 1) {
-        const w = startRuns[i]! * mod;
-        if (i % 2 === 0) drawRect(cursor, 0, w, totalPerp);
-        cursor += w;
-      }
-      for (let r = 0; r < rows; r += 1) {
-        let rc = cursor;
-        for (let cw = 0; cw < cwPerRow; cw += 1) {
-          const runs = codewords[(r * 3 + cw * 5) % codewords.length]!;
-          for (let i = 0; i < runs.length; i += 1) {
-            const w = runs[i]! * mod;
-            if (i % 2 === 0) drawRect(rc, r * rowH, w, rowH);
-            rc += w;
-          }
-        }
-      }
-      cursor += cwPerRow * 17 * mod;
-      for (let i = 0; i < stopRuns.length; i += 1) {
-        const w = stopRuns[i]! * mod;
-        if (i % 2 === 0) drawRect(cursor, 0, w, totalPerp);
-        cursor += w;
+  const drawPdf417 = (
+    page: import('pdf-lib').PDFPage,
+    ox: number,
+    yTop: number,
+    pageH: number,
+    mod: number,
+    rows: number,
+    rowH: number,
+    cwPerRow: number,
+    orient: 0 | 90 | 180,
+  ) => {
+    const totalAlong = (17 + cwPerRow * 17 + 18) * mod;
+    const totalPerp = rows * rowH;
+    const drawRect = (a: number, p: number, da: number, dp: number) => {
+      if (orient === 0) {
+        page.drawRectangle({ x: ox + a, y: pageH - yTop - p - dp, width: da, height: dp, color: rgb(0, 0, 0) });
+      } else if (orient === 180) {
+        page.drawRectangle({
+          x: ox + (totalAlong - a - da),
+          y: pageH - yTop - (totalPerp - p - dp) - dp,
+          width: da,
+          height: dp,
+          color: rgb(0, 0, 0),
+        });
+      } else {
+        page.drawRectangle({ x: ox + p, y: pageH - yTop - a - da, width: dp, height: da, color: rgb(0, 0, 0) });
       }
     };
+    let cursor = 0;
+    for (let i = 0; i < startRuns.length; i += 1) {
+      const w = startRuns[i]! * mod;
+      if (i % 2 === 0) drawRect(cursor, 0, w, totalPerp);
+      cursor += w;
+    }
+    for (let r = 0; r < rows; r += 1) {
+      let rc = cursor;
+      for (let cw = 0; cw < cwPerRow; cw += 1) {
+        const runs = codewords[(r * 3 + cw * 5) % codewords.length]!;
+        for (let i = 0; i < runs.length; i += 1) {
+          const w = runs[i]! * mod;
+          if (i % 2 === 0) drawRect(rc, r * rowH, w, rowH);
+          rc += w;
+        }
+      }
+    }
+    cursor += cwPerRow * 17 * mod;
+    for (let i = 0; i < stopRuns.length; i += 1) {
+      const w = stopRuns[i]! * mod;
+      if (i % 2 === 0) drawRect(cursor, 0, w, totalPerp);
+      cursor += w;
+    }
+  };
 
+  it('detects a 0.50pt PDF417 on a 300 DPI scanned W-2', async () => {
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
     // 1. 300 DPI scanned W-2 with a single compact 0.50pt-module (~68.5x15pt) PDF417 (lost at 144 DPI, caught at 300 DPI)
     const compactSrc = await PDFDocument.create();
     const cp = compactSrc.addPage([612, 792]);
@@ -2190,7 +2194,11 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(compactRes.report.countsByCategory.BARCODE).toBe(1);
     expectVerifiedOrOnlyNerUnavailable(compactRes.report);
     expect(compactRes.redactedText).toContain('$125,000.00');
+  }, 120_000);
 
+  it('detects all three orientations of compact PDF417 on one scanned W-2', async () => {
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
     // 2. Compact 0.48pt-module 0/180/90-degree PDF417s on a single scanned W-2 MUST all be detected (3/3)
     const multiSrc = await PDFDocument.create();
     const mp = multiSrc.addPage([612, 792]);
@@ -2214,7 +2222,11 @@ describe('Release hardening regressions (v0.3.0)', () => {
     });
     expect(multiRes.report.countsByCategory.BARCODE).toBe(3);
     expectVerifiedOrOnlyNerUnavailable(multiRes.report);
+  }, 120_000);
 
+  it('uses the complementary 288 DPI pass for a 0.42pt PDF417 on a scanned W-2', async () => {
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
     // 2b. 288 DPI scanned W-2 with a compact 0.42pt-module (57.54x12.6pt) PDF417 MUST be detected via complementary 288 DPI pass (avoids 288->300 DPI resampling phase aliasing)
     const scan288Src = await PDFDocument.create();
     const s288p = scan288Src.addPage([612, 792]);
@@ -2238,7 +2250,10 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expectVerifiedOrOnlyNerUnavailable(res288.report);
     expect(res288.report.selfAudit.passed).toBe(true);
     expect(res288.redactedText).toContain('$125,000.00');
+  }, 120_000);
 
+  it('uses exact geometric union for output OCR bar containment', async () => {
+    const canvas = await NodeCanvasAdapter.create();
     // 3. Exact 2D geometric union containment in verifyOutputPixels (no double-counting overlapping bars, no thin-bar bypass)
     const surface = canvas.createSurface(1200, 700);
     const bp = { pageIndex: 0, surface, pageWidth: 432, pageHeight: 252, scaleX: 200 / 72, scaleY: 200 / 72, dpi: 200 };

@@ -43,6 +43,14 @@
 
 | Asset | License | SHA-256 & Source |
 | --- | --- | --- |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` (`inference.onnx`) | Apache-2.0 | `d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e` — https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` (`inference.yml`) | Apache-2.0 | `193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516` — https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx |
+| `PaddlePaddle/PP-OCRv6_small_rec_onnx` (`inference.onnx`) | Apache-2.0 | `5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634` — https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx |
+| `PaddlePaddle/PP-OCRv6_small_rec_onnx` (`inference.yml`) | Apache-2.0 | `ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1` — https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx |
+| `PaddlePaddle/PP-OCRv6_tiny_det_onnx` (`inference.onnx`) | Apache-2.0 | `193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8` — https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx |
+| `PaddlePaddle/PP-OCRv6_tiny_det_onnx` (`inference.yml`) | Apache-2.0 | `3ac018be6f97499a08faa3bbdeb33640968d9307f6736d152902747a9f259593` — https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx |
+| `PaddlePaddle/PP-OCRv6_tiny_rec_onnx` (`inference.onnx`) | Apache-2.0 | `9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6` — https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx |
+| `PaddlePaddle/PP-OCRv6_tiny_rec_onnx` (`inference.yml`) | Apache-2.0 | `66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1` — https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx |
 | `tessdata_fast` v4.1.0 (`eng.traineddata`) | Apache-2.0 | `7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2` — https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata |
 | `Mozilla/smart-pii-redactor-v1-onnx` (`onnx/model_q4.onnx`) | Apache-2.0 (base model MIT) | `d4d7a4f984bd57032bc9a8d4c642879d5b460b995a317082f22d6e5d964c0357` — https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx |
 | `Mozilla/smart-pii-redactor-v1-onnx` (`tokenizer.json`) | Apache-2.0 (base model MIT) | `34db0a1703b637fb1be0fd0a16496d73a0ef728fb37f35bbcfa4936a8f331fe1` — https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx |
@@ -51,7 +59,7 @@
 
 ## License Texts
 
-### Apache License 2.0 (`pdfjs-dist`, `tesseract.js-core`, `flatbuffers`, `long`, `tessdata_fast`, `Mozilla/smart-pii-redactor-v1-onnx`)
+### Apache License 2.0 (PaddlePaddle PP-OCRv6 Tiny and Small models and configurations, `pdfjs-dist`, `tesseract.js-core`, `flatbuffers`, `long`, `tessdata_fast`, `Mozilla/smart-pii-redactor-v1-onnx`)
 
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use these components except in compliance with the License. The full canonical Apache License 2.0 text is distributed in `LICENSE` and at https://www.apache.org/licenses/LICENSE-2.0. Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
