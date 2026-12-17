@@ -932,10 +932,10 @@ function extractInlineLabeledSpans(
       const prev = j === i + 1 ? tok : tokens[j - 1]!;
       const gap = readingGapBetweenTokens(prev, next);
       if (j > i + 1 && gap > Math.max(prev.fontSize * 2.2, 20)) break;
-      // On a row of OCR headers, "Street address" can start the next
-      // column. Preserve real surnames such as "Alex Street".
+      // On a row of column headers (both OCR and rebuilt text layers), "Street address"
+      // starts the next column. Preserve real surnames such as "Alex Street".
       if (
-        page.ocrUsed && isNameLabel && j === i + 1 && gap > Math.max(prev.fontSize * 1.8, 16) &&
+        isNameLabel && j === i + 1 && gap > Math.max(prev.fontSize * 1.8, 16) &&
         /^street$/i.test(next.str.trim()) && /^address:?$/i.test(tokens[j + 1]?.str.trim() ?? '')
       ) break;
       if (INLINE_STOP_TOKEN_RE.test(next.str.trim()) || /^[A-Za-z]{2,15}:$/.test(next.str.trim())) break;
