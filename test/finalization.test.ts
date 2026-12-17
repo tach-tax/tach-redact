@@ -154,6 +154,30 @@ describe('Final document and raster ownership', () => {
     expect(result).not.toHaveProperty('audited');
   });
 
+  it.each([false, true])('keeps ambiguous input blocked after pixel verification with allowUnverified=%s', async (allowUnverified) => {
+    let checks = 0;
+    const result = await core.redactPdf(await fixture(), {
+      pdf, canvas, ner,
+      ocrEngine: {
+        async recognize(_image, _dpi, scope) {
+          if (scope === 'fullPage') return { orientation: 0, runs: [word('Earnings', 120, 25)], ambiguousFields: true };
+          expect(scope).toBe('sparse');
+          return { orientation: 0, runs: [++checks === 1 ? word('900-00-7654', 20, 21) : word('Earnings', 90, 21)] };
+        },
+        async dispose() {},
+      },
+    }, { ocrMode: 'always', allowUnverified });
+
+    expect(result.report.assurance.level).toBe('blocked');
+    expect(result.report.assurance.reasons.some(r => r.code === 'AMBIGUOUS_OCR_FIELD')).toBe(true);
+    expect(result.report.selfAudit.pixelVerificationRun).toBe(true);
+    expect(checks).toBe(allowUnverified ? 2 : 1);
+    expect(result.report.selfAudit.pixelReburnCount).toBe(allowUnverified ? 1 : 0);
+    expect(result.report.selfAudit.residualPixelFindings).toBe(allowUnverified ? 0 : 1);
+    expect(result.pdfBytes.length > 0).toBe(allowUnverified);
+    expect(result).not.toHaveProperty('audited');
+  });
+
   it('keeps a vetoed finding when another finding was repaired on the same page', async () => {
     let calls = 0;
     const result = await core.redactPdf(await fixture(), { pdf, canvas, ner, ocr: {

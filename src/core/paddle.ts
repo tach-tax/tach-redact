@@ -162,7 +162,8 @@ export class PaddleOcrEngine implements OcrEngine {
     const dictionary = parseDictionary(yaml, config.classes);
     const detector = await runtime.createSession(det, 'detector');
     try {
-      return new PaddleOcrEngine(detector, await runtime.createSession(rec), dictionary, config.boxThreshold);
+      const recognizer = await runtime.createSession(rec, variant === 'small' ? 'smallRecognizer' : undefined);
+      return new PaddleOcrEngine(detector, recognizer, dictionary, config.boxThreshold);
     } catch (err) {
       await detector.release();
       throw err;

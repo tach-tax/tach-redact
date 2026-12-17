@@ -806,9 +806,12 @@ interface SubAnchorMatch {
 }
 
 function matchAllAnchorRulesInSegment(seg: LineSegment, ocrUsed: boolean): SubAnchorMatch[] {
+  // OCR can drop the space inside this header. Keep both words tied to
+  // the same token so the following column still bounds the value below.
   const flatWords: { readonly word: string; readonly tokIdx: number }[] = [];
   for (let ti = 0; ti < seg.tokens.length; ti += 1) {
-    const norm = normLabel(seg.tokens[ti]!.str);
+    const raw = seg.tokens[ti]!.str;
+    const norm = ocrUsed && /^recipientname:?$/i.test(raw.trim()) ? 'recipient name' : normLabel(raw);
     for (const w of norm.split(' ')) {
       if (w.length > 0) flatWords.push({ word: w, tokIdx: ti });
     }
@@ -855,7 +858,7 @@ function matchAllAnchorRulesInSegment(seg: LineSegment, ocrUsed: boolean): SubAn
     // Fallback to existing OCR glued / fuzzy anchor match
     const single = matchAnchorRule(seg.text, ocrUsed);
     if (single === null) return [];
-    const narrowed = narrowSegmentToMatchedPhrase(seg, single.matchedPhrase);
+    const narrowed = narrowSegmentToMatchedPhrase(seg, single.matchedPhrase, flatWords);
     return [{ rule: single.rule, matchedPhrase: single.matchedPhrase, subSegment: narrowed, inlineAfterPhrase: [] }];
   }
 
@@ -875,7 +878,7 @@ function matchAllAnchorRulesInSegment(seg: LineSegment, ocrUsed: boolean): SubAn
 
   if (chosen.length === 1) {
     const h = chosen[0]!;
-    const narrowed = narrowSegmentToMatchedPhrase(seg, h.phrase);
+    const narrowed = narrowSegmentToMatchedPhrase(seg, h.phrase, flatWords);
     const afterToks = seg.tokens.slice(h.endTok + 1);
     return [{ rule: h.rule, matchedPhrase: h.phrase, subSegment: narrowed, inlineAfterPhrase: afterToks }];
   }
@@ -929,6 +932,12 @@ function extractInlineLabeledSpans(
       const prev = j === i + 1 ? tok : tokens[j - 1]!;
       const gap = readingGapBetweenTokens(prev, next);
       if (j > i + 1 && gap > Math.max(prev.fontSize * 2.2, 20)) break;
+      // On a row of OCR headers, "Street address" can start the next
+      // column. Preserve real surnames such as "Alex Street".
+      if (
+        page.ocrUsed && isNameLabel && j === i + 1 && gap > Math.max(prev.fontSize * 1.8, 16) &&
+        /^street$/i.test(next.str.trim()) && /^address:?$/i.test(tokens[j + 1]?.str.trim() ?? '')
+      ) break;
       if (INLINE_STOP_TOKEN_RE.test(next.str.trim()) || /^[A-Za-z]{2,15}:$/.test(next.str.trim())) break;
       collected.push(next);
     }
@@ -1064,19 +1073,13 @@ function pickOcrNameTokens(tokens: readonly PageToken[]): PageToken[] {
  * to the exact sub-tokens matching `matchedPhrase` so `findSegmentsBelow` never drifts left into
  * the neighboring column (e.g. Box b Employer EIN).
  */
-function narrowSegmentToMatchedPhrase(seg: LineSegment, matchedPhrase: string): LineSegment {
+function narrowSegmentToMatchedPhrase(
+  seg: LineSegment,
+  matchedPhrase: string,
+  flatWords: readonly { readonly word: string; readonly tokIdx: number }[],
+): LineSegment {
   const phraseWords = matchedPhrase.split(' ').filter((w) => w.length > 0);
   if (phraseWords.length === 0 || seg.tokens.length <= 1) return seg;
-
-  // Build flat word-to-token index map across seg.tokens (a single OCR token like "Employee’s_SSA_number"
-  // can expand into multiple normalized words).
-  const flatWords: { readonly word: string; readonly tokIdx: number }[] = [];
-  for (let ti = 0; ti < seg.tokens.length; ti += 1) {
-    const norm = normLabel(seg.tokens[ti]!.str);
-    for (const w of norm.split(' ')) {
-      if (w.length > 0) flatWords.push({ word: w, tokIdx: ti });
-    }
-  }
 
   for (let i = 0; i + phraseWords.length <= flatWords.length; i += 1) {
     let ok = true;

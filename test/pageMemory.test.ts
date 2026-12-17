@@ -1,4 +1,4 @@
-import { PDFDocument } from 'pdf-lib';
+import { degrees, drawImage, PDFDocument } from 'pdf-lib';
 import { OPS, Util } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { expect, it, vi } from 'vitest';
 import { NodeCanvasAdapter, NodePdfJsAdapter } from '../src/cli/index.ts';
@@ -71,4 +71,27 @@ it('keeps sparse verification at full detail on elongated scans within the short
   const image = { width, height, stride: width * 4, data: new Uint8ClampedArray(width * height * 4) };
   expect(detectorInput(image, 'fullPage')).toMatchObject({ width: 1536, height: 768 });
   expect(detectorInput(image, 'sparse')).toMatchObject({ width, height });
+});
+
+it('preserves every RGB sample across PDF.js strips including the last partial strip', async () => {
+  const width = 192, height = 269;
+  const rgb = Uint8Array.from({ length: width * height * 3 }, (_, i) => (i * 37 + Math.floor(i / 256)) % 256);
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([width, height]);
+  const image = doc.context.flateStream(rgb, {
+    Type: 'XObject', Subtype: 'Image', Width: width, Height: height, BitsPerComponent: 8, ColorSpace: 'DeviceRGB',
+  });
+  const name = page.node.newXObject('Scan', doc.context.register(image));
+  page.pushOperators(...drawImage(name, {
+    x: 0, y: 0, width, height, rotate: degrees(0), xSkew: degrees(0), ySkew: degrees(0),
+  }));
+  const canvas = await NodeCanvasAdapter.create();
+  const { surface } = await new NodePdfJsAdapter().renderPageToSurface(await doc.save(), 0, 72, 4096, canvas);
+  try {
+    const expected = Buffer.from(Uint8Array.from({ length: width * height * 4 }, (_, i) =>
+      i % 4 === 3 ? 255 : rgb[i - Math.floor(i / 4)]!));
+    expect(expected.equals(Buffer.from(surface.readRgba!()))).toBe(true);
+  } finally {
+    surface.dispose?.();
+  }
 });

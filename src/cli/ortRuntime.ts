@@ -8,13 +8,13 @@ export function nodeOrtRuntime(): Promise<OrtRuntime> {
   enforceOrtTelemetryDisabled();
   return (runtime ??= import('onnxruntime-node').then(
     (ort) => {
-      // Reuse the bounded convolution workspace across pages. Variable-length
-      // CTC and NER batches should not each retain another peak-sized arena.
+      // Reuse convolution workspace and Small's large CTC buffers across
+      // bounded batches. Leave Tiny and variable-length NER unpooled.
       const cpu = { executionProviders: ['cpu'], intraOpNumThreads: 2, enableMemPattern: false };
-      const detector = sessionRuntime(ort, cpu);
+      const pooled = sessionRuntime(ort, cpu);
       const dynamic = sessionRuntime(ort, { ...cpu, enableCpuMemArena: false });
       return {
-        createSession: (model, usage) => (usage === 'detector' ? detector : dynamic).createSession(model),
+        createSession: (model, usage) => (usage ? pooled : dynamic).createSession(model),
       };
     },
     () => {

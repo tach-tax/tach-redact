@@ -449,3 +449,25 @@ it('redacts a single OCR word after a recipient label without taking the next fi
   expect(names.map(s => s.value)).toEqual(['JORDANRIVERA']);
   expect(expandTiltedOcrNames(page, names, new Set())).toEqual([]);
 });
+
+it.each(['Recipientname:', 'Recipient name:'])('masks the value below OCR header %s without taking the next column', (label) => {
+  const page = makePageFromLines([
+    { text: label, x: 30, y: 50 },
+    { text: 'Street address', x: 230, y: 50 },
+    { text: 'Robin Sparrow', x: 30, y: 68 },
+    { text: '$2,340.00', x: 30, y: 95 },
+  ], 0, true);
+  const names = detectSpatialSpans(page, { redactEin: false }).filter(s => s.category === 'NAME');
+  expect(names.map(s => s.value)).toEqual(['Robin Sparrow']);
+  const burned = { ...page, tokens: page.tokens.filter(t => t.y !== 68) };
+  expect(detectSpatialSpans(burned, { redactEin: false }).filter(s => s.category === 'NAME')).toEqual([]);
+});
+
+it('preserves Street as a surname before a separate address label', () => {
+  const page = makePageFromLines([
+    { text: 'Recipient name: Alex Street', x: 30, y: 50 },
+    { text: 'Address:', x: 230, y: 50 },
+  ], 0, true);
+  const names = detectSpatialSpans(page, { redactEin: false }).filter(s => s.category === 'NAME');
+  expect(names.map(s => s.value)).toContain('Alex Street');
+});

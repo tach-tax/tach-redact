@@ -194,6 +194,7 @@ export async function redactPdf(
   const enableNer = options.enableNer ?? true;
   const checkInk = options.checkInk ?? true;
   const shouldVerifyPixels = options.verifyOutputPixels ?? true;
+  const allowUnverified = options.allowUnverified === true;
 
   const engine = adapters.ocrEngine ?? (adapters.ocr && asOcrEngine(adapters.ocr));
   const rawPages = await adapters.pdf.extractPages(sourcePdfBytes);
@@ -318,6 +319,10 @@ export async function redactPdf(
     const filtered = enforceZeroCorruption(findings, allProtected, pageTokensByPage);
     rejectedProtectedCount += filtered.rejectedCount;
     if (filtered.accepted.length === 0) break;
+    // A re-burn cannot resolve an ambiguous source field. Keep the first
+    // verification findings for audit when the PDF must be withheld.
+    // Any requested output (including the override) still gets repaired.
+    if (!allowUnverified && (ambiguousPages.size > 0 || pages.some(p => p.coverage?.ambiguousFields))) break;
     const acceptedIds = new Set(filtered.accepted.map((s) => s.id));
     rejectedFindings = findings.filter((f) => !acceptedIds.has(f.id));
     finalSpans = deduplicateSpans([...finalSpans, ...filtered.accepted]);
@@ -398,7 +403,7 @@ export async function redactPdf(
   return finalizeRedaction(burned, report, {
     imageDecodeErrorPages: mergedDecodeErrorPages,
     hasXfa,
-    allowUnverified: options.allowUnverified === true,
+    allowUnverified,
     checkInk,
   });
 }

@@ -33,6 +33,35 @@ class LocalRanges extends pdfjs.PDFDataRangeTransport {
   }
 }
 
+// PDF.js 6.3.289 converts RGB in 16-row strips. Its scalar tail starts
+// at a strip-relative offset but stops at an absolute one, repeatedly
+// traversing earlier rows. Expand one large, packed RGB scan in a single
+// pass before paint. PDF.js still decodes, transforms and draws the image.
+function expandRgbScan(page: pdfjs.PDFPageProxy): boolean {
+  for (const [, image] of page.objs) {
+    if (image?.kind !== pdfjs.ImageKind.RGB_24BPP || image.bitmap) continue;
+    const { width, height, data } = image;
+    const count = width * height;
+    if (
+      !Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
+      width <= 0 || height < 256 || count > 4096 * 4096 || count % 4 !== 0 ||
+      !(data instanceof Uint8Array || data instanceof Uint8ClampedArray) ||
+      data.byteOffset !== 0 || data.length !== count * 3
+    ) continue;
+    const rgba = new Uint8ClampedArray(count * 4);
+    for (let i = 0, j = 0; i < data.length; i += 3, j += 4) {
+      rgba[j] = data[i]!;
+      rgba[j + 1] = data[i + 1]!;
+      rgba[j + 2] = data[i + 2]!;
+      rgba[j + 3] = 255;
+    }
+    image.data = rgba;
+    image.kind = pdfjs.ImageKind.RGBA_32BPP;
+    return true;
+  }
+  return false;
+}
+
 /**
  * Node pdfjs-dist adapter: delegates extraction to shared core `extractPagesWithPdfjs`
  * and always renders pages through pdf.js onto `NodeCanvasSurface` with local wasm/cmaps/fonts.
@@ -91,7 +120,13 @@ export class NodePdfJsAdapter implements PdfExtractorAdapter {
       };
       // pdfjs-dist legacy Node build accepts @napi-rs/canvas contexts while its .d.ts targets DOM CanvasRenderingContext2D.
       try {
-        await page.render(renderParams as Parameters<typeof page.render>[0]).promise;
+        const task = page.render(renderParams as Parameters<typeof page.render>[0]);
+        let expanded = false;
+        task.onContinue = (resume: () => void) => {
+          if (!expanded) expanded = expandRgbScan(page);
+          resume();
+        };
+        await task.promise;
       } catch (error) {
         surface.dispose();
         throw error;

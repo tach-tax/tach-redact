@@ -11,7 +11,7 @@ export interface OnnxSession {
 }
 
 export interface OrtRuntime {
-  createSession(verifiedModel: Uint8Array, usage?: 'detector'): Promise<OnnxSession>;
+  createSession(verifiedModel: Uint8Array, usage?: 'detector' | 'smallRecognizer'): Promise<OnnxSession>;
 }
 
 export class SessionNerAdapter implements OnnxNerAdapter {
