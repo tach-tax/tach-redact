@@ -7,7 +7,7 @@ import {
   decodePDFRawStream,
 } from 'pdf-lib';
 import type { BurnedPageSurface } from './burn.ts';
-import { bboxFromToken, groupTokensIntoLines } from './geometry.ts';
+import { bboxFromToken, groupTokensIntoLines, maskCoverage } from './geometry.ts';
 import { sanitizeOcrWords } from './ocrText.ts';
 import { detectPatternSpans, normalizeForPatternDetection } from './patterns.ts';
 import { isTaxFormBoilerplate, isValidCusip, isValidIsin } from './protect.ts';
@@ -30,76 +30,6 @@ function digitsOnly(s: string): string {
 const BARE_ZIP_OR_SHORT_NUM_RE = /^\d{4,5}(?:-\d{4})?$/;
 const CURRENCY_OR_NUMERIC_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$/;
 const BAR_PLACEHOLDER_RE = /^\[?(?:REDACTED:)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN|EMAIL|PHONE|BARCODE)\]?$/i;
-const BAR_EXPLICIT_PLACEHOLDER_RE = /^\[(?:REDACTED:)?(?:SSN|ITIN|NAME|ADDR|DOB|ACCT|EIN|EMAIL|PHONE|BARCODE)\]$/i;
-
-interface ClippedRect {
-  readonly x0: number;
-  readonly y0: number;
-  readonly x1: number;
-  readonly y1: number;
-}
-
-function unionIntervalLength(intervals: [number, number][]): number {
-  if (intervals.length === 0) return 0;
-  intervals.sort((a, b) => a[0] - b[0]);
-  let total = 0;
-  let curS = intervals[0]![0];
-  let curE = intervals[0]![1];
-  for (let i = 1; i < intervals.length; i += 1) {
-    const [s, e] = intervals[i]!;
-    if (s <= curE) {
-      curE = Math.max(curE, e);
-    } else {
-      total += curE - curS;
-      curS = s;
-      curE = e;
-    }
-  }
-  return total + (curE - curS);
-}
-
-/** Exact 2D geometric union area of axis-aligned rectangles (zero double-counting on overlaps). */
-function unionRectArea(rects: readonly ClippedRect[]): number {
-  if (rects.length === 0) return 0;
-  if (rects.length === 1) {
-    const r = rects[0]!;
-    return Math.max(0, r.x1 - r.x0) * Math.max(0, r.y1 - r.y0);
-  }
-  const xs: number[] = [];
-  for (const r of rects) {
-    xs.push(r.x0, r.x1);
-  }
-  xs.sort((a, b) => a - b);
-  let area = 0;
-  for (let i = 0; i + 1 < xs.length; i += 1) {
-    const xL = xs[i]!;
-    const xR = xs[i + 1]!;
-    const dx = xR - xL;
-    if (dx <= 0) continue;
-    const yIntervals: [number, number][] = [];
-    for (const r of rects) {
-      if (r.x0 <= xL && r.x1 >= xR) {
-        yIntervals.push([r.y0, r.y1]);
-      }
-    }
-    if (yIntervals.length > 0) {
-      area += dx * unionIntervalLength(yIntervals);
-    }
-  }
-  return area;
-}
-
-function isOcrBarTagArtifact(trimmed: string, insideVerifiedBurnedBar: boolean): boolean {
-  // Any token with ':', '@', '/', '-', or 2+ digits (e.g. "SSN:900-00-1234", "DOB:04/17/1986",
-  // "ACCT:000123456789", "PHONE:555-010-4477") can NEVER be suppressed as a burned bar artifact.
-  if (/[:@/-]/.test(trimmed) || /\d.*\d/.test(trimmed)) return false;
-  if (BAR_EXPLICIT_PLACEHOLDER_RE.test(trimmed)) return true;
-  // Inside a burned bar that already passed post-encode visual opacity verification, Tesseract
-  // routinely hallucinates non-identifier garbage from the centered white tag text ("Pe", "ssN}",
-  // "Piss)", "PiNaMe]", "Issni_|", "[anor]", "INAME]"). Outside verified bars, never drop words.
-  return insideVerifiedBurnedBar;
-}
-
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
 }
@@ -442,11 +372,10 @@ export interface OutputPixelVerificationResult {
  * can re-burn once and re-verify (failing closed if anything survives).
  */
 export async function verifyOutputPixels(
-  burnedSurfaces: readonly BurnedPageSurface[],
+  pages: Iterable<BurnedPageSurface> | AsyncIterable<BurnedPageSurface>,
   approvedSpans: readonly RedactionSpan[],
   redactEin: boolean,
   ocrAdapter: OcrAdapter,
-  burnedBarsByPage?: ReadonlyMap<number, readonly import('./types.ts').BBox[]>,
 ): Promise<OutputPixelVerificationResult> {
   const findings: RedactionSpan[] = [];
   const issues: string[] = [];
@@ -461,7 +390,7 @@ export async function verifyOutputPixels(
 
   const VERIFY_TARGET_DPI = 200;
 
-  for (const bp of burnedSurfaces) {
+  for await (const bp of pages) {
     // Run post-burn output-pixel OCR at >= 200 DPI (downsampling 300 DPI digital surfaces to 200 DPI
     // cuts WASM OCR time ~2.5x while preserving crisp glyph readability for closure).
     const shouldDownsample = bp.dpi > VERIFY_TARGET_DPI && bp.surface.resizeTo !== undefined;
@@ -473,21 +402,27 @@ export async function verifyOutputPixels(
         )
       : bp.surface;
 
-    const pngBytes = await verifySurface.toPngBytes();
+    const { width: verifyWidth, height: verifyHeight } = verifySurface;
+    let pngBytes: Uint8Array;
+    try {
+      pngBytes = await verifySurface.toPngBytes();
+    } finally {
+      if (verifySurface !== bp.surface) verifySurface.dispose?.();
+    }
     let rawWords: readonly OcrWordBox[];
     if (ocrAdapter.recognizePng !== undefined) {
       // Single sparse pass (PSM 11) on burned output surface
       rawWords = await ocrAdapter.recognizePng(pngBytes, 11, verifyDpi);
     } else {
-      const res = await ocrAdapter.recognizePage(pngBytes, verifySurface.width, verifySurface.height);
+      const res = await ocrAdapter.recognizePage(pngBytes, verifyWidth, verifyHeight);
       rawWords = 'words' in res ? res.words : res;
     }
 
     const words = sanitizeOcrWords(rawWords);
-    const scaleToPtX = bp.pageWidth / Math.max(1, verifySurface.width);
-    const scaleToPtY = bp.pageHeight / Math.max(1, verifySurface.height);
+    const scaleToPtX = bp.pageWidth / Math.max(1, verifyWidth);
+    const scaleToPtY = bp.pageHeight / Math.max(1, verifyHeight);
 
-    const pageBars = burnedBarsByPage?.get(bp.pageIndex);
+    const pageBars = bp.verifiedBars;
     const tokens: PageToken[] = [];
     for (const w of words) {
       const trimmed = w.text.trim();
@@ -496,47 +431,10 @@ export async function verifyOutputPixels(
       const y = Math.max(0, w.y0 * scaleToPtY);
       const width = Math.max(2, (w.x1 - w.x0) * scaleToPtX);
       const height = Math.max(6, (w.y1 - w.y0) * scaleToPtY);
-      const tokArea = Math.max(1, width * height);
-      const cx = x + width * 0.5;
-      const cy = y + height * 0.5;
-      // Require substantial geometric-union containment inside opacity-verified burned bar(s)
-      // (>= 80% exact 2D union area, OR >= 75% horizontal union width with center inside a bar and
-      // >= 50% vertical token-height union coverage, accounting for Tesseract PSM 11 vertical box
-      // slack around solid black bars) so overlapping bars never double-count area and neither
-      // protruding tokens nor thin bars are falsely suppressed.
-      const clippedRects: ClippedRect[] = [];
-      const hIntervals: [number, number][] = [];
-      const vIntervals: [number, number][] = [];
-      let centerInBar = false;
-      if (pageBars !== undefined) {
-        for (const b of pageBars) {
-          const ix0 = Math.max(x, b.x);
-          const iy0 = Math.max(y, b.y);
-          const ix1 = Math.min(x + width, b.x + b.w);
-          const iy1 = Math.min(y + height, b.y + b.h);
-          if (ix1 <= ix0 || iy1 <= iy0) continue;
-          clippedRects.push({ x0: ix0, y0: iy0, x1: ix1, y1: iy1 });
-          const hOv = ix1 - ix0;
-          const vOv = iy1 - iy0;
-          if (vOv / Math.max(1, height) >= 0.50) {
-            hIntervals.push([ix0, ix1]);
-          }
-          if (hOv / Math.max(1, width) >= 0.50) {
-            vIntervals.push([iy0, iy1]);
-          }
-          if (cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h) {
-            centerInBar = true;
-          }
-        }
-      }
-      const coveredArea = unionRectArea(clippedRects);
-      const coveredW = unionIntervalLength(hIntervals);
-      const coveredH = unionIntervalLength(vIntervals);
-      const insideBurnedBar =
-        pageBars !== undefined &&
-        (coveredArea / tokArea >= 0.80 ||
-          (centerInBar && coveredW / Math.max(1, width) >= 0.75 && coveredH / Math.max(1, height) >= 0.50));
-      if (isOcrBarTagArtifact(trimmed, insideBurnedBar)) continue;
+      // Only discard non-identifier OCR noise wholly inside a verified solid mask.
+      // Protruding text, digits and joined label/value tokens remain evidence.
+      if (pageBars && !/[0-9:@/-]/.test(trimmed) &&
+          maskCoverage({ x, y, w: width, h: height }, pageBars) >= 1 - 1e-9) continue;
       tokens.push({
         str: trimmed,
         x,
@@ -621,6 +519,8 @@ export async function verifyOutputPixels(
 }
 
 export interface SelfAuditOptions {
+  /** TXT can include Unicode that the standard PDF font cannot represent. */
+  readonly redactedText?: string;
   readonly visualBarsVerified?: boolean;
   readonly barStraddleClean?: boolean;
   readonly unscannedPageCount?: number;
@@ -631,6 +531,7 @@ export interface SelfAuditOptions {
   readonly unverifiedPixelPages?: readonly number[];
   readonly expectedPreservedProtectedTokens?: readonly PageToken[];
   readonly visuallyOccludedProtectedCount?: number;
+  readonly visuallyOccludedProtectedTokens?: ReadonlySet<PageToken>;
 }
 
 /**
@@ -667,6 +568,8 @@ export async function runSelfAudit(
   const fullOutText = outPages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
   const fullOutLower = fullOutText.toLowerCase();
   const fullOutDigits = digitsOnly(fullOutText);
+  const txtLower = opts.redactedText?.toLowerCase() ?? '';
+  const txtDigits = digitsOnly(txtLower);
 
   const struct = await inspectPdfStructure(outputPdfBytes);
   const decodedStreamLower = struct.decodedStreamText.toLowerCase();
@@ -686,9 +589,9 @@ export async function runSelfAudit(
     if (checkedValues.has(key)) continue;
     checkedValues.add(key);
 
-    if (containsRedactedValue(fullOutLower, rawLower)) {
+    if (containsRedactedValue(fullOutLower, rawLower) || containsRedactedValue(txtLower, rawLower)) {
       leakedValueCount += 1;
-      issues.push(`Redacted ${span.category} value still present in rebuilt text layer.`);
+      issues.push(`Redacted ${span.category} value still present in rebuilt text layer or plain text.`);
     }
     if (rawLower.length >= 4 && containsRedactedValue(decodedStreamLower, rawLower)) {
       leakedBytesCount += 1;
@@ -697,9 +600,9 @@ export async function runSelfAudit(
 
     if (span.category === 'SSN' || span.category === 'ITIN') {
       const digits = digitsOnly(raw);
-      if (digits.length === 9 && fullOutDigits.includes(digits)) {
+      if (digits.length === 9 && (fullOutDigits.includes(digits) || txtDigits.includes(digits))) {
         leakedValueCount += 1;
-        issues.push(`Redacted ${span.category} digit sequence still present in rebuilt text layer.`);
+        issues.push(`Redacted ${span.category} digit sequence still present in rebuilt text layer or plain text.`);
       }
     }
   }
@@ -744,7 +647,14 @@ export async function runSelfAudit(
   }
   const targetProtectedTokens = opts.expectedPreservedProtectedTokens ?? visibleInputProtectedTokens;
   let protectedTokensPreserved = 0;
+  let occluded = 0;
   for (const tok of targetProtectedTokens) {
+    // A mask can remove both the pixels and the token. Count that loss once,
+    // and never let another occurrence of the same value conceal it.
+    if (opts.visuallyOccludedProtectedTokens?.has(tok)) {
+      occluded++;
+      continue;
+    }
     const key = `${tok.page}\0${tok.str.trim()}`;
     const count = outTokenCounts.get(key) ?? 0;
     if (count > 0) {
@@ -753,10 +663,11 @@ export async function runSelfAudit(
     }
   }
   const protectedTokensExpected = targetProtectedTokens.length;
-  const textLayerDropped = Math.max(0, protectedTokensExpected - protectedTokensPreserved);
-  const visuallyOccluded = Math.max(0, opts.visuallyOccludedProtectedCount ?? 0);
+  const textLayerDropped = Math.max(0, protectedTokensExpected - protectedTokensPreserved - occluded);
+  const visuallyOccluded = Math.max(occluded, opts.visuallyOccludedProtectedCount ?? 0);
   if (visuallyOccluded > 0) {
-    protectedTokensPreserved = Math.max(0, protectedTokensPreserved - visuallyOccluded);
+    // Low-level callers can still supply just the legacy count.
+    protectedTokensPreserved = Math.max(0, protectedTokensPreserved - (visuallyOccluded - occluded));
     issues.push(
       `${visuallyOccluded} protected tax token(s) were visually occluded by a burned redaction bar.`,
     );

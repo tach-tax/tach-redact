@@ -10,6 +10,7 @@ import {
   type PDFFont,
   type PDFPage,
 } from 'pdf-lib';
+import { projectSurvivingPage, type SurvivingPage } from './document.ts';
 import {
   asRasterBBox,
   asUprightBBox,
@@ -21,7 +22,9 @@ import {
   buildLinePreservingText,
   estimatePageSkewDegrees,
   groupTokensIntoLines,
+  maskCoverage,
   readingGapBetweenTokens,
+  rotateRasterBox,
   unrotateBBoxFromUpright,
   type RasterBBox,
 } from './geometry.ts';
@@ -38,6 +41,7 @@ import type {
   BBox,
   CanvasAdapter,
   CanvasSurface,
+  LumaImage,
   PageData,
   PageToken,
   PdfExtractorAdapter,
@@ -53,19 +57,8 @@ const SCANNED_PAGE_DPI = 200;
 const BAR_PAD_PT = 1.5;
 const OCR_BAR_PAD_PT = 2.0;
 const MIN_VISIBLE_INK_RATIO = 0.002;
-
-const CATEGORY_BAR_TAG: Readonly<Record<RedactionCategory, string>> = {
-  SSN: '[SSN]',
-  ITIN: '[ITIN]',
-  NAME: '[NAME]',
-  STREET_ADDRESS: '[ADDR]',
-  DOB: '[DOB]',
-  ACCOUNT_NUMBER: '[ACCT]',
-  EIN: '[EIN]',
-  EMAIL: '[EMAIL]',
-  PHONE: '[PHONE]',
-  BARCODE: '[BARCODE]',
-};
+const TOKEN_MASK_COVERAGE = 0.35;
+const PROTECTED_OCCLUSION = 0.20;
 
 const CATEGORY_TEXT_PLACEHOLDER: Readonly<Record<RedactionCategory, string>> = {
   SSN: '[REDACTED:SSN]',
@@ -110,9 +103,9 @@ export function toWinAnsiSafe(input: string): string {
 }
 
 /**
- * Verifies a redaction bar is genuinely opaque dark ink while accounting for its centered white tag label:
- * checks overall ink (>= 0.50), top/bottom solid border strips (>= 0.80), AND rejects any wide
- * horizontal white band across the bar interior (e.g. a 25px unredacted white stripe through a bar).
+ * Check every fully covered pixel, inverse-rotating the sampling frame
+ * after deskew. Raw masks must be pure black. PDF resampling and JPEG ringing
+ * can lighten encoded pixels, especially along the outermost pixel.
  */
 export function isOpaqueRedactionBar(
   surface: CanvasSurface,
@@ -121,138 +114,52 @@ export function isOpaqueRedactionBar(
   pw: number,
   ph: number,
   angleDeg = 0,
+  luma: LumaImage | undefined = surface.readLuma?.(),
+  encoded = false,
 ): boolean {
-  if (Math.abs(angleDeg) >= 0.5) {
-    const luma = surface.readLuma?.();
-    if (luma !== undefined) {
-      const inset = pw >= 8 && ph >= 8 ? 1 : 0;
-      const w = Math.max(2, Math.floor(pw - inset * 2));
-      const h = Math.max(2, Math.floor(ph - inset * 2));
-      const cx = px + pw * 0.5;
-      const cy = py + ph * 0.5;
-      const rad = (angleDeg * Math.PI) / 180;
-      const cos = Math.cos(rad);
-      const sin = Math.sin(rad);
-      const bandH = Math.max(2, Math.floor(h * 0.16));
-      const maxAllowedLightRows = Math.max(4, Math.floor(h * 0.12));
-      let totalDark = 0;
-      let totalSampled = 0;
-      let topDark = 0;
-      let topSampled = 0;
-      let botDark = 0;
-      let botSampled = 0;
-      let consecutiveLightRows = 0;
-      for (let iy = 0; iy < h; iy += 1) {
-        const v = iy - h * 0.5 + 0.5;
-        let rowDark = 0;
-        let rowSampled = 0;
-        for (let ix = 0; ix < w; ix += 1) {
-          const u = ix - w * 0.5 + 0.5;
-          const sx = Math.round(cx + u * cos - v * sin);
-          const sy = Math.round(cy + u * sin + v * cos);
-          if (sx < 0 || sx >= luma.width || sy < 0 || sy >= luma.height) continue;
-          rowSampled += 1;
-          totalSampled += 1;
-          const isDark = (luma.data[sy * luma.width + sx] ?? 255) <= INK_LUMA_THRESHOLD;
-          if (isDark) {
-            rowDark += 1;
-            totalDark += 1;
-          }
-          if (iy < bandH) {
-            topSampled += 1;
-            if (isDark) topDark += 1;
-          } else if (iy >= h - bandH) {
-            botSampled += 1;
-            if (isDark) botDark += 1;
-          }
-        }
-        if (rowSampled > 0) {
-          if (rowDark / rowSampled < 0.12) {
-            consecutiveLightRows += 1;
-            if (h >= 10 && w >= 26 && consecutiveLightRows >= maxAllowedLightRows) return false;
-          } else {
-            consecutiveLightRows = 0;
-          }
-        }
-      }
-      if (totalSampled === 0) return false;
-      const totalInk = totalDark / totalSampled;
-      if (h < 10 || w < 26) return totalInk >= 0.78;
-      if (totalInk < 0.50) return false;
-      if (topSampled > 0 && topDark / topSampled < 0.80) return false;
-      if (botSampled > 0 && botDark / botSampled < 0.80) return false;
-      return true;
+  if (!(pw > 0 && ph > 0)) return false;
+  const cx = px + pw / 2;
+  const cy = py + ph / 2;
+  const rad = angleDeg * Math.PI / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const rx = (pw * Math.abs(cos) + ph * Math.abs(sin)) / 2;
+  const ry = (ph * Math.abs(cos) + pw * Math.abs(sin)) / 2;
+  // A fractional edge pixel can be entirely background after resampling.
+  const inset = encoded ? (Math.abs(cos) + Math.abs(sin)) / 2 : 0;
+  let sampled = false;
+  for (let y = Math.max(0, Math.floor(cy - ry)); y < Math.min(surface.height, cy + ry); y++) {
+    for (let x = Math.max(0, Math.floor(cx - rx)); x < Math.min(surface.width, cx + rx); x++) {
+      const dx = x + 0.5 - cx;
+      const dy = y + 0.5 - cy;
+      const edge = Math.min(pw / 2 - Math.abs(dx * cos + dy * sin), ph / 2 - Math.abs(dy * cos - dx * sin));
+      if (edge + 1e-8 < inset) continue;
+      sampled = true;
+      const maxLuma = encoded ? (edge < 1 ? INK_LUMA_THRESHOLD : 64) : 0;
+      if (luma === undefined) {
+        if (surface.sampleInkRatio(x, y, 1, 1) !== 1) return false;
+      } else if ((luma.data[y * luma.width + x] ?? 255) > maxLuma) return false;
     }
   }
-
-  const rawX = Math.max(0, Math.floor(px));
-  const rawY = Math.max(0, Math.floor(py));
-  const rawW = Math.max(2, Math.min(surface.width - rawX, Math.ceil(px + pw) - rawX));
-  const rawH = Math.max(2, Math.min(surface.height - rawY, Math.ceil(py + ph) - rawY));
-  if (rawW <= 0 || rawH <= 0) return false;
-
-  // Inset by 1px when the bar is large enough so sub-pixel float fillRect antialiasing on the outer
-  // 1px rim never drags a 3-4px border strip below 0.80 on a genuinely solid opaque bar.
-  const inset = rawW >= 8 && rawH >= 8 ? 1 : 0;
-  const x = rawX + inset;
-  const y = rawY + inset;
-  const w = Math.max(2, rawW - inset * 2);
-  const h = Math.max(2, rawH - inset * 2);
-
-  const totalInk = surface.sampleInkRatio(x, y, w, h);
-  if (h < 10 || w < 26) {
-    // Narrow/short bars omit the centered white tag text, so the bar itself must be solid dark ink.
-    return totalInk >= 0.78;
-  }
-  if (totalInk < 0.50) return false;
-  const bandH = Math.max(2, Math.floor(h * 0.16));
-  const topInk = surface.sampleInkRatio(x, y, w, bandH);
-  const botInk = surface.sampleInkRatio(x, y + h - bandH, w, bandH);
-  if (topInk < 0.80 || botInk < 0.80) return false;
-
-  // Reject bars with a hollow/white horizontal band slicing through the interior (real centered white
-  // tag text has dark background gaps between glyphs, whereas a hollow white band has < 12% dark pixels
-  // across >= 4 consecutive rows / >= 12% of bar height).
-  const luma = surface.readLuma?.();
-  if (luma !== undefined) {
-    const maxAllowedLightRows = Math.max(4, Math.floor(h * 0.12));
-    let consecutiveLightRows = 0;
-    for (let ry = y; ry < y + h; ry += 1) {
-      const rowOffset = ry * luma.width;
-      let darkPx = 0;
-      for (let rx = x; rx < x + w; rx += 1) {
-        if ((luma.data[rowOffset + rx] ?? 255) <= INK_LUMA_THRESHOLD) darkPx += 1;
-      }
-      const rowInk = darkPx / w;
-      if (rowInk < 0.12) {
-        consecutiveLightRows += 1;
-        if (consecutiveLightRows >= maxAllowedLightRows) return false;
-      } else {
-        consecutiveLightRows = 0;
-      }
-    }
-  } else {
-    const midH = Math.max(2, Math.floor(h * 0.24));
-    const midY = y + Math.floor((h - midH) * 0.5);
-    if (surface.sampleInkRatio(x, midY, w, midH) < 0.30) return false;
-  }
-
-  return true;
+  return sampled;
 }
 
-/**
- * Merges overlapping bars on a page into clean union rectangles (preventing two overlapping bars from
- * painting a white tag label across each other's top/bottom border strips) and splits tiny touching
- * vertical edge overlaps cleanly between adjacent lines.
+interface RasterMask {
+  readonly bar: RasterBBox;
+  readonly categories: readonly RedactionCategory[];
+}
+
+/** Merge substantial overlaps unless the hull would cover a protected figure.
+ * Solid masks can safely overlap, so never trim a bar to make room for a label.
  */
 function resolveOverlappingRasterBars(
-  entries: readonly { readonly bar: RasterBBox; readonly label: string }[],
-  rasterProtected: readonly RasterBBox[] = [],
-): { bar: RasterBBox; label: string }[] {
-  const merged: { bar: RasterBBox; label: string }[] = [];
+  entries: readonly RasterMask[],
+  rasterProtected: readonly RasterBBox[],
+): RasterMask[] {
+  const merged: RasterMask[] = [];
   for (const e of entries) {
     let curBar = e.bar;
-    let curLabel = e.label;
+    const categories = new Set(e.categories);
     let didMerge = true;
     while (didMerge) {
       didMerge = false;
@@ -276,53 +183,16 @@ function resolveOverlappingRasterBars(
           });
           if (unionOccludesProtected) continue;
           curBar = union;
-          if (curLabel !== other.label && curLabel === '[NAME]') curLabel = other.label;
+          for (const category of other.categories) categories.add(category);
           merged.splice(i, 1);
           didMerge = true;
           break;
         }
       }
     }
-    merged.push({ bar: curBar, label: curLabel });
+    merged.push({ bar: curBar, categories: [...categories] });
   }
-
-  // Partition any minor (< 25%) vertical border touch between vertically adjacent bars so neither bar's
-  // border strip is clipped by the adjacent bar.
-  for (let i = 0; i < merged.length; i += 1) {
-    for (let j = i + 1; j < merged.length; j += 1) {
-      const a = merged[i]!;
-      const b = merged[j]!;
-      if (!bboxIntersects(a.bar, b.bar, 0)) continue;
-      const top = a.bar.y <= b.bar.y ? a : b;
-      const bot = top === a ? b : a;
-      const overlapY = top.bar.y + top.bar.h - bot.bar.y;
-      if (overlapY > 0 && overlapY < Math.min(top.bar.h, bot.bar.h) * 0.4) {
-        const splitY = top.bar.y + top.bar.h - overlapY * 0.5;
-        top.bar = asRasterBBox({ x: top.bar.x, y: top.bar.y, w: top.bar.w, h: Math.max(2, splitY - top.bar.y) });
-        const botEnd = bot.bar.y + bot.bar.h;
-        bot.bar = asRasterBBox({ x: bot.bar.x, y: splitY, w: bot.bar.w, h: Math.max(2, botEnd - splitY) });
-      }
-    }
-  }
-
-  // For any bars that intentionally remain unmerged (e.g. L-shaped overlap around a protected amount),
-  // omit their white tag text so both paint 100% solid opaque black without label interference.
-  for (let i = 0; i < merged.length; i += 1) {
-    for (let j = i + 1; j < merged.length; j += 1) {
-      if (bboxOverlapArea(merged[i]!.bar, merged[j]!.bar) > 0) {
-        merged[i]!.label = '';
-        merged[j]!.label = '';
-      }
-    }
-  }
-
   return merged;
-}
-
-function drawRasterBar(surface: CanvasSurface, bar: RasterBBox, scaleX: number, scaleY: number, label: string): boolean {
-  const [px, py, pw, ph] = [bar.x * scaleX, bar.y * scaleY, Math.max(2, bar.w * scaleX), Math.max(2, bar.h * scaleY)];
-  surface.drawRedactionBar(px, py, pw, ph, label);
-  return isOpaqueRedactionBar(surface, px, py, pw, ph);
 }
 
 function clampBoxAwayFromProtected<T extends BBox>(
@@ -394,7 +264,7 @@ function computeNeighborBoundsForBar(
   span: RedactionSpan,
   bar: BBox,
   pageTokens: readonly PageToken[],
-  redactedTokenSet: ReadonlySet<number>,
+  planningExclusions: ReadonlySet<number>,
   pageProtected: readonly ProtectedSpan[],
   pageWidth: number,
   pageHeight: number,
@@ -406,7 +276,7 @@ function computeNeighborBoundsForBar(
   const spanIdxSet = new Set(span.tokenIndices);
 
   for (const tok of pageTokens) {
-    if (spanIdxSet.has(tok.tokenIndex) || redactedTokenSet.has(tok.tokenIndex)) continue;
+    if (spanIdxSet.has(tok.tokenIndex) || planningExclusions.has(tok.tokenIndex)) continue;
     const sameBand = tok.y < bar.y + bar.h && tok.y + tok.h > bar.y;
     if (!sameBand) continue;
     if (tok.x + tok.w <= bar.x + 2) {
@@ -443,7 +313,7 @@ function drawCleanInvisibleTextLayer(
   pageWidth: number,
   pageHeight: number,
   survivingTokens: readonly PageToken[],
-  paddedBars: readonly { readonly span: RedactionSpan; readonly bar: BBox }[],
+  markers: readonly PageToken[],
 ): void {
   outPage.pushOperators(pushGraphicsState(), setTextRenderingMode(TextRenderingMode.Invisible));
 
@@ -489,47 +359,14 @@ function drawCleanInvisibleTextLayer(
     }
   }
 
-  for (const { span, bar } of paddedBars) {
-    const marker = CATEGORY_TEXT_PLACEHOLDER[span.category];
+  for (const bar of markers) {
     const size = Math.max(4, Math.min(bar.h * 0.72, 12));
     const xPos = Math.max(0, Math.min(pageWidth - 4, bar.x));
     const pdfY = Math.max(1, Math.min(pageHeight - 4, pageHeight - (bar.y + bar.h * 0.8)));
-    outPage.drawText(marker, { x: xPos, y: pdfY, size, font: helvetica });
+    outPage.drawText(bar.str, { x: xPos, y: pdfY, size, font: helvetica });
   }
 
   outPage.pushOperators(popGraphicsState());
-}
-
-function buildRedactedPageText(
-  pageTokens: readonly PageToken[],
-  redactedTokenSet: ReadonlySet<number>,
-  survivingTokens: readonly PageToken[],
-  paddedBars: readonly { readonly span: RedactionSpan; readonly bar: BBox }[],
-): string {
-  const survivingSet = new Set(survivingTokens.map((s) => s.tokenIndex));
-  const visibleAllTokens = pageTokens.filter((t) => redactedTokenSet.has(t.tokenIndex) || survivingSet.has(t.tokenIndex));
-  const lines = groupTokensIntoLines(visibleAllTokens);
-  const placeholdersByLine = new Map<number, { readonly x: number; readonly label: string }[]>();
-  for (const { span, bar } of paddedBars) {
-    const barMidY = bar.y + bar.h * 0.5;
-    let bestLine = -1;
-    let bestDist = Infinity;
-    for (let li = 0; li < lines.length; li += 1) {
-      const line = lines[li];
-      if (line === undefined) continue;
-      const dist = Math.abs(line.y + line.h * 0.5 - barMidY);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestLine = li;
-      }
-    }
-    if (bestLine >= 0) {
-      const arr = placeholdersByLine.get(bestLine) ?? [];
-      arr.push({ x: bar.x, label: CATEGORY_TEXT_PLACEHOLDER[span.category] });
-      placeholdersByLine.set(bestLine, arr);
-    }
-  }
-  return buildLinePreservingText(visibleAllTokens, redactedTokenSet, placeholdersByLine);
 }
 
 export interface BurnedPageSurface {
@@ -540,6 +377,8 @@ export interface BurnedPageSurface {
   readonly scaleX: number;
   readonly scaleY: number;
   readonly dpi: number;
+  /** Axis-aligned masks that passed opacity checks on this encoded page. */
+  readonly verifiedBars?: readonly RasterBBox[];
 }
 
 export interface BurnOutput {
@@ -551,10 +390,11 @@ export interface BurnOutput {
   readonly expectedPreservedProtectedTokens: readonly PageToken[];
   readonly visualBarsVerified: boolean;
   readonly barStraddleClean: boolean;
-  readonly burnedSurfaces: readonly BurnedPageSurface[];
+  readonly survivingPages: readonly SurvivingPage[];
   readonly burnedBarsByPage: ReadonlyMap<number, readonly RasterBBox[]>;
   readonly burnedSkewByPage: ReadonlyMap<number, number>;
   readonly visuallyOccludedProtectedCount: number;
+  readonly visuallyOccludedProtectedTokens: ReadonlySet<PageToken>;
   readonly imageDecodeFailedPages: readonly number[];
 }
 
@@ -599,10 +439,10 @@ export async function burnAndRebuildPdf(
   const expectedPreservedProtectedTokens: PageToken[] = [];
   let visualBarsVerified = true;
   let barStraddleClean = true;
-  const burnedSurfaces: BurnedPageSurface[] = [];
+  const survivingPages: SurvivingPage[] = [];
   const burnedBarsByPage = new Map<number, RasterBBox[]>();
   const burnedSkewByPage = new Map<number, number>();
-  let visuallyOccludedProtectedCount = 0;
+  const visuallyOccludedProtectedTokens = new Set<PageToken>();
   const imageDecodeFailedPages: number[] = [];
 
   for (const page of pages) {
@@ -633,299 +473,306 @@ export async function burnAndRebuildPdf(
     const scaleX = rendered.scaleX ?? scale;
     const scaleY = rendered.scaleY ?? scale;
 
-    // Pre-burn rule-free ink masks:
-    //  - `preBurnRuleFreeMask` (luma <= 235) for visible-token ink check (catches faint light-grey visible text)
-    //  - `preBurnGlyphMask` (luma <= 200) for bar snapping & straddle verification (avoids JPEG ringing / light shading)
-    const preBurnLuma = surface.readLuma?.();
-    const preBurnRuleFreeMask =
-      preBurnLuma !== undefined
-        ? removeGridRules(
-            buildInkMask(preBurnLuma, VISIBLE_TOKEN_LUMA_THRESHOLD),
-            preBurnLuma.width,
-            preBurnLuma.height,
-            scaleX,
-            scaleY,
-          )
-        : undefined;
-    const preBurnGlyphMask =
-      preBurnLuma !== undefined
-        ? removeGridRules(
-            buildInkMask(preBurnLuma, INK_LUMA_THRESHOLD),
-            preBurnLuma.width,
-            preBurnLuma.height,
-            scaleX,
-            scaleY,
-          )
-        : undefined;
+    try {
+      // Pre-burn rule-free ink masks:
+      //  - `preBurnRuleFreeMask` (luma <= 235) for visible-token ink check (catches faint light-grey visible text)
+      //  - `preBurnGlyphMask` (luma <= 200) for bar snapping & straddle verification (avoids JPEG ringing / light shading)
+      const preBurnLuma = surface.readLuma?.();
+      const preBurnRuleFreeMask =
+        preBurnLuma !== undefined
+          ? removeGridRules(
+              buildInkMask(preBurnLuma, VISIBLE_TOKEN_LUMA_THRESHOLD),
+              preBurnLuma.width,
+              preBurnLuma.height,
+              scaleX,
+              scaleY,
+            )
+          : undefined;
+      const preBurnGlyphMask =
+        preBurnLuma !== undefined
+          ? removeGridRules(
+              buildInkMask(preBurnLuma, INK_LUMA_THRESHOLD),
+              preBurnLuma.width,
+              preBurnLuma.height,
+              scaleX,
+              scaleY,
+            )
+          : undefined;
 
-    const pageTokenByIdx = new Map<number, PageToken>();
-    for (const t of page.tokens) pageTokenByIdx.set(t.tokenIndex, t);
+      const pageTokenByIdx = new Map<number, PageToken>();
+      for (const t of page.tokens) pageTokenByIdx.set(t.tokenIndex, t);
 
-    const initialBars = pageRedactions.map((span) => ({
-      span,
-      bar: safePaddedBar(
+      const initialBars = pageRedactions.map((span) => ({
         span,
-        page.width,
-        page.height,
-        pageProtected,
-        isScannedPage || span.source === 'output_closure' ? OCR_BAR_PAD_PT : BAR_PAD_PT,
-        pageTokenByIdx,
-      ),
-    }));
+        bar: safePaddedBar(
+          span,
+          page.width,
+          page.height,
+          pageProtected,
+          isScannedPage || span.source === 'output_closure' ? OCR_BAR_PAD_PT : BAR_PAD_PT,
+          pageTokenByIdx,
+        ),
+      }));
 
-    const tokenCoveredByBar = (tok: PageToken, span: RedactionSpan, bar: BBox): boolean => {
-      const tb = bboxFromToken(tok);
-      if (bboxIntersects(tb, span.bbox, 0)) return true;
-      const area = Math.max(1, tb.w * tb.h);
-      return bboxOverlapArea(tb, bar) / area >= 0.35;
-    };
+      const toRaster = (b: BBox): RasterBBox => unrotateBBoxFromUpright(asUprightBBox(b), pageWidth, pageHeight, rotDeg);
+      // Planning exclusions only. A snapped bar can still shrink, grow or merge.
+      const tokenCoveredByBar = (tok: PageToken, span: RedactionSpan, bar: BBox): boolean => {
+        const tb = bboxFromToken(tok);
+        if (bboxIntersects(tb, span.bbox, 0)) return true;
+        const area = Math.max(1, tb.w * tb.h);
+        return bboxOverlapArea(tb, bar) / area >= TOKEN_MASK_COVERAGE;
+      };
 
-    const redactedTokenSet = new Set<number>();
-    for (const { span, bar } of initialBars) {
-      for (const idx of span.tokenIndices) redactedTokenSet.add(idx);
-      for (const tok of page.tokens) {
-        if (protectedTokenIndexSet.has(tok.tokenIndex) && span.category !== 'DOB' && span.category !== 'ACCOUNT_NUMBER') {
-          continue;
+      const targeted = new Set(pageRedactions.flatMap((span) => span.tokenIndices));
+      const planningExclusions = new Set(targeted);
+      const markPlanningExclusions = (span: RedactionSpan, bar: BBox): void => {
+        for (const tok of page.tokens) {
+          if (protectedTokenIndexSet.has(tok.tokenIndex) && span.category !== 'DOB' && span.category !== 'ACCOUNT_NUMBER') {
+            continue;
+          }
+          if (tokenCoveredByBar(tok, span, bar)) {
+            planningExclusions.add(tok.tokenIndex);
+          }
         }
-        if (tokenCoveredByBar(tok, span, bar)) {
-          redactedTokenSet.add(tok.tokenIndex);
-        }
-      }
-    }
+      };
+      for (const { span, bar } of initialBars) markPlanningExclusions(span, bar);
 
-    // Snap horizontal sub-span bars to pixel ink gaps so proportional font drift never clips glyphs!
-    const paddedBars = initialBars.map(({ span, bar }) => {
-      if (preBurnGlyphMask === undefined || preBurnLuma === undefined || rotDeg !== 0 || span.category === 'BARCODE') {
-        return { span, bar };
-      }
-      const isRotatedSpan = span.tokenIndices.some((idx) => {
-        const deg = pageTokenByIdx.get(idx)?.angleDeg ?? 0;
-        return Math.abs(deg % 180) > 15;
+      // Snap horizontal sub-span bars to pixel ink gaps so proportional font drift never clips glyphs!
+      const paddedBars = initialBars.map(({ span, bar }) => {
+        if (preBurnGlyphMask === undefined || preBurnLuma === undefined || rotDeg !== 0 || span.category === 'BARCODE') {
+          return { span, bar };
+        }
+        const isRotatedSpan = span.tokenIndices.some((idx) => {
+          const deg = pageTokenByIdx.get(idx)?.angleDeg ?? 0;
+          return Math.abs(deg % 180) > 15;
+        });
+        if (isRotatedSpan) return { span, bar };
+
+        const fontSize = Math.max(
+          6,
+          ...span.tokenIndices.map((idx) => pageTokenByIdx.get(idx)?.fontSize ?? 9),
+        );
+        const bounds = computeNeighborBoundsForBar(
+          span,
+          bar,
+          page.tokens,
+          planningExclusions,
+          pageProtected,
+          page.width,
+          page.height,
+        );
+        const snapped = snapBarToInkGaps(
+          preBurnGlyphMask,
+          preBurnLuma.width,
+          preBurnLuma.height,
+          bar,
+          fontSize,
+          scaleX,
+          scaleY,
+          bounds,
+        );
+        return { span, bar: clampBoxAwayFromProtected(snapped, span.bbox, pageProtected.map((p) => p.bbox), 0.5) };
       });
-      if (isRotatedSpan) return { span, bar };
 
-      const fontSize = Math.max(
-        6,
-        ...span.tokenIndices.map((idx) => pageTokenByIdx.get(idx)?.fontSize ?? 9),
-      );
-      const bounds = computeNeighborBoundsForBar(
-        span,
-        bar,
-        page.tokens,
-        redactedTokenSet,
-        pageProtected,
-        page.width,
-        page.height,
-      );
-      const snapped = snapBarToInkGaps(
-        preBurnGlyphMask,
-        preBurnLuma.width,
-        preBurnLuma.height,
-        bar,
-        fontSize,
-        scaleX,
-        scaleY,
-        bounds,
-      );
-      return { span, bar: clampBoxAwayFromProtected(snapped, span.bbox, pageProtected.map((p) => p.bbox), 0.5) };
-    });
+      for (const { span, bar } of paddedBars) markPlanningExclusions(span, bar);
 
-    // Re-sync redactedTokenSet after ink-gap snapping
-    for (const { span, bar } of paddedBars) {
+      // Keep 'annot' (/V) tokens detection-only; drop invisible (Tr=3/alpha=0) and image/rect-occluded text tokens
+      // unconditionally so hidden text never leaks into the rebuilt PDF text layer or --text-out.
+      const visibleTokens: PageToken[] = [];
+      const intentionallyOverriddenProtectedTokens = new Set<number>();
+      for (const { span } of paddedBars) {
+        if (
+          span.category === 'DOB' ||
+          span.category === 'NAME' ||
+          span.category === 'ACCOUNT_NUMBER' ||
+          span.category === 'STREET_ADDRESS' ||
+          span.anchorLabel === 'anchored_ssn'
+        ) {
+          for (const idx of span.tokenIndices) {
+            if (protectedTokenIndexSet.has(idx)) intentionallyOverriddenProtectedTokens.add(idx);
+          }
+        }
+      }
       for (const tok of page.tokens) {
-        if (protectedTokenIndexSet.has(tok.tokenIndex) && span.category !== 'DOB' && span.category !== 'ACCOUNT_NUMBER') {
+        if (tok.provenance === 'annot') {
+          if (!planningExclusions.has(tok.tokenIndex)) droppedHiddenTokenCount += 1;
           continue;
         }
-        if (tokenCoveredByBar(tok, span, bar)) {
-          redactedTokenSet.add(tok.tokenIndex);
-        }
-      }
-    }
-
-    // Keep 'annot' (/V) tokens detection-only; drop invisible (Tr=3/alpha=0) and image/rect-occluded text tokens
-    // unconditionally so hidden text never leaks into the rebuilt PDF text layer or --text-out.
-    const survivingTokens: PageToken[] = [];
-    const intentionallyOverriddenProtectedTokens = new Set<number>();
-    for (const { span } of paddedBars) {
-      if (
-        span.category === 'DOB' ||
-        span.category === 'NAME' ||
-        span.category === 'ACCOUNT_NUMBER' ||
-        span.category === 'STREET_ADDRESS' ||
-        span.anchorLabel === 'anchored_ssn'
-      ) {
-        for (const idx of span.tokenIndices) {
-          if (protectedTokenIndexSet.has(idx)) intentionallyOverriddenProtectedTokens.add(idx);
-        }
-      }
-    }
-    for (const tok of page.tokens) {
-      if (tok.provenance === 'annot') {
-        if (!redactedTokenSet.has(tok.tokenIndex)) droppedHiddenTokenCount += 1;
-        continue;
-      }
-      if (tok.invisibleText === true || tok.occludedByLaterPaint === true) {
-        droppedHiddenTokenCount += 1;
-        continue;
-      }
-      if (!isTokenInsideCropBox(tok, page.width, page.height)) {
-        droppedHiddenTokenCount += 1;
-        continue;
-      }
-      const isOcrToken = tok.provenance === 'ocr';
-      if (checkInk && !isOcrToken) {
-        const px = Math.floor(tok.x * scaleX);
-        const py = Math.floor(tok.y * scaleY);
-        const pw = Math.max(2, Math.ceil(tok.w * scaleX));
-        const ph = Math.max(2, Math.ceil(tok.h * scaleY));
-        const threshold = protectedTokenIndexSet.has(tok.tokenIndex) ? 0.0001 : MIN_VISIBLE_INK_RATIO;
-        const isVisible =
-          preBurnRuleFreeMask !== undefined && preBurnLuma !== undefined
-            ? hasVisibleGlyphInk(
-                preBurnRuleFreeMask,
-                preBurnLuma.width,
-                preBurnLuma.height,
-                px,
-                py,
-                pw,
-                ph,
-                tok.str,
-                threshold,
-                preBurnLuma,
-              )
-            : surface.sampleInkRatio(px, py, pw, ph) >= threshold;
-        if (!isVisible) {
+        if (tok.invisibleText === true || tok.occludedByLaterPaint === true) {
           droppedHiddenTokenCount += 1;
           continue;
         }
-      }
-      if (protectedTokenIndexSet.has(tok.tokenIndex)) {
-        visibleInputProtectedTokens.push(tok);
-        if (!intentionallyOverriddenProtectedTokens.has(tok.tokenIndex)) {
-          expectedPreservedProtectedTokens.push(tok);
+        if (!isTokenInsideCropBox(tok, page.width, page.height)) {
+          droppedHiddenTokenCount += 1;
+          continue;
         }
-      }
-      if (!redactedTokenSet.has(tok.tokenIndex)) {
-        survivingTokens.push(tok);
-      }
-    }
-
-    // Draw bars + straddle check in explicit RasterBBox space (compile-time proof against double-unrotation).
-    const toRaster = (b: BBox): RasterBBox => unrotateBBoxFromUpright(asUprightBBox(b), pageWidth, pageHeight, rotDeg);
-    const rasterProtected: readonly RasterBBox[] = pageProtected.map((p) => toRaster(p.bbox));
-    const nonRedactedBoxes: readonly RasterBBox[] = survivingTokens.map((t) => toRaster(bboxFromToken(t)));
-    const isNeighborComponent = (compBox: RasterBBox): boolean => {
-      if (rasterProtected.some((p) => bboxIntersects(compBox, p, 0))) return true;
-      const cx = compBox.x + compBox.w * 0.5;
-      const cy = compBox.y + compBox.h * 0.5;
-      return nonRedactedBoxes.some(
-        (nb) => cx >= nb.x - 0.5 && cx <= nb.x + nb.w + 0.5 && cy >= nb.y - 0.5 && cy <= nb.y + nb.h + 0.5,
-      );
-    };
-
-    const rawRasterBars: { readonly bar: RasterBBox; readonly label: string }[] = [];
-    for (let bi = 0; bi < paddedBars.length; bi += 1) {
-      const entry = paddedBars[bi]!;
-      let targetBar: RasterBBox = toRaster(entry.bar);
-      const rawSpanBar: RasterBBox = toRaster(entry.span.bbox);
-
-      if (preBurnGlyphMask !== undefined && preBurnLuma !== undefined && entry.span.category !== 'BARCODE') {
-        const findStraddling = (bar: RasterBBox) =>
-          componentsStraddling(preBurnGlyphMask, preBurnLuma.width, preBurnLuma.height, bar, scaleX, scaleY)
-            .filter((compBox) => !isNeighborComponent(compBox));
-        let straddling = findStraddling(targetBar);
-        for (let attempt = 0; attempt < 2 && straddling.length > 0; attempt += 1) {
-          // Separate genuine clipped glyphs (overlapping the unpadded redacted span bbox) from adjacent
-          // unredacted neighbor glyphs merely grazed by BAR_PAD_PT (e.g. "80301" next to "-4455" ZIP+4).
-          const grazedNeighbors = straddling.filter((c) => bboxOverlapArea(c, rawSpanBar) <= 0);
-          const clippedOwn = straddling.filter((c) => bboxOverlapArea(c, rawSpanBar) > 0);
-          let nextBar = targetBar;
-          if (grazedNeighbors.length > 0) {
-            nextBar = clampBoxAwayFromProtected(nextBar, rawSpanBar, grazedNeighbors, 0.25);
+        const isOcrToken = tok.provenance === 'ocr';
+        if (checkInk && !isOcrToken) {
+          const box = toRaster(bboxFromToken(tok));
+          const px = Math.floor(box.x * scaleX);
+          const py = Math.floor(box.y * scaleY);
+          const pw = Math.max(2, Math.ceil(box.w * scaleX));
+          const ph = Math.max(2, Math.ceil(box.h * scaleY));
+          const threshold = protectedTokenIndexSet.has(tok.tokenIndex) ? 0.0001 : MIN_VISIBLE_INK_RATIO;
+          const isVisible =
+            preBurnRuleFreeMask !== undefined && preBurnLuma !== undefined
+              ? hasVisibleGlyphInk(
+                  preBurnRuleFreeMask,
+                  preBurnLuma.width,
+                  preBurnLuma.height,
+                  px,
+                  py,
+                  pw,
+                  ph,
+                  tok.str,
+                  threshold,
+                  preBurnLuma,
+                )
+              : surface.sampleInkRatio(px, py, pw, ph) >= threshold;
+          if (!isVisible) {
+            droppedHiddenTokenCount += 1;
+            continue;
           }
-          if (clippedOwn.length > 0) {
-            const extendedRaw = asRasterBBox(bboxExpand(bboxUnion([nextBar, ...clippedOwn]), 0.5, pageWidth, pageHeight));
-            nextBar = clampBoxAwayFromProtected(extendedRaw, nextBar, [...rasterProtected, ...grazedNeighbors], 0.5);
-          }
-          targetBar = nextBar;
-          paddedBars[bi] = { span: entry.span, bar: rotDeg === 0 ? targetBar : entry.bar };
-          straddling = findStraddling(targetBar);
         }
-        // Ignore residual straddle exclusively against already-clamped adjacent unredacted neighbor glyphs outside rawSpanBar
-        const unresolvedOwn = straddling.filter((c) => bboxOverlapArea(c, rawSpanBar) > 0);
-        if (unresolvedOwn.length > 0) barStraddleClean = false;
+        if (protectedTokenIndexSet.has(tok.tokenIndex)) {
+          visibleInputProtectedTokens.push(tok);
+          if (!intentionallyOverriddenProtectedTokens.has(tok.tokenIndex)) {
+            expectedPreservedProtectedTokens.push(tok);
+          }
+        }
+        visibleTokens.push(tok);
       }
 
-      rawRasterBars.push({ bar: targetBar, label: CATEGORY_BAR_TAG[entry.span.category] });
-    }
+      // Draw bars + straddle check in explicit RasterBBox space (compile-time proof against double-unrotation).
+      const rasterProtected: readonly RasterBBox[] = pageProtected.map((p) => toRaster(p.bbox));
+      const nonRedactedBoxes = visibleTokens
+        .filter((t) => !planningExclusions.has(t.tokenIndex))
+        .map((t) => toRaster(bboxFromToken(t)));
+      const isNeighborComponent = (compBox: RasterBBox): boolean => {
+        if (rasterProtected.some((p) => bboxIntersects(compBox, p, 0))) return true;
+        const cx = compBox.x + compBox.w * 0.5;
+        const cy = compBox.y + compBox.h * 0.5;
+        return nonRedactedBoxes.some(
+          (nb) => cx >= nb.x - 0.5 && cx <= nb.x + nb.w + 0.5 && cy >= nb.y - 0.5 && cy <= nb.y + nb.h + 0.5,
+        );
+      };
 
-    const finalRasterBars = resolveOverlappingRasterBars(rawRasterBars, rasterProtected);
-    const pageBurnedBars: RasterBBox[] = [];
-    for (const item of finalRasterBars) {
-      pageBurnedBars.push(item.bar);
-      if (!drawRasterBar(surface, item.bar, scaleX, scaleY, item.label)) {
-        visualBarsVerified = false;
+      const rawRasterBars: RasterMask[] = [];
+      for (const entry of paddedBars) {
+        let targetBar: RasterBBox = toRaster(entry.bar);
+        const rawSpanBar: RasterBBox = toRaster(entry.span.bbox);
+
+        if (preBurnGlyphMask !== undefined && preBurnLuma !== undefined && entry.span.category !== 'BARCODE') {
+          const findStraddling = (bar: RasterBBox) =>
+            componentsStraddling(preBurnGlyphMask, preBurnLuma.width, preBurnLuma.height, bar, scaleX, scaleY)
+              .filter((compBox) => !isNeighborComponent(compBox));
+          let straddling = findStraddling(targetBar);
+          for (let attempt = 0; attempt < 2 && straddling.length > 0; attempt += 1) {
+            // Separate genuine clipped glyphs (overlapping the unpadded redacted span bbox) from adjacent
+            // unredacted neighbor glyphs merely grazed by BAR_PAD_PT (e.g. "80301" next to "-4455" ZIP+4).
+            const grazedNeighbors = straddling.filter((c) => bboxOverlapArea(c, rawSpanBar) <= 0);
+            const clippedOwn = straddling.filter((c) => bboxOverlapArea(c, rawSpanBar) > 0);
+            let nextBar = targetBar;
+            if (grazedNeighbors.length > 0) {
+              nextBar = clampBoxAwayFromProtected(nextBar, rawSpanBar, grazedNeighbors, 0.25);
+            }
+            if (clippedOwn.length > 0) {
+              const extendedRaw = asRasterBBox(bboxExpand(bboxUnion([nextBar, ...clippedOwn]), 0.5, pageWidth, pageHeight));
+              nextBar = clampBoxAwayFromProtected(extendedRaw, nextBar, [...rasterProtected, ...grazedNeighbors], 0.5);
+            }
+            targetBar = nextBar;
+            straddling = findStraddling(targetBar);
+          }
+          // Ignore residual straddle exclusively against already-clamped adjacent unredacted neighbor glyphs outside rawSpanBar
+          const unresolvedOwn = straddling.filter((c) => bboxOverlapArea(c, rawSpanBar) > 0);
+          if (unresolvedOwn.length > 0) barStraddleClean = false;
+        }
+
+        rawRasterBars.push({ bar: targetBar, categories: [entry.span.category] });
       }
-    }
-    burnedBarsByPage.set(page.pageIndex, pageBurnedBars);
 
-    // Verify no final painted bar visually occludes an expected preserved protected token (>= 20% area coverage).
-    for (const tok of expectedPreservedProtectedTokens) {
-      if (tok.page !== page.pageIndex) continue;
-      const tokRaster = toRaster(bboxFromToken(tok));
-      const tokArea = Math.max(1, tokRaster.w * tokRaster.h);
-      if (pageBurnedBars.some((b) => bboxOverlapArea(b, tokRaster) / tokArea >= 0.20)) {
-        visuallyOccludedProtectedCount += 1;
+      const masks = resolveOverlappingRasterBars(rawRasterBars, rasterProtected);
+      // Round outwards exactly once. Store what was painted, including pixel rounding.
+      const pixels = masks.map(({ bar }) => {
+        const x = Math.floor(bar.x * scaleX);
+        const y = Math.floor(bar.y * scaleY);
+        const w = Math.ceil((bar.x + bar.w) * scaleX) - x;
+        const h = Math.ceil((bar.y + bar.h) * scaleY) - y;
+        surface.drawRedactionBar(x, y, w, h, '');
+        return { x, y, w, h };
+      });
+      const paintedLuma = pixels.length ? surface.readLuma?.() : undefined;
+      const painted = pixels.map(({ x, y, w, h }) => {
+        if (!isOpaqueRedactionBar(surface, x, y, w, h, 0, paintedLuma)) visualBarsVerified = false;
+        return asRasterBBox({ x: x / scaleX, y: y / scaleY, w: w / scaleX, h: h / scaleY });
+      });
+
+      const skew = isScannedPage && rotDeg === 0 && surface.rotateInPlace
+        ? -estimatePageSkewDegrees(page.tokens) : 0;
+      if (skew !== 0) {
+        surface.rotateInPlace!(skew);
+        burnedSkewByPage.set(page.pageIndex, skew);
       }
-    }
+      // The backing canvas is rounded to integer dimensions. Rotate in pixels
+      // about its actual center, then scale the whole embedded image to PDF points.
+      const project = (box: RasterBBox, bounds = true): RasterBBox => {
+        const px = asRasterBBox({ x: box.x * scaleX, y: box.y * scaleY, w: box.w * scaleX, h: box.h * scaleY });
+        const rotated = rotateRasterBox(px, surface.width, surface.height, skew, bounds);
+        const sx = pageWidth / surface.width;
+        const sy = pageHeight / surface.height;
+        return asRasterBBox({ x: rotated.x * sx, y: rotated.y * sy, w: rotated.w * sx, h: rotated.h * sy });
+      };
+      burnedBarsByPage.set(page.pageIndex, painted.map((b) => project(b, false)));
 
-    // Straighten mildly tilted scans (1.2..8 deg) AFTER burning redaction bars, and record both the rotated
-    // bar center and rotation angle so post-encode opacity verification samples the exact rotated bar frame.
-    if (isScannedPage && rotDeg === 0 && surface.rotateInPlace !== undefined) {
-      const skewDeg = estimatePageSkewDegrees(page.tokens);
-      if (Math.abs(skewDeg) >= 1.2) {
-        surface.rotateInPlace(-skewDeg);
-        burnedSkewByPage.set(page.pageIndex, -skewDeg);
-        const rad = (-skewDeg * Math.PI) / 180;
-        const cos = Math.cos(rad);
-        const sin = Math.sin(rad);
-        const cx = pageWidth * 0.5;
-        const cy = pageHeight * 0.5;
-        const rotatedBars = pageBurnedBars.map((b) => {
-          const bx = b.x + b.w * 0.5 - cx;
-          const by = b.y + b.h * 0.5 - cy;
-          const ncx = bx * cos - by * sin + cx;
-          const ncy = bx * sin + by * cos + cy;
-          return asRasterBBox({ x: ncx - b.w * 0.5, y: ncy - b.h * 0.5, w: b.w, h: b.h });
+      // Both masks and tokens undergo the same rigid deskew. Intersect them in
+      // their shared local frame, never their enlarged axis-aligned output hulls.
+      const survivingTokens: PageToken[] = [];
+      for (const tok of visibleTokens) {
+        const box = toRaster(bboxFromToken(tok));
+        const coverage = maskCoverage(box, painted);
+        const protectedToken = protectedTokenIndexSet.has(tok.tokenIndex);
+        if (protectedToken && !intentionallyOverriddenProtectedTokens.has(tok.tokenIndex) && coverage >= PROTECTED_OCCLUSION) {
+          visuallyOccludedProtectedTokens.add(tok);
+        }
+        if (targeted.has(tok.tokenIndex) || coverage >= TOKEN_MASK_COVERAGE) continue;
+        // Keep the stronger exclusion for direct intersections with the sensitive
+        // span even when only a small fraction of a long token was targeted.
+        if (pageRedactions.some((span) =>
+          (!protectedToken || span.category === 'DOB' || span.category === 'ACCOUNT_NUMBER') &&
+          bboxIntersects(tok, span.bbox))) continue;
+        const rect = project(box);
+        if (!bboxIntersects(rect, { x: 0, y: 0, w: pageWidth, h: pageHeight })) continue;
+        survivingTokens.push({
+          ...rect, page: page.pageIndex, tokenIndex: tok.tokenIndex, str: tok.str,
+          fontSize: tok.fontSize, angleDeg: (tok.angleDeg ?? 0) - rotDeg + skew,
+          ...(tok.provenance !== undefined ? { provenance: tok.provenance } : {}),
+          ...(tok.invisibleText ? { invisibleText: true } : {}),
+          ...(tok.occludedByLaterPaint ? { occludedByLaterPaint: true } : {}),
         });
-        burnedBarsByPage.set(page.pageIndex, rotatedBars);
       }
+
+      survivingPages.push(projectSurvivingPage(page.pageIndex, pageWidth, pageHeight, survivingTokens));
+      const markers: PageToken[] = masks.flatMap(({ categories }, index) => {
+        const rect = project(painted[index]!);
+        return categories.map((category) => ({
+          ...rect, str: CATEGORY_TEXT_PLACEHOLDER[category], page: page.pageIndex,
+          fontSize: Math.min(12, rect.h), tokenIndex: -1 - index, angleDeg: skew - rotDeg,
+        }));
+      });
+
+      const outPage = outDoc.addPage([pageWidth, pageHeight]);
+      outPage.node.delete(PDFName.of('Annots'));
+      const image = isScannedPage
+        ? await outDoc.embedPng(await surface.toPngBytes())
+        : await outDoc.embedJpg(await surface.toJpegBytes(JPEG_QUALITY));
+      // pdf-lib otherwise retains decoded PNG buffers until the entire document is saved.
+      await image.embed();
+      outPage.drawImage(image, { x: 0, y: 0, width: pageWidth, height: pageHeight });
+      drawCleanInvisibleTextLayer(outPage, helvetica, pageWidth, pageHeight, survivingTokens, markers);
+      pageTexts.push(buildLinePreservingText([...survivingTokens, ...markers], new Set()));
+    } finally {
+      surface.dispose?.();
     }
-
-    burnedSurfaces.push({
-      pageIndex: page.pageIndex,
-      surface,
-      pageWidth,
-      pageHeight,
-      scaleX,
-      scaleY,
-      dpi: renderDpi,
-    });
-
-    const outPage = outDoc.addPage([pageWidth, pageHeight]);
-    outPage.node.delete(PDFName.of('Annots'));
-    if (isScannedPage) {
-      const pngBytes = await surface.toPngBytes();
-      const embeddedPng = await outDoc.embedPng(pngBytes);
-      outPage.drawImage(embeddedPng, { x: 0, y: 0, width: pageWidth, height: pageHeight });
-    } else {
-      const jpgBytes = await surface.toJpegBytes(JPEG_QUALITY);
-      const embeddedJpg = await outDoc.embedJpg(jpgBytes);
-      outPage.drawImage(embeddedJpg, { x: 0, y: 0, width: pageWidth, height: pageHeight });
-    }
-
-    drawCleanInvisibleTextLayer(outPage, helvetica, pageWidth, pageHeight, survivingTokens, paddedBars);
-    pageTexts.push(buildRedactedPageText(page.tokens, redactedTokenSet, survivingTokens, paddedBars));
   }
 
   const pdfBytes = await outDoc.save({ useObjectStreams: false });
@@ -938,10 +785,11 @@ export async function burnAndRebuildPdf(
     expectedPreservedProtectedTokens,
     visualBarsVerified,
     barStraddleClean,
-    burnedSurfaces,
+    survivingPages: Object.freeze(survivingPages),
     burnedBarsByPage,
     burnedSkewByPage,
-    visuallyOccludedProtectedCount,
+    visuallyOccludedProtectedCount: visuallyOccludedProtectedTokens.size,
+    visuallyOccludedProtectedTokens,
     imageDecodeFailedPages,
   };
 }

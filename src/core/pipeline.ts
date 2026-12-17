@@ -1,7 +1,7 @@
-import { computeAssurance } from './assurance.ts';
+import { finalizeRedaction } from './finalize.ts';
 import { runSelfAudit, verifyOutputPixels } from './audit.ts';
-import { burnAndRebuildPdf, isOpaqueRedactionBar, type BurnedPageSurface } from './burn.ts';
-import { bboxIou, normalizeBBox } from './geometry.ts';
+import { burnAndRebuildPdf, isOpaqueRedactionBar, type BurnedPageSurface, type BurnOutput } from './burn.ts';
+import { asRasterBBox, bboxIou, normalizeBBox, rotateBBoxToUpright, rotateRasterBox } from './geometry.ts';
 import { detectNerSpans } from './ner.ts';
 import { enrichPagesWithOcr } from './ocr.ts';
 import { detectPatternSpans } from './patterns.ts';
@@ -22,6 +22,7 @@ import {
 import { UnigramTokenizer } from './tokenizer.ts';
 import {
   REDACTION_CATEGORIES,
+  type OcrAdapter,
   type PageCoverage,
   type PageData,
   type PageToken,
@@ -122,6 +123,65 @@ function toPublicBoxes(spans: readonly RedactionSpan[], pages: readonly PageData
       source: s.source,
     };
   });
+}
+
+async function verifyCandidate(
+  candidate: BurnOutput,
+  adapters: PipelineAdapters,
+  ocr: OcrAdapter,
+  pages: readonly PageData[],
+  spans: readonly RedactionSpan[],
+  redactEin: boolean,
+) {
+  let barsVerified = candidate.visualBarsVerified;
+  async function* encodedPages(): AsyncGenerator<BurnedPageSurface> {
+    const dpi = 200;
+    for (const { pageIndex } of pages) {
+      const rendered = await adapters.pdf.renderPageToSurface(
+        candidate.pdfBytes, pageIndex, dpi, 4096, adapters.canvas, false,
+      );
+      const { surface, pageWidth, pageHeight } = rendered;
+      try {
+        const scaleX = rendered.scaleX ?? rendered.scale;
+        const scaleY = rendered.scaleY ?? rendered.scale;
+        const angle = candidate.burnedSkewByPage.get(pageIndex) ?? 0;
+        const bars = candidate.burnedBarsByPage.get(pageIndex) ?? [];
+        const luma = bars.length ? surface.readLuma?.() : undefined;
+        const ok = bars.every((b) => isOpaqueRedactionBar(
+          surface, b.x * scaleX, b.y * scaleY, b.w * scaleX, b.h * scaleY, angle, luma, true,
+        ));
+        if (!ok || rendered.imageDecodeFailed) barsVerified = false;
+        // OCR word edges are integral pixels. Only use a rounded boundary for
+        // containment if every pixel of that rectangle also passed inspection.
+        const verifiedBars = barsVerified && angle === 0 ? bars.map((bar) => {
+          const sx = surface.width / pageWidth;
+          const sy = surface.height / pageHeight;
+          const x = Math.round(bar.x * sx);
+          const y = Math.round(bar.y * sy);
+          const w = Math.round((bar.x + bar.w) * sx) - x;
+          const h = Math.round((bar.y + bar.h) * sy) - y;
+          return isOpaqueRedactionBar(surface, x, y, w, h, 0, luma, true)
+            ? asRasterBBox({ x: x / sx, y: y / sy, w: w / sx, h: h / sy })
+            : bar;
+        }) : [];
+        yield { pageIndex, surface, pageWidth, pageHeight, scaleX, scaleY, dpi, verifiedBars };
+      } finally {
+        surface.dispose?.();
+      }
+    }
+  }
+
+  const closure = await verifyOutputPixels(encodedPages(), spans, redactEin, ocr);
+  // Verification reports output coordinates. Protection and re-burn both use
+  // the original upright detection frame, including on rotated scans.
+  const findings = closure.findings.map((finding) => {
+    const page = candidate.survivingPages[finding.page]!;
+    const skew = candidate.burnedSkewByPage.get(finding.page) ?? 0;
+    const raster = rotateRasterBox(asRasterBBox(finding.bbox), page.width, page.height, -skew);
+    const rotation = pages[finding.page]?.ocrRotationDeg ?? 0;
+    return { ...finding, bbox: rotateBBoxToUpright(raster, page.width, page.height, rotation) };
+  });
+  return { ...closure, findings, barsVerified };
 }
 
 /**
@@ -225,118 +285,49 @@ export async function redactPdf(
   let rejectedProtectedCount = prePropClean.rejectedCount + postPropClean.rejectedCount;
   let finalSpans = deduplicateSpans([...prePropClean.accepted, ...postPropClean.accepted]);
 
-  let burned = await burnAndRebuildPdf(
-    sourcePdfBytes,
-    pages,
-    finalSpans,
-    allProtected,
-    adapters.pdf,
-    adapters.canvas,
-    checkInk,
-  );
-
-  // Post-burn output-pixel OCR closure on the RE-ENCODED output PDF bytes (with 1 automatic re-burn)
-  let pixelVerificationRun = false;
+  const ocr = shouldVerifyPixels ? adapters.ocr : undefined;
+  let burned: BurnOutput | undefined;
   let pixelReburnCount = 0;
   let residualPixelFindings = 0;
   let pixelIssues: readonly string[] = [];
   let unverifiedPixelPages: readonly number[] = [];
-  let postEncodeBarsVerified = burned.visualBarsVerified;
+  let postEncodeBarsVerified = false;
+  let rejectedFindings: RedactionSpan[] = [];
 
-  const renderEncodedSurfacesAndVerifyBars = async (
-    encodedPdfBytes: Uint8Array,
-    barsByPage: ReadonlyMap<number, readonly import('./geometry.ts').RasterBBox[]>,
-    skewByPage: ReadonlyMap<number, number>,
-    pageCount: number,
-  ): Promise<{ readonly surfaces: BurnedPageSurface[]; readonly barsOk: boolean }> => {
-    const surfaces: BurnedPageSurface[] = [];
-    let barsOk = true;
-    const VERIFY_DPI = 200;
-    for (let pi = 0; pi < pageCount; pi += 1) {
-      const rendered = await adapters.pdf.renderPageToSurface(
-        encodedPdfBytes,
-        pi,
-        VERIFY_DPI,
-        4096,
-        adapters.canvas,
-        false,
-      );
-      const sx = rendered.scaleX ?? rendered.scale;
-      const sy = rendered.scaleY ?? rendered.scale;
-      const angleDeg = skewByPage.get(pi) ?? 0;
-      for (const bar of barsByPage.get(pi) ?? []) {
-        if (!isOpaqueRedactionBar(rendered.surface, bar.x * sx, bar.y * sy, bar.w * sx, bar.h * sy, angleDeg)) {
-          barsOk = false;
-        }
-      }
-      surfaces.push({
-        pageIndex: pi,
-        surface: rendered.surface,
-        pageWidth: rendered.pageWidth,
-        pageHeight: rendered.pageHeight,
-        scaleX: sx,
-        scaleY: sy,
-        dpi: VERIFY_DPI,
-      });
-    }
-    return { surfaces, barsOk };
-  };
+  for (let attempt = 0; attempt <= 1; attempt++) {
+    burned = await burnAndRebuildPdf(
+      sourcePdfBytes, pages, finalSpans, allProtected, adapters.pdf, adapters.canvas, checkInk,
+    );
+    postEncodeBarsVerified = burned.visualBarsVerified;
+    if (!ocr) break;
 
-  if (shouldVerifyPixels && adapters.ocr !== undefined) {
-    pixelVerificationRun = true;
-    const firstEncoded = await renderEncodedSurfacesAndVerifyBars(
-      burned.pdfBytes,
-      burned.burnedBarsByPage,
-      burned.burnedSkewByPage,
-      pages.length,
+    const closure = await verifyCandidate(burned, adapters, ocr, pages, finalSpans, redactEin);
+    postEncodeBarsVerified = closure.barsVerified;
+    pixelIssues = closure.issues;
+    unverifiedPixelPages = closure.unverifiedPages;
+    const { findings } = closure;
+    // A veto remains unresolved even if another finding triggered a retry and
+    // the second OCR pass missed the vetoed value. Count repeated hits once.
+    const unresolved = rejectedFindings.filter((prior) =>
+      !findings.some((f) => prior.page === f.page && prior.category === f.category && bboxIou(prior.bbox, f.bbox) >= 0.7)
     );
-    postEncodeBarsVerified = burned.visualBarsVerified && firstEncoded.barsOk;
-    const firstClosure = await verifyOutputPixels(
-      firstEncoded.surfaces,
-      finalSpans,
-      redactEin,
-      adapters.ocr,
-      postEncodeBarsVerified ? burned.burnedBarsByPage : undefined,
-    );
-    unverifiedPixelPages = firstClosure.unverifiedPages;
-    pixelIssues = firstClosure.issues;
-    if (firstClosure.findings.length > 0) {
-      // Apply protected-token conflict resolution to every re-burn candidate so re-burning never destroys protected tax figures!
-      const filteredReburn = enforceZeroCorruption(firstClosure.findings, allProtected, pageTokensByPage);
-      rejectedProtectedCount += filteredReburn.rejectedCount;
-      if (filteredReburn.accepted.length > 0) {
-        // Automatically re-burn ONCE with the newly caught output-pixel spans, then verify re-encoded bytes again.
-        pixelReburnCount = 1;
-        finalSpans = deduplicateSpans([...finalSpans, ...filteredReburn.accepted]);
-        burned = await burnAndRebuildPdf(
-          sourcePdfBytes,
-          pages,
-          finalSpans,
-          allProtected,
-          adapters.pdf,
-          adapters.canvas,
-          checkInk,
-        );
-        const secondEncoded = await renderEncodedSurfacesAndVerifyBars(
-          burned.pdfBytes,
-          burned.burnedBarsByPage,
-          burned.burnedSkewByPage,
-          pages.length,
-        );
-        postEncodeBarsVerified = burned.visualBarsVerified && secondEncoded.barsOk;
-        const secondClosure = await verifyOutputPixels(
-          secondEncoded.surfaces,
-          finalSpans,
-          redactEin,
-          adapters.ocr,
-          postEncodeBarsVerified ? burned.burnedBarsByPage : undefined,
-        );
-        residualPixelFindings = secondClosure.findings.length;
-        pixelIssues = secondClosure.issues;
-        unverifiedPixelPages = secondClosure.unverifiedPages;
-      }
+    residualPixelFindings = findings.length + unresolved.length;
+    if (unresolved.length > 0) {
+      pixelIssues = [...pixelIssues, ...unresolved.map((f) =>
+        `Protection prevented re-burning a pixel finding on page ${f.page + 1}.`)];
     }
+    if (attempt === 1 || findings.length === 0) break;
+
+    const filtered = enforceZeroCorruption(findings, allProtected, pageTokensByPage);
+    rejectedProtectedCount += filtered.rejectedCount;
+    if (filtered.accepted.length === 0) break;
+    const acceptedIds = new Set(filtered.accepted.map((s) => s.id));
+    rejectedFindings = findings.filter((f) => !acceptedIds.has(f.id));
+    finalSpans = deduplicateSpans([...finalSpans, ...filtered.accepted]);
+    pixelReburnCount++;
+    burned = undefined; // Release the previous PDF before rendering its replacement.
   }
+  if (!burned) throw new Error('Missing burn result.');
 
   const selfAudit = await runSelfAudit(
     burned.pdfBytes,
@@ -345,16 +336,17 @@ export async function redactPdf(
     redactEin,
     adapters.pdf,
     {
+      redactedText: burned.redactedText,
       visualBarsVerified: postEncodeBarsVerified,
       barStraddleClean: burned.barStraddleClean,
       unscannedPageCount: ocrOutcome.imageOnlyUnscannedPages.length,
       residualPixelFindings,
-      pixelVerificationRun,
+      pixelVerificationRun: ocr !== undefined,
       pixelReburnCount,
       pixelIssues,
       unverifiedPixelPages,
       expectedPreservedProtectedTokens: burned.expectedPreservedProtectedTokens,
-      visuallyOccludedProtectedCount: burned.visuallyOccludedProtectedCount,
+      visuallyOccludedProtectedTokens: burned.visuallyOccludedProtectedTokens,
     },
   );
 
@@ -382,22 +374,7 @@ export async function redactPdf(
 
   const mergedDecodeErrorPages = [...new Set([...imageDecodeErrorPages, ...burned.imageDecodeFailedPages])].sort((a, b) => a - b);
 
-  const assurance = computeAssurance({
-    formTypesDetected,
-    formsByPage,
-    boxes: publicBoxes,
-    countsByCategory: counts,
-    totalRedactions,
-    imageOnlyUnscannedPages: ocrOutcome.imageOnlyUnscannedPages,
-    imageDecodeErrorPages: mergedDecodeErrorPages,
-    nerStatus,
-    rejectedProtectedCount,
-    coverage,
-    selfAudit,
-    hasXfa,
-  });
-
-  const report: RedactionReport = {
+  const report: Omit<RedactionReport, 'assurance'> = {
     pageCount: pages.length,
     ocrPages: ocrOutcome.ocrPages,
     imageOnlyUnscannedPages: ocrOutcome.imageOnlyUnscannedPages,
@@ -414,17 +391,13 @@ export async function redactPdf(
     droppedHiddenTokenCount: burned.droppedHiddenTokenCount,
     coverage,
     selfAudit,
-    assurance,
     warnings,
   };
 
-  // Fail-closed output withholding: withhold PDF bytes and text when assurance is blocked unless explicitly authorized.
-  const withheld = assurance.level === 'blocked' && options.allowUnverified !== true;
-  return {
-    pdfBytes: withheld ? new Uint8Array(0) : burned.pdfBytes,
-    redactedText: withheld ? '' : burned.redactedText,
-    pageTexts: withheld ? [] : burned.pageTexts,
-    report,
-    ...(withheld ? { withheld: true } : {}),
-  };
+  return finalizeRedaction(burned, report, {
+    imageDecodeErrorPages: mergedDecodeErrorPages,
+    hasXfa,
+    allowUnverified: options.allowUnverified === true,
+    checkInk,
+  });
 }

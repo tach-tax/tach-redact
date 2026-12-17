@@ -74,8 +74,11 @@ async function renderSinglePreview(pdfBytes: Uint8Array, pageIndex: number): Pro
     canvasAdapter,
     false,
   );
-  const pngBytes = await rendered.surface.toPngBytes();
-  return toOwnedArrayBuffer(pngBytes);
+  try {
+    return toOwnedArrayBuffer(await rendered.surface.toPngBytes());
+  } finally {
+    rendered.surface.dispose?.();
+  }
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {

@@ -1,3 +1,4 @@
+export type { AuditedDocument, SurvivingPage, SurvivingToken } from './document.ts';
 export {
   FORM_FLOORS,
   LOW_OCR_CONFIDENCE_THRESHOLD,

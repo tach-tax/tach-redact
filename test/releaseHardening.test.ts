@@ -31,6 +31,7 @@ import { NodeCanvasAdapter, NodePdfJsAdapter, redactPdfBufferNode, redactPdfFile
 import { NodeTesseractOcrAdapter } from '../src/cli/ocrAdapter.ts';
 import { runSelfAudit, verifyOutputPixels } from '../src/core/audit.ts';
 import { isOpaqueRedactionBar } from '../src/core/burn.ts';
+import { asRasterBBox } from '../src/core/geometry.ts';
 import { detectBarcodeRegions, findUnexplainedGlyphClusters, buildInkMask, INK_LUMA_THRESHOLD } from '../src/core/inkMap.ts';
 import { detectPatternSpans } from '../src/core/patterns.ts';
 import { detectWasmCodecPages } from '../src/core/pdfjsExtract.ts';
@@ -1494,11 +1495,10 @@ describe('Release hardening regressions (v0.3.0)', () => {
       },
     };
     const verified = await verifyOutputPixels(
-      [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 220, scaleX: 1, scaleY: 1, dpi: 200 }],
+      [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 220, scaleX: 1, scaleY: 1, dpi: 200, verifiedBars: (barMap.get(0) ?? []).map(asRasterBBox) }],
       [],
       false,
       joinedOcr,
-      barMap,
     );
     expect(verified.findings.length).toBe(4);
     expect(verified.findings.map((f) => f.category).sort()).toEqual(['ACCOUNT_NUMBER', 'DOB', 'PHONE', 'SSN']);
@@ -2081,7 +2081,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       },
     };
     const contRes = await verifyOutputPixels(
-      [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 120, scaleX: 1, scaleY: 1, dpi: 200 }],
+      [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 120, scaleX: 1, scaleY: 1, dpi: 200, verifiedBars: (barMap.get(0) ?? []).map(asRasterBBox) }],
       [
         {
           id: 's0',
@@ -2096,7 +2096,6 @@ describe('Release hardening regressions (v0.3.0)', () => {
       ],
       false,
       protrudingOcr,
-      barMap,
     );
     expect(contRes.findings.some((f) => f.value === 'ExampleName')).toBe(true);
     expect(contRes.findings.some((f) => f.value === 'Piss)')).toBe(false);
@@ -2266,29 +2265,26 @@ describe('Release hardening regressions (v0.3.0)', () => {
     };
     // Two overlapping bars each intersecting 50% of "Example" (summed = 100%, true geometric union = 55% < 80%) MUST retain finding!
     const overlapRes = await verifyOutputPixels(
-      [bp],
+      [{ ...bp, verifiedBars: [asRasterBBox({ x: 100, y: 15, w: 30, h: 25 }), asRasterBBox({ x: 103, y: 30, w: 30, h: 25 })] }],
       [],
       false,
       unionOcr,
-      new Map([[0, [{ x: 100, y: 15, w: 30, h: 25 }, { x: 103, y: 30, w: 30, h: 25 }]]]),
     );
     expect(overlapRes.findings.some((f) => f.category === 'NAME' && f.value === 'Example')).toBe(true);
     // Thin 2pt-tall horizontal bar spanning 83% width but only 20% height (< 50%) MUST retain finding!
     const thinRes = await verifyOutputPixels(
-      [bp],
+      [{ ...bp, verifiedBars: [asRasterBBox({ x: 105, y: 34, w: 50, h: 2 })] }],
       [],
       false,
       unionOcr,
-      new Map([[0, [{ x: 105, y: 34, w: 50, h: 2 }]]]),
     );
     expect(thinRes.findings.some((f) => f.category === 'NAME' && f.value === 'Example')).toBe(true);
     // Full 100% containment bar MUST suppress the OCR artifact inside the bar!
     const fullRes = await verifyOutputPixels(
-      [bp],
+      [{ ...bp, verifiedBars: [asRasterBBox({ x: 100, y: 29, w: 60, h: 12 })] }],
       [],
       false,
       unionOcr,
-      new Map([[0, [{ x: 100, y: 29, w: 60, h: 12 }]]]),
     );
     expect(fullRes.findings.some((f) => f.value === 'Example')).toBe(false);
   }, 120_000);

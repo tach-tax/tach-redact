@@ -1,6 +1,5 @@
 import {
   BAR_FILL_COLOR,
-  BAR_LABEL_COLOR,
   rgbaToLuma,
   sampleInkRatioFromLuma,
 } from '../core/inkMap.ts';
@@ -122,26 +121,19 @@ export class BrowserCanvasSurface implements CanvasSurface {
     return sampleInkRatioFromLuma(luma, 0, 0, rw, rh);
   }
 
-  public drawRedactionBar(px: number, py: number, pw: number, ph: number, label: string): void {
-    const x = Math.max(0, px);
-    const y = Math.max(0, py);
-    const w = Math.max(2, pw);
-    const h = Math.max(2, ph);
+  public dispose(): void {
+    this.canvas.width = 1;
+    this.canvas.height = 1;
+  }
 
+  public drawRedactionBar(px: number, py: number, pw: number, ph: number, _label: string): void {
+    const x = Math.floor(px);
+    const y = Math.floor(py);
     this.ctx.save();
+    this.ctx.globalAlpha = 1;
+    this.ctx.globalCompositeOperation = 'source-over';
     this.ctx.fillStyle = BAR_FILL_COLOR;
-    this.ctx.fillRect(x, y, w, h);
-
-    if (w >= 26 && h >= 10 && label.length > 0) {
-      const fontPx = Math.max(8, Math.min(Math.floor(h * 0.68), Math.floor(w / (label.length * 0.65))));
-      if (fontPx >= 8) {
-        this.ctx.fillStyle = BAR_LABEL_COLOR;
-        this.ctx.font = `bold ${fontPx}px sans-serif`;
-        this.ctx.textAlign = 'center';
-        this.ctx.textBaseline = 'middle';
-        this.ctx.fillText(label, x + w * 0.5, y + h * 0.52, w - 4);
-      }
-    }
+    this.ctx.fillRect(x, y, Math.ceil(px + pw) - x, Math.ceil(py + ph) - y);
     this.ctx.restore();
   }
 
@@ -156,6 +148,8 @@ export class BrowserCanvasSurface implements CanvasSurface {
     this.ctx.rotate((angleDeg * Math.PI) / 180);
     this.ctx.drawImage(snap.canvas, -this.width / 2, -this.height / 2);
     this.ctx.restore();
+    snap.canvas.width = 1;
+    snap.canvas.height = 1;
   }
 
   public async toJpegBytes(quality: number): Promise<Uint8Array> {

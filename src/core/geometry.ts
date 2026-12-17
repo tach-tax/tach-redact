@@ -56,6 +56,97 @@ export function bboxExpand(b: BBox, pad: number, pageW: number, pageH: number): 
   return { x, y, w: Math.max(0, x2 - x), h: Math.max(0, y2 - y) };
 }
 
+interface ClippedRect {
+  readonly x0: number;
+  readonly y0: number;
+  readonly x1: number;
+  readonly y1: number;
+}
+
+function unionIntervalLength(intervals: [number, number][]): number {
+  if (intervals.length === 0) return 0;
+  intervals.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let curS = intervals[0]![0];
+  let curE = intervals[0]![1];
+  for (let i = 1; i < intervals.length; i += 1) {
+    const [s, e] = intervals[i]!;
+    if (s <= curE) {
+      curE = Math.max(curE, e);
+    } else {
+      total += curE - curS;
+      curS = s;
+      curE = e;
+    }
+  }
+  return total + (curE - curS);
+}
+
+/** Exact 2D geometric union area of axis-aligned rectangles (zero double-counting on overlaps). */
+function unionRectArea(rects: readonly ClippedRect[]): number {
+  if (rects.length === 0) return 0;
+  if (rects.length === 1) {
+    const r = rects[0]!;
+    return Math.max(0, r.x1 - r.x0) * Math.max(0, r.y1 - r.y0);
+  }
+  const xs: number[] = [];
+  for (const r of rects) {
+    xs.push(r.x0, r.x1);
+  }
+  xs.sort((a, b) => a - b);
+  let area = 0;
+  for (let i = 0; i + 1 < xs.length; i += 1) {
+    const xL = xs[i]!;
+    const xR = xs[i + 1]!;
+    const dx = xR - xL;
+    if (dx <= 0) continue;
+    const yIntervals: [number, number][] = [];
+    for (const r of rects) {
+      if (r.x0 <= xL && r.x1 >= xR) {
+        yIntervals.push([r.y0, r.y1]);
+      }
+    }
+    if (yIntervals.length > 0) {
+      area += dx * unionIntervalLength(yIntervals);
+    }
+  }
+  return area;
+}
+
+/** Fraction of the token covered by the union of all painted masks. */
+export function maskCoverage(token: BBox, masks: readonly BBox[]): number {
+  const clips: ClippedRect[] = [];
+  for (const b of masks) {
+    if (!bboxIntersects(token, b)) continue;
+    clips.push({
+      x0: Math.max(token.x, b.x),
+      y0: Math.max(token.y, b.y),
+      x1: Math.min(token.x + token.w, b.x + b.w),
+      y1: Math.min(token.y + token.h, b.y + b.h),
+    });
+  }
+  return unionRectArea(clips) / Math.max(1, token.w * token.h);
+}
+
+/** Rotate about the raster center. Retain local dimensions for oriented mask verification. */
+export function rotateRasterBox(
+  b: RasterBBox, width: number, height: number, angleDeg: number, bounds = true,
+): RasterBBox {
+  if (angleDeg === 0) return b;
+  const rad = angleDeg * Math.PI / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = b.x + (b.w - width) / 2;
+  const dy = b.y + (b.h - height) / 2;
+  const w = bounds ? b.w * Math.abs(cos) + b.h * Math.abs(sin) : b.w;
+  const h = bounds ? b.h * Math.abs(cos) + b.w * Math.abs(sin) : b.h;
+  return asRasterBBox({
+    x: (width - w) / 2 + dx * cos - dy * sin,
+    y: (height - h) / 2 + dx * sin + dy * cos,
+    w, h,
+  });
+}
+
 export function bboxIou(a: BBox, b: BBox): number {
   const inter = bboxOverlapArea(a, b);
   if (inter <= 0) return 0;

@@ -129,7 +129,13 @@ export async function orchestrateRegionOcr(
     }
 
     const cropped = surface.cropRegion(px, py, pw, ph);
-    const cropPng = await cropped.toPngBytes();
+    const { width: cropWidth, height: cropHeight } = cropped;
+    let cropPng: Uint8Array;
+    try {
+      cropPng = await cropped.toPngBytes();
+    } finally {
+      cropped.dispose?.();
+    }
     let localWords: OcrWordBox[];
 
     if (ocrAdapter.recognizePng !== undefined) {
@@ -137,7 +143,7 @@ export async function orchestrateRegionOcr(
       const sparse = await ocrAdapter.recognizePng(cropPng, 11, dpi);
       localWords = mergeOcrPasses(primary, sparse);
     } else {
-      const raw = await ocrAdapter.recognizePage(cropPng, cropped.width, cropped.height);
+      const raw = await ocrAdapter.recognizePage(cropPng, cropWidth, cropHeight);
       const list = 'words' in raw ? raw.words : raw;
       localWords = sanitizeOcrWords(list);
     }

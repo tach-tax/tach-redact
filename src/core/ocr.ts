@@ -22,6 +22,7 @@ import type {
   BBox,
   CanvasAdapter,
   CanvasSurface,
+  LumaImage,
   OcrAdapter,
   OcrMode,
   OcrRecognitionResult,
@@ -380,7 +381,12 @@ export async function enrichPagesWithOcr(
         canvasAdapter,
         false,
       );
-      const luma = scanRendered.surface.readLuma?.();
+      let luma: LumaImage | undefined;
+      try {
+        luma = scanRendered.surface.readLuma?.();
+      } finally {
+        scanRendered.surface.dispose?.();
+      }
       if (luma !== undefined) {
         const sX = scanRendered.scaleX ?? scanRendered.scale;
         const sY = scanRendered.scaleY ?? scanRendered.scale;
@@ -445,15 +451,19 @@ export async function enrichPagesWithOcr(
           canvasAdapter,
           false,
         );
-        const hiResMerged = mergeHighResPdf417(
-          hiResRendered.surface,
-          hiResRendered.scaleX ?? hiResRendered.scale,
-          hiResRendered.scaleY ?? hiResRendered.scale,
-          barcodeBoxes,
-          unexplainedClusterBoxes,
-        );
-        barcodeBoxes = hiResMerged.barcodeBoxes;
-        unexplainedClusterBoxes = hiResMerged.unexplainedClusters;
+        try {
+          const hiResMerged = mergeHighResPdf417(
+            hiResRendered.surface,
+            hiResRendered.scaleX ?? hiResRendered.scale,
+            hiResRendered.scaleY ?? hiResRendered.scale,
+            barcodeBoxes,
+            unexplainedClusterBoxes,
+          );
+          barcodeBoxes = hiResMerged.barcodeBoxes;
+          unexplainedClusterBoxes = hiResMerged.unexplainedClusters;
+        } finally {
+          hiResRendered.surface.dispose?.();
+        }
       }
     }
 
@@ -536,132 +546,142 @@ export async function enrichPagesWithOcr(
       false,
     );
 
-    // Reuse the 300 DPI OCR render surface AND run a complementary 288 DPI pass on raster/scanned
-    // pages so compact PDF417 symbols (0.40-0.55 pt modules or lightly skewed scans) are caught
-    // without 288<->300 DPI resampling phase aliasing.
-    const hiResOcrMerged = mergeHighResPdf417(
-      rendered.surface,
-      rendered.scaleX ?? rendered.scale,
-      rendered.scaleY ?? rendered.scale,
-      barcodeBoxes,
-      unexplainedClusterBoxes,
-    );
-    barcodeBoxes = hiResOcrMerged.barcodeBoxes;
-    unexplainedClusterBoxes = hiResOcrMerged.unexplainedClusters;
-
-    if (
-      pdfBytes.byteLength > 0 &&
-      (page.hasRasterImages === true ||
-        page.isImageOnly ||
-        unexplainedClusterBoxes.length > 0 ||
-        barcodeBoxes.length > 0)
-    ) {
-      const hiRes288Rendered = await pdfAdapter.renderPageToSurface(
-        pdfBytes,
-        page.pageIndex,
-        HIGH_RES_PDF417_DPI,
-        OCR_MAX_DIM_PX,
-        canvasAdapter,
-        false,
-      );
-      const hiRes288Merged = mergeHighResPdf417(
-        hiRes288Rendered.surface,
-        hiRes288Rendered.scaleX ?? hiRes288Rendered.scale,
-        hiRes288Rendered.scaleY ?? hiRes288Rendered.scale,
-        barcodeBoxes,
-        unexplainedClusterBoxes,
-      );
-      barcodeBoxes = hiRes288Merged.barcodeBoxes;
-      unexplainedClusterBoxes = hiRes288Merged.unexplainedClusters;
-    }
-
     const isPureRasterScan =
       page.tokens.length === 0 && page.hasOpaqueAnnotations !== true && page.hasVectorOutlinedText !== true;
 
-    // Path A: Targeted Region OCR (fast, zero interference with clean digital text tokens, hash-cached logos!)
-    if (!isFullPageOcr && rendered.surface.cropRegion !== undefined) {
-      const sX = rendered.scaleX ?? rendered.scale;
-      const sY = rendered.scaleY ?? rendered.scale;
-      const activeOcrRegions = ocrRegions.filter((r) => {
-        const area = Math.max(1, r.w * r.h);
-        return !barcodeBoxes.some((bb) => bboxOverlapArea(r, bb) / area >= 0.80);
-      });
-      const regionResults =
-        activeOcrRegions.length > 0
-          ? await orchestrateRegionOcr(
-              ocrAdapter,
-              rendered.surface,
-              sX,
-              sY,
-              activeOcrRegions,
-              regionHashCache,
-              OCR_RENDER_DPI,
-            )
-          : [];
+    const { width, height } = rendered.surface;
+    let pngBytes: Uint8Array;
+    try {
+      // Reuse the 300 DPI OCR render surface AND run a complementary 288 DPI pass on raster/scanned
+      // pages so compact PDF417 symbols (0.40-0.55 pt modules or lightly skewed scans) are caught
+      // without 288<->300 DPI resampling phase aliasing.
+      const hiResOcrMerged = mergeHighResPdf417(
+        rendered.surface,
+        rendered.scaleX ?? rendered.scale,
+        rendered.scaleY ?? rendered.scale,
+        barcodeBoxes,
+        unexplainedClusterBoxes,
+      );
+      barcodeBoxes = hiResOcrMerged.barcodeBoxes;
+      unexplainedClusterBoxes = hiResOcrMerged.unexplainedClusters;
 
-      const ptScaleX = rendered.pageWidth / Math.max(1, rendered.surface.width);
-      const ptScaleY = rendered.pageHeight / Math.max(1, rendered.surface.height);
-      const allRegionWords: OcrWordBox[] = [];
-      for (const rr of regionResults) {
-        for (const w of rr.words) {
-          if (barcodeBoxes.length > 0) {
-            const cx = ((w.x0 + w.x1) * 0.5) * ptScaleX;
-            const cy = ((w.y0 + w.y1) * 0.5) * ptScaleY;
-            if (barcodeBoxes.some((bb) => cx >= bb.x && cx <= bb.x + bb.w && cy >= bb.y && cy <= bb.y + bb.h)) {
-              continue;
-            }
-          }
-          allRegionWords.push(w);
+      if (
+        pdfBytes.byteLength > 0 &&
+        (page.hasRasterImages === true ||
+          page.isImageOnly ||
+          unexplainedClusterBoxes.length > 0 ||
+          barcodeBoxes.length > 0)
+      ) {
+        const hiRes288Rendered = await pdfAdapter.renderPageToSurface(
+          pdfBytes,
+          page.pageIndex,
+          HIGH_RES_PDF417_DPI,
+          OCR_MAX_DIM_PX,
+          canvasAdapter,
+          false,
+        );
+        try {
+          const hiRes288Merged = mergeHighResPdf417(
+            hiRes288Rendered.surface,
+            hiRes288Rendered.scaleX ?? hiRes288Rendered.scale,
+            hiRes288Rendered.scaleY ?? hiRes288Rendered.scale,
+            barcodeBoxes,
+            unexplainedClusterBoxes,
+          );
+          barcodeBoxes = hiRes288Merged.barcodeBoxes;
+          unexplainedClusterBoxes = hiRes288Merged.unexplainedClusters;
+        } finally {
+          hiRes288Rendered.surface.dispose?.();
         }
       }
 
-      const converted = ocrWordsToPageTokens(allRegionWords, page.pageIndex, ptScaleX, ptScaleY);
-      const unreadClusters = unexplainedClusterBoxes.filter((uc) => !clusterHasOcrWord(uc, converted.tokens));
-      const explainedByOcr = Math.max(0, unexplainedClusterBoxes.length - unreadClusters.length);
-      const unreadRegionCount = unreadClusters.length + handwritingRegions.length;
+      // Path A: Targeted Region OCR (fast, zero interference with clean digital text tokens, hash-cached logos!)
+      if (!isFullPageOcr && rendered.surface.cropRegion !== undefined) {
+        const sX = rendered.scaleX ?? rendered.scale;
+        const sY = rendered.scaleY ?? rendered.scale;
+        const activeOcrRegions = ocrRegions.filter((r) => {
+          const area = Math.max(1, r.w * r.h);
+          return !barcodeBoxes.some((bb) => bboxOverlapArea(r, bb) / area >= 0.80);
+        });
+        const regionResults =
+          activeOcrRegions.length > 0
+            ? await orchestrateRegionOcr(
+                ocrAdapter,
+                rendered.surface,
+                sX,
+                sY,
+                activeOcrRegions,
+                regionHashCache,
+                OCR_RENDER_DPI,
+              )
+            : [];
 
-      const { tokens, charCount } = mergeVisibleAndOcrTokens(
-        page.tokens,
-        converted.tokens,
-        page.textWidgetRects ?? [],
-        activeOcrRegions,
-      );
+        const ptScaleX = rendered.pageWidth / Math.max(1, rendered.surface.width);
+        const ptScaleY = rendered.pageHeight / Math.max(1, rendered.surface.height);
+        const allRegionWords: OcrWordBox[] = [];
+        for (const rr of regionResults) {
+          for (const w of rr.words) {
+            if (barcodeBoxes.length > 0) {
+              const cx = ((w.x0 + w.x1) * 0.5) * ptScaleX;
+              const cy = ((w.y0 + w.y1) * 0.5) * ptScaleY;
+              if (barcodeBoxes.some((bb) => cx >= bb.x && cx <= bb.x + bb.w && cy >= bb.y && cy <= bb.y + bb.h)) {
+                continue;
+              }
+            }
+            allRegionWords.push(w);
+          }
+        }
 
-      const ocrMeanConf = converted.tokens.length > 0 ? converted.meanConf : null;
-      const coverage: PageCoverage = {
-        pageIndex: page.pageIndex,
-        basis: 'text+ocr',
-        glyphClusters: inkGlyphClusters,
-        explainedByText,
-        explainedByOcr,
-        unexplained: unreadRegionCount,
-        ocrMeanConf,
-        ...(handwritingRegions.length > 0 ? { unreadHandwritingRegions: handwritingRegions.length } : {}),
-      };
+        const converted = ocrWordsToPageTokens(allRegionWords, page.pageIndex, ptScaleX, ptScaleY);
+        const unreadClusters = unexplainedClusterBoxes.filter((uc) => !clusterHasOcrWord(uc, converted.tokens));
+        const explainedByOcr = Math.max(0, unexplainedClusterBoxes.length - unreadClusters.length);
+        const unreadRegionCount = unreadClusters.length + handwritingRegions.length;
 
-      ocrPages.push(page.pageIndex);
-      const toUpright0 = (b: RasterBBox) => rotateBBoxToUpright(b, rendered.pageWidth, rendered.pageHeight, 0);
-      enriched.push({
-        ...page,
-        width: rendered.pageWidth,
-        height: rendered.pageHeight,
-        tokens,
-        rawCharCount: charCount,
-        isImageOnly: false,
-        ocrUsed: true,
-        ocrRotationDeg: 0,
-        ocrRegions: ocrRegions.map(toUpright0),
-        ...(barcodeBoxes.length > 0 ? { barcodeBoxes: barcodeBoxes.map(toUpright0) } : {}),
-        ...(ocrMeanConf !== null ? { ocrMeanConfidence: ocrMeanConf } : {}),
-        coverage,
-      });
-      continue;
+        const { tokens, charCount } = mergeVisibleAndOcrTokens(
+          page.tokens,
+          converted.tokens,
+          page.textWidgetRects ?? [],
+          activeOcrRegions,
+        );
+
+        const ocrMeanConf = converted.tokens.length > 0 ? converted.meanConf : null;
+        const coverage: PageCoverage = {
+          pageIndex: page.pageIndex,
+          basis: 'text+ocr',
+          glyphClusters: inkGlyphClusters,
+          explainedByText,
+          explainedByOcr,
+          unexplained: unreadRegionCount,
+          ocrMeanConf,
+          ...(handwritingRegions.length > 0 ? { unreadHandwritingRegions: handwritingRegions.length } : {}),
+        };
+
+        ocrPages.push(page.pageIndex);
+        const toUpright0 = (b: RasterBBox) => rotateBBoxToUpright(b, rendered.pageWidth, rendered.pageHeight, 0);
+        enriched.push({
+          ...page,
+          width: rendered.pageWidth,
+          height: rendered.pageHeight,
+          tokens,
+          rawCharCount: charCount,
+          isImageOnly: false,
+          ocrUsed: true,
+          ocrRotationDeg: 0,
+          ocrRegions: ocrRegions.map(toUpright0),
+          ...(barcodeBoxes.length > 0 ? { barcodeBoxes: barcodeBoxes.map(toUpright0) } : {}),
+          ...(ocrMeanConf !== null ? { ocrMeanConfidence: ocrMeanConf } : {}),
+          coverage,
+        });
+        continue;
+      }
+
+      // Path B: Full-Page OCR (pure scans, rotated scans, full-page vector-outlined PDFs, ocrMode='always')
+      pngBytes = await rendered.surface.toPngBytes();
+    } finally {
+      rendered.surface.dispose?.();
     }
-
-    // Path B: Full-Page OCR (pure scans, rotated scans, full-page vector-outlined PDFs, ocrMode='always')
-    const pngBytes = await rendered.surface.toPngBytes();
-    const rawOcr = await ocrAdapter.recognizePage(pngBytes, rendered.surface.width, rendered.surface.height);
-    const recognized = normalizeOcrOutput(rawOcr, rendered.surface.width, rendered.surface.height);
+    const rawOcr = await ocrAdapter.recognizePage(pngBytes, width, height);
+    const recognized = normalizeOcrOutput(rawOcr, width, height);
     const rotDeg: RotationDegrees = recognized.rotationDeg;
 
     const uprightPageW = rotDeg === 90 || rotDeg === 270 ? rendered.pageHeight : rendered.pageWidth;

@@ -2,6 +2,17 @@
 
 All notable changes to `@tach-tax/redact` are documented in this file.
 
+## [Unreleased]
+
+### Security, Correctness & Architecture
+- **Unified post-burn surviving-token finalization & `AuditedDocument` capability boundary:** Computes surviving tokens strictly after final bar extension, merging, pixel rounding, and deskew so the rebuilt PDF text layer, `--text-out`, and `survivingPages` always share one post-burn projection. Issues a nominal, deeply frozen, brand-checked `AuditedDocument` handle exclusively from finalization for `verified` runs (never for `review`, `blocked`, or `allowUnverified`).
+- **Solid opaque black masks:** Paints solid opaque black bars without white raster text labels (preserving `[REDACTED:<CATEGORY>]` placeholders in the rebuilt text layer and preview UI), strengthening raw and re-encoded mask opacity checks and narrowing post-burn OCR noise suppression to opacity-verified bars only.
+- **Per-page streaming raster memory:** Streams burn rendering and post-burn pixel verification one page at a time, releasing each rendered page surface immediately in `finally` blocks instead of retaining all 300-DPI page rasters in memory across multi-page documents.
+
+### Breaking / Internal API Notes
+- Removed `BurnOutput.burnedSurfaces` (output pixel verification now streams pages on demand from encoded output PDF bytes).
+- `verifyOutputPixels` now accepts `Iterable<BurnedPageSurface> | AsyncIterable<BurnedPageSurface>` and relies exclusively on per-page opacity-verified `BurnedPageSurface.verifiedBars` rather than a separate unverified bar map parameter.
+
 ## [0.3.0] - 2026-12-16
 
 ### Security & Correctness Fixes

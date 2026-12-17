@@ -1,3 +1,4 @@
+import type { AuditedDocument } from './document.ts';
 import type { UprightBBox } from './geometry.ts';
 
 /**
@@ -282,6 +283,8 @@ export interface RedactOptions {
 }
 
 export interface RedactResult {
+  /** In-process only. Requires verified assurance, ink checks and no unverified override. */
+  readonly audited?: AuditedDocument;
   readonly pdfBytes: Uint8Array;
   readonly redactedText: string;
   readonly pageTexts: readonly string[];
@@ -300,6 +303,8 @@ export interface RenderedPageImage {
 export interface CanvasSurface {
   readonly width: number;
   readonly height: number;
+  /** Release the backing store when the owner has finished with this page. */
+  dispose?(): void;
   readLuma?(): LumaImage;
   cropRegion?(px: number, py: number, pw: number, ph: number): CanvasSurface;
   resizeTo?(targetWidth: number, targetHeight: number): CanvasSurface;
