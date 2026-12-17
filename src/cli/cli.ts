@@ -1,10 +1,16 @@
 import type { PaddleVariant } from '../core/assets.ts';
 import { PaddleAssetError } from './paddleAssets.ts';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { buildSafeOutputFilename } from '../core/assurance.ts';
 import type { AssuranceLevel, OcrMode, RedactionReport } from '../core/types.ts';
-import { isPathInsideOrSameDir, isSameRealPathOrInode, resolveCanonicalPath } from './fsSafety.ts';
+import { buildAuditedLayout } from '../core/layout.ts';
+import { StdioLayoutProvider } from './layoutProvider.ts';
+import { runPrepare } from './prepare.ts';
+import {
+  checkJsonOutput, collectPdfPaths, isPathInsideOrSameDir,
+  isSameRealPathOrInode, resolveCanonicalPath, writeJsonOutput,
+} from './fsSafety.ts';
 import { createNodeAdapters, redactPdfFile, type ManagedNodeAdapters } from './index.ts';
 
 export class CliUsageError extends Error {
@@ -18,6 +24,12 @@ export interface ParsedCliArgs {
   readonly input: string;
   readonly out: string;
   readonly reportJson: boolean;
+  readonly prepare: boolean;
+  readonly approve: boolean;
+  readonly textStdout: boolean;
+  readonly layoutJson?: string;
+  readonly layoutProvider?: string;
+  readonly outJson?: string;
   readonly includeFilenames: boolean;
   readonly textOut?: string;
   readonly redactEin: boolean;
@@ -49,12 +61,18 @@ const DEFAULT_IO: CliIo = {
 const HELP_TEXT = [
   'Usage:',
   '  tach-redact setup [--variant small|tiny] [--cache-dir <dir>] [--check]',
+  '  tach-redact prepare <input.pdf|dir> [--approve] [--out-json <path>] [options]',
   '  tach-redact <input.pdf|dir> --out <output.pdf|dir> [options]',
   '',
   'Options:',
   '  -o, --out <path>          Output PDF file or directory (required; must differ from input)',
+  '  --approve                 Release verified figures after batch processing (prepare only)',
+  '  --out-json <path>         Write the approved batch here instead of stdout',
+  '  --layout-json <path>      Write verified layout JSON file or directory',
+  '  --text-stdout             Print verified lines only to stdout',
+  '  --layout-provider <cmd>   Local geometry command for prepare or --layout-json',
   '  --report-json             Emit JSON redaction summary to stdout (neutral file IDs, counts, boxes, assurance)',
-  '  --include-filenames       Include original input/output filenames in --report-json output (omitted by default)',
+  '  --include-filenames       Include original input/output filenames in reports or approved batches (omitted by default)',
   '  --text-out <path>         Write clean redacted plain text file or directory',
   '  --redact-ein              Also redact employer/payer EINs (kept visible by default)',
   '  --no-ner                  Disable local ONNX NER layer (assurance -> review: NER_DISABLED)',
@@ -75,10 +93,16 @@ const HELP_TEXT = [
   '  0  verified (or review with --accept-review)',
   '  1  blocked (audit leak, residual pixel finding, unscanned page, or visual bar failure)',
   '  2  invalid arguments, setup failed, or missing/corrupt Paddle assets',
-  '  3  review required (zero redactions, missing expected identifier, NER off/unavailable, unread regions, etc.)',
+  '  3  batch approval pending or review required (zero redactions, missing expected identifier, NER off/unavailable, unread regions, etc.)',
 ].join('\n');
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
+  const prepare = argv[0] === 'prepare';
+  let approve = false;
+  let layoutJson: string | undefined;
+  let outJson: string | undefined;
+  let layoutProvider: string | undefined;
+  let textStdout = false;
   let input = '';
   let out = '';
   let reportJson = false;
@@ -99,7 +123,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let force = false;
   let help = false;
 
-  for (let i = 0; i < argv.length; i += 1) {
+  for (let i = prepare ? 1 : 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === undefined) continue;
     if (arg === '-h' || arg === '--help') {
@@ -109,6 +133,16 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       if (val === undefined) throw new CliUsageError(`${arg} requires a path argument.`);
       out = val;
       i += 1;
+    } else if (arg === '--approve') {
+      approve = true;
+    } else if (arg === '--text-stdout') {
+      textStdout = true;
+    } else if (arg === '--layout-json' || arg === '--out-json' || arg === '--layout-provider') {
+      const val = argv[++i];
+      if (!val?.trim() || val.startsWith('-')) throw new CliUsageError(`${arg} requires an argument.`);
+      if (arg === '--layout-json') layoutJson = val;
+      if (arg === '--out-json') outJson = val;
+      if (arg === '--layout-provider') layoutProvider = val;
     } else if (arg === '--report-json') {
       reportJson = true;
     } else if (arg === '--include-filenames') {
@@ -170,7 +204,17 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
   }
 
+  if (prepare && (out || reportJson || textOut !== undefined || layoutJson || textStdout || acceptReview || allowUnverified || keepFilenames)) {
+    throw new CliUsageError('Redaction output flags and overrides are unavailable with prepare.');
+  }
+  if (!prepare && (approve || outJson)) throw new CliUsageError('Use prepare with --approve or --out-json.');
+  if (!prepare && layoutProvider && !layoutJson) throw new CliUsageError('A layout provider requires --layout-json.');
+  if (textStdout && reportJson) throw new CliUsageError('Choose --text-stdout or --report-json.');
   return {
+    prepare, approve, textStdout,
+    ...(layoutJson && { layoutJson }),
+    ...(layoutProvider && { layoutProvider }),
+    ...(outJson && { outJson }),
     input,
     out,
     reportJson,
@@ -246,23 +290,7 @@ function collectPdfJobs(
     if (absTextOut !== undefined && isPathInsideOrSameDir(absIn, absTextOut)) {
       throw new Error('Refusing to write text outputs inside input directory: --text-out directory must be outside input directory.');
     }
-    const found: string[] = [];
-    const walk = (dir: string): void => {
-      const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-      for (const entry of entries) {
-        const full = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(full);
-        } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.pdf')) {
-          found.push(full);
-        }
-      }
-    };
-    walk(absIn);
-    if (found.length === 0) {
-      throw new Error('No .pdf files found in input directory.');
-    }
-
+    const found = collectPdfPaths(absIn);
     const seenPdfDests = new Set<string>();
     const seenTxtDests = new Set<string>();
     const jobs: PdfJob[] = [];
@@ -360,6 +388,11 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     io.writeOut(HELP_TEXT);
     return 0;
   }
+  if (parsed.prepare) {
+    if (parsed.input) return runPrepare(parsed, io);
+    io.writeErr('A PDF or folder is required for prepare.');
+    return 2;
+  }
   if (parsed.input.length === 0 || parsed.out.length === 0) {
     io.writeErr('Error: <input.pdf|dir> and --out <output.pdf|dir> are required.\n');
     io.writeErr(HELP_TEXT);
@@ -367,6 +400,21 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   }
 
   const jobs = collectPdfJobs(parsed.input, parsed.out, parsed.textOut, parsed.keepFilenames, parsed.force);
+  const layouts = new Map<PdfJob, string>();
+  if (parsed.layoutJson) {
+    const directory = statSync(parsed.input).isDirectory();
+    const seen = new Set(jobs.flatMap(job => [job.outputPath, ...(job.textOutPath ? [job.textOutPath] : [])])
+      .map(resolveCanonicalPath));
+    for (const job of jobs) {
+      const path = directory ? join(parsed.layoutJson, job.outputLabel.replace(/\.pdf$/i, '.json')) : parsed.layoutJson;
+      checkJsonOutput(path, parsed.input, parsed.force);
+      const canonical = resolveCanonicalPath(path);
+      if (seen.has(canonical)) throw new Error('JSON output path collides with another output.');
+      seen.add(canonical);
+      layouts.set(job, path);
+    }
+  }
+  const layoutOptions = parsed.layoutProvider ? { layoutProvider: new StdioLayoutProvider(parsed.layoutProvider) } : {};
   let managed: ManagedNodeAdapters;
   try {
     managed = await createNodeAdapters(parsed);
@@ -383,6 +431,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   const summaries: PublicJobSummary[] = [];
   let anyBlocked = false;
   let anyReview = false;
+  let withheld = false;
   const nerStatus: 'loaded' | 'disabled' | 'unavailable' = !parsed.enableNer
     ? 'disabled'
     : managed.modelLoaded
@@ -409,6 +458,20 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           managed.adapters,
         );
         const assurance = result.report.assurance;
+        const path = layouts.get(job);
+        if (path || parsed.textStdout) {
+          if (assurance.level === 'verified' && result.audited && !parsed.allowUnverified) {
+            const layout = await buildAuditedLayout(result.audited, layoutOptions);
+            if (path) writeJsonOutput(path, parsed.input, parsed.force, layout);
+            if (parsed.textStdout) {
+              io.writeOut(layout.pages.map(page => page.lines.map(line => line.text).join('\n')).join('\n\n'));
+            }
+          } else {
+            withheld = true;
+            io.writeErr(`Audited output withheld for ${job.fileId}.` +
+              (path && existsSync(path) ? ' Existing layout was not updated.' : ''));
+          }
+        }
         const staleOutputPresent =
           !written &&
           (existsSync(job.outputPath) || (job.textOutPath !== undefined && existsSync(job.textOutPath)));
@@ -452,7 +515,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   if (parsed.reportJson) {
     const payload = summaries.length === 1 ? summaries[0] : { files: summaries };
     io.writeOut(JSON.stringify(payload, null, 2));
-  } else {
+  } else if (!parsed.textStdout) {
     for (const s of summaries) {
       const r = s.report;
       if (r === undefined) {
@@ -478,6 +541,6 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
   // Single-owner CLI exit codes from computeAssurance: 1 on blocked, 3 on review unless --accept-review, 0 on verified.
   if (anyBlocked) return 1;
-  if (anyReview && !parsed.acceptReview) return 3;
+  if (withheld || (anyReview && !parsed.acceptReview)) return 3;
   return 0;
 }

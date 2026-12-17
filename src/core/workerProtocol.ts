@@ -1,3 +1,4 @@
+import type { AuditedLayout } from './layout.ts';
 import type { PaddleAssets } from './assets.ts';
 import type { OcrMode, RedactionReport } from './types.ts';
 
@@ -60,6 +61,8 @@ export interface ProgressWorkerResponse {
 
 export interface RedactPdfResponse {
   readonly type: 'result';
+  readonly auditedFiguresText?: string;
+  readonly auditedLayout?: AuditedLayout;
   readonly jobId: string;
   readonly pdfBytes: ArrayBuffer;
   readonly redactedText: string;

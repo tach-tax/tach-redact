@@ -182,3 +182,13 @@ export { CliUsageError, parseCliArgs, runCli, type CliIo, type ParsedCliArgs } f
 export { NodeTesseractOcrAdapter, resolveOcrDataPath } from './ocrAdapter.ts';
 export { NodeOnnxNerAdapter, resolveModelPaths } from './onnxAdapter.ts';
 export { NodePdfJsAdapter } from './pdfjsAdapter.ts';
+export { StdioLayoutProvider, type StdioLayoutOptions } from './layoutProvider.ts';
+export {
+  buildAuditedLayout,
+  type AuditedLayout, type AuditedLayoutPage, type AuditedLine, type AuditedPageView, type AuditedTable,
+  type Cell, type LayoutOptions, type LayoutProvider, type TableProposal,
+} from '../core/layout.ts';
+export {
+  formatAuditedFiguresText, prepareAuditedDocument,
+  type FigureLine, type PreparedDocument, type PreparedField, type PreparedFormType,
+} from '../core/prepare.ts';

@@ -5,6 +5,8 @@ All notable changes to `@tach-tax/redact` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- `tach-redact prepare` reviews verified W-2 and 1099 figures locally and releases JSON only after batch approval.
+- `--layout-json`, `--text-stdout` and browser worker exports use only verified surviving text. Optional local layout commands supply boxes only.
 - Experimental PP-OCRv6 OCR for Node and browser workers with ink-aligned character boxes, shared local ONNX sessions for OCR and NER, and SHA-256 verification. Tesseract remains the default.
 - `tach-redact setup` provisions Small or Tiny models. `setup --check` verifies the cache offline. Use `--ocr-engine paddle` to opt in independently of `--ocr auto|always|never`.
 

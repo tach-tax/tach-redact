@@ -1,8 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
+  openSync,
+  readdirSync,
   realpathSync,
   renameSync,
   statSync,
@@ -92,17 +96,22 @@ export function isPathInsideOrSameDir(parentDir: string, candidateDir: string): 
 }
 
 /** Atomically writes a file by writing to a unique sibling temp file and renaming into place. */
-export function writeFileAtomic(targetPath: string, data: Uint8Array | string, encoding?: BufferEncoding): void {
+export function writeFileAtomic(targetPath: string, data: Uint8Array | string, encoding?: BufferEncoding, overwrite = true): void {
   const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true });
   const tmpPath = join(dir, `.tach-redact-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  const fd = openSync(tmpPath, 'wx', 0o600);
   try {
-    if (typeof data === 'string') {
-      writeFileSync(tmpPath, data, encoding ?? 'utf8');
-    } else {
-      writeFileSync(tmpPath, data);
+    try {
+      writeFileSync(fd, data, encoding ?? 'utf8');
+    } finally {
+      closeSync(fd);
     }
-    renameSync(tmpPath, targetPath);
+    if (overwrite) renameSync(tmpPath, targetPath);
+    else {
+      linkSync(tmpPath, targetPath);
+      unlinkSync(tmpPath);
+    }
   } catch (err) {
     try {
       unlinkSync(tmpPath);
@@ -111,4 +120,43 @@ export function writeFileAtomic(targetPath: string, data: Uint8Array | string, e
     }
     throw err;
   }
+}
+
+export function collectPdfPaths(root: string): string[] {
+  const found: string[] = [];
+  function walk(dir: string): void {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && /\.pdf$/i.test(entry.name)) found.push(full);
+    }
+  }
+  walk(root);
+  if (!found.length) throw new Error('No .pdf files found in input directory.');
+  return found;
+}
+
+export class OutputPathError extends Error {}
+
+/** Reject even dangling symlinks and hardlinked destinations, including under --force. */
+export function checkJsonOutput(target: string, input: string, force: boolean): void {
+  const path = resolve(target);
+  if (isSameRealPathOrInode(input, path) || (statSync(input).isDirectory() && isPathInsideOrSameDir(input, path))) {
+    throw new OutputPathError('Refusing to overwrite input or write JSON inside the input directory.');
+  }
+  for (let cursor = path; ; cursor = dirname(cursor)) {
+    const stat = lstatSync(cursor, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) throw new OutputPathError('Refusing symlinks in JSON output path.');
+    if (cursor === path && stat) {
+      if (!stat.isFile() || stat.nlink !== 1) throw new OutputPathError('Unsafe JSON output destination.');
+      if (!force) throw new OutputPathError('Refusing to overwrite existing JSON output without --force.');
+    }
+    if (cursor === dirname(cursor)) break;
+  }
+}
+
+export function writeJsonOutput(target: string, input: string, force: boolean, value: unknown): void {
+  checkJsonOutput(target, input, force);
+  writeFileAtomic(resolve(target), JSON.stringify(value, null, 2) + '\n', 'utf8', force);
 }

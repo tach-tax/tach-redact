@@ -190,3 +190,12 @@ export {
   hasLegalEntitySuffix,
   isAmbiguousBrandPhrase,
 } from './financialBrands.ts';
+export {
+  buildAuditedLayout,
+  type AuditedLayout, type AuditedLayoutPage, type AuditedLine, type AuditedPageView, type AuditedTable,
+  type Cell, type LayoutOptions, type LayoutProvider, type TableProposal,
+} from './layout.ts';
+export {
+  formatAuditedFiguresText, prepareAuditedDocument,
+  type FigureLine, type PreparedDocument, type PreparedField, type PreparedFormType,
+} from './prepare.ts';

@@ -49,6 +49,22 @@ tach-redact ~/taxes-raw/ --out ~/taxes-redacted/ --text-out ~/taxes-text/ --no-n
 tach-redact ./1099B.pdf --out ./1099B.redacted.pdf --report-json --no-ner --accept-review
 ```
 
+### Prepare figures locally
+
+```bash
+tach-redact prepare ./forms --out-json ./figures.json
+tach-redact prepare ./forms --approve > figures.json
+tach-redact form.pdf --out clean.pdf --layout-json layout.json --text-stdout
+```
+
+Tach Redact reviews a PDF or folder in order. It prints neutral labels, available tax years, forms, amounts and page numbers to stderr. In a terminal, answer `y` once to release the batch. Without a terminal, JSON is withheld with exit code 3 unless you pass `--approve`. Use `--out-json` for an atomic file outside the input folder. Omit it for stdout. Only `--include-filenames` puts source basenames in the bundle.
+
+Verified documents can contribute W-2 boxes 1 and 2, 1099-INT box 1, 1099-DIV boxes 1a and 1b, and 1099-NEC box 1. Each value preserves printed digits and points to a one-based page, page-local token IDs and bounds in top-left PDF points. Missing or ambiguous fields are omitted. Unrecognized pages contribute monetary figures only. Review and blocked entries contain only a label and status, even after approval. Approved batches exit 1 if any file was blocked, 3 if any still need review, otherwise 0.
+
+For local inspection, `--layout-json` writes surviving words, lines and tables. `--text-stdout` prints the surviving lines. Both require verification and exclude runs with `--allow-unverified`. The browser worker includes `auditedFiguresText` and `auditedLayout` on verified `result` messages under the same conditions. Inspect these sensitive outputs before sharing.
+
+Optionally pass `--layout-provider "/absolute/path/to/program --option"` to `prepare` or `--layout-json`. Use only a trusted, isolated local program. It runs with your system permissions. Each invocation receives one JSON line with `pageIndex`, `width`, `height` and `survivingBoxes` (IDs and rectangles only). Return one JSON array of tables on one line, each with `bounds` and `cells` containing `row`, `column` and `bounds`. Rectangles use `{x,y,w,h}`. Tach Redact rebuilds text from verified words and keeps tables out of approved JSON. Invalid responses, responses over 1 MiB and runs exceeding 30 seconds fail closed.
+
 ### Experimental PP-OCRv6
 
 Tesseract remains the default. To try Paddle, install the optional `onnxruntime-node` peer alongside the CLI. Only the explicit setup command downloads model files. It verifies the SHA-256 of each detector, recognizer and configuration before atomically installing it.
@@ -94,10 +110,10 @@ Redaction never downloads models. Install `onnxruntime-node` and place verified 
 | `--accept-review` | Exit `0` (instead of `3`) when assurance level is `review` |
 | `--allow-unverified` | Write output files even when assurance level is `blocked` (still exits `1`) |
 | `--keep-filenames` | Preserve relative input paths in directory mode instead of privacy-safe `redacted-N.pdf` names |
-| `--force` | Allow overwriting an already-existing output PDF or `--text-out` file (refused by default) |
+| `--force` | Allow overwriting a pre-existing PDF, text or JSON file (refused by default) |
 | `-h, --help` | Show CLI usage and exit `0` |
 
-### CLI Exit Codes
+### Redaction Exit Codes
 
 | Exit Code | Meaning | Output Written by Default |
 | --- | --- | --- |
