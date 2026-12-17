@@ -8,14 +8,13 @@ import {
 } from 'pdf-lib';
 import type { BurnedPageSurface } from './burn.ts';
 import { bboxFromToken, groupTokensIntoLines, maskCoverage } from './geometry.ts';
-import { sanitizeOcrWords } from './ocrText.ts';
+import { asOcrEngine, pixelImage, type OcrEngine, type OcrResult } from './ocrEngine.ts';
 import { detectPatternSpans, normalizeForPatternDetection } from './patterns.ts';
 import { isTaxFormBoilerplate, isValidCusip, isValidIsin } from './protect.ts';
 import { detectSpatialSpans } from './spatial.ts';
 import type {
   AuditVerdict,
   OcrAdapter,
-  OcrWordBox,
   PageData,
   PageToken,
   PdfExtractorAdapter,
@@ -375,7 +374,7 @@ export async function verifyOutputPixels(
   pages: Iterable<BurnedPageSurface> | AsyncIterable<BurnedPageSurface>,
   approvedSpans: readonly RedactionSpan[],
   redactEin: boolean,
-  ocrAdapter: OcrAdapter,
+  ocrAdapter: OcrAdapter | OcrEngine,
 ): Promise<OutputPixelVerificationResult> {
   const findings: RedactionSpan[] = [];
   const issues: string[] = [];
@@ -388,6 +387,7 @@ export async function verifyOutputPixels(
     if (v !== undefined && v.length >= 5) redactedValues.push(v);
   }
 
+  const engine = asOcrEngine(ocrAdapter);
   const VERIFY_TARGET_DPI = 200;
 
   for await (const bp of pages) {
@@ -403,22 +403,13 @@ export async function verifyOutputPixels(
       : bp.surface;
 
     const { width: verifyWidth, height: verifyHeight } = verifySurface;
-    let pngBytes: Uint8Array;
+    let recognized: OcrResult;
     try {
-      pngBytes = await verifySurface.toPngBytes();
+      recognized = await engine.recognize(pixelImage(verifySurface), verifyDpi, 'sparse');
     } finally {
       if (verifySurface !== bp.surface) verifySurface.dispose?.();
     }
-    let rawWords: readonly OcrWordBox[];
-    if (ocrAdapter.recognizePng !== undefined) {
-      // Single sparse pass (PSM 11) on burned output surface
-      rawWords = await ocrAdapter.recognizePng(pngBytes, 11, verifyDpi);
-    } else {
-      const res = await ocrAdapter.recognizePage(pngBytes, verifyWidth, verifyHeight);
-      rawWords = 'words' in res ? res.words : res;
-    }
-
-    const words = sanitizeOcrWords(rawWords);
+    const words = recognized.runs;
     const scaleToPtX = bp.pageWidth / Math.max(1, verifyWidth);
     const scaleToPtY = bp.pageHeight / Math.max(1, verifyHeight);
 
@@ -437,6 +428,8 @@ export async function verifyOutputPixels(
           maskCoverage({ x, y, w: width, h: height }, pageBars) >= 1 - 1e-9) continue;
       tokens.push({
         str: trimmed,
+        angleDeg: w.angleDeg ?? -recognized.orientation,
+        recognitionConfidence: w.confidence,
         x,
         y,
         w: width,
@@ -472,7 +465,8 @@ export async function verifyOutputPixels(
       if (pageSeenBoxes.includes(key)) return;
       pageSeenBoxes.push(key);
       findings.push({
-        ...span,
+        page: span.page, category: span.category, bbox: span.bbox, confidence: span.confidence,
+        ...(span.value !== undefined ? { value: span.value } : {}),
         id: `outpx_p${bp.pageIndex}_${counter}`,
         source: 'output_closure',
         tokenIndices: [],

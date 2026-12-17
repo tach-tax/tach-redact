@@ -52,6 +52,21 @@ export interface PdfJsModuleLike {
   readonly OPS: PdfOpsLike;
 }
 
+/** Only trust advances for an exact, uninterrupted operator-to-item match.
+ * A spaced TJ array or a partial match needs the estimated fallback. */
+function readGlyphs(args: unknown, text: string): RawTextItem['glyphs'] {
+  if (!Array.isArray(args) || !Array.isArray(args[0])) return undefined;
+  const glyphs: { text: string; advance: number }[] = [];
+  for (const glyph of args[0] as readonly unknown[]) {
+    if (!glyph || typeof glyph !== 'object' ||
+        !('unicode' in glyph) || typeof glyph.unicode !== 'string' || !glyph.unicode ||
+        !('width' in glyph) || typeof glyph.width !== 'number' || !Number.isFinite(glyph.width) ||
+        glyph.width <= 0) return undefined;
+    glyphs.push({ text: glyph.unicode, advance: glyph.width });
+  }
+  return glyphs.map(g => g.text).join('') === text ? glyphs : undefined;
+}
+
 function isTextItem(item: unknown): item is {
   readonly str: string;
   readonly width: number;
@@ -355,7 +370,9 @@ export async function extractPagesWithPdfjs(
           }
         }
 
+        const glyphs = readGlyphs(opList.argsArray[matchedOpIndex], item.str);
         rawItems.push({
+          ...(glyphs ? { glyphs } : {}),
           str: item.str,
           x: geom.x,
           y: geom.y,

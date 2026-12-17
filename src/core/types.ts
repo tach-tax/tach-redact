@@ -1,3 +1,4 @@
+import type { OcrEngine } from './ocrEngine.ts';
 import type { AuditedDocument } from './document.ts';
 import type { UprightBBox } from './geometry.ts';
 
@@ -83,7 +84,27 @@ export interface LumaImage {
   readonly height: number;
 }
 
+/** Half-open UTF-16 offsets in one reconciled page token. */
+export interface TextRange {
+  readonly tokenIndex: number;
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface CharacterSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly bbox: BBox;
+  readonly uncertaintyPt?: number;
+}
+
 export interface PageToken {
+  /** Recognition score independent of geometric precision. */
+  readonly recognitionConfidence?: number;
+  readonly uncertaintyPt?: number;
+  readonly characters?: readonly CharacterSpan[];
+  /** True for estimated advances when native glyph alignment is unavailable. */
+  readonly estimatedCharacters?: boolean;
   readonly str: string;
   readonly x: number;
   readonly y: number;
@@ -149,6 +170,8 @@ export interface ProtectedSpan {
   readonly tier?: ProtectionTier;
   readonly bbox: BBox;
   readonly tokenIndices: readonly number[];
+  /** In reading order. Absent for boxes and legacy whole-token selections. */
+  readonly textRange?: readonly TextRange[];
   readonly label: string;
 }
 
@@ -160,6 +183,8 @@ export interface RedactionSpan {
   readonly confidence: number;
   readonly source: RedactionSource;
   readonly tokenIndices: readonly number[];
+  /** In reading order. Absent for boxes and legacy whole-token selections. */
+  readonly textRange?: readonly TextRange[];
   readonly anchorLabel?: string;
   /** Internal only for propagation and in-memory self-audit; never serialized in RedactionReport. */
   readonly value?: string;
@@ -306,6 +331,7 @@ export interface CanvasSurface {
   /** Release the backing store when the owner has finished with this page. */
   dispose?(): void;
   readLuma?(): LumaImage;
+  readRgba?(): Uint8ClampedArray;
   cropRegion?(px: number, py: number, pw: number, ph: number): CanvasSurface;
   resizeTo?(targetWidth: number, targetHeight: number): CanvasSurface;
   sampleInkRatio(px: number, py: number, pw: number, ph: number): number;
@@ -340,6 +366,7 @@ export interface PdfExtractorAdapter {
 }
 
 export interface OcrWordBox {
+  readonly angleDeg?: number;
   readonly text: string;
   readonly x0: number;
   readonly y0: number;
@@ -360,6 +387,7 @@ export interface OcrAdapter {
     imageBytes: Uint8Array,
     imageWidth: number,
     imageHeight: number,
+    dpi?: number,
   ): Promise<readonly OcrWordBox[] | OcrRecognitionResult>;
   recognizePng?(
     pngBytes: Uint8Array,
@@ -393,5 +421,7 @@ export interface PipelineAdapters {
   readonly pdf: PdfExtractorAdapter;
   readonly canvas: CanvasAdapter;
   readonly ocr?: OcrAdapter;
+  /** Caller-owned engine. May be reused across multiple documents. */
+  readonly ocrEngine?: OcrEngine;
   readonly ner?: OnnxNerAdapter;
 }

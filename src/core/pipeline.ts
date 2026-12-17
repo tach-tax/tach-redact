@@ -1,3 +1,4 @@
+import { asOcrEngine, type OcrEngine } from './ocrEngine.ts';
 import { finalizeRedaction } from './finalize.ts';
 import { runSelfAudit, verifyOutputPixels } from './audit.ts';
 import { burnAndRebuildPdf, isOpaqueRedactionBar, type BurnedPageSurface, type BurnOutput } from './burn.ts';
@@ -22,7 +23,6 @@ import {
 import { UnigramTokenizer } from './tokenizer.ts';
 import {
   REDACTION_CATEGORIES,
-  type OcrAdapter,
   type PageCoverage,
   type PageData,
   type PageToken,
@@ -55,34 +55,26 @@ function deduplicateSpans(spans: readonly RedactionSpan[]): RedactionSpan[] {
     return b.confidence - a.confidence;
   });
 
+  // Shared tokens and similar bounding boxes need not cover the same glyphs.
+  const contains = (outer: RedactionSpan, inner: RedactionSpan): boolean => {
+    if (outer.page !== inner.page) return false;
+    const ranges = outer.textRange;
+    if (ranges && inner.textRange) {
+      return inner.textRange.every(r => ranges.some(o =>
+        o.tokenIndex === r.tokenIndex && o.start <= r.start && o.end >= r.end));
+    }
+    if (!outer.tokenIndices.length || !inner.tokenIndices.length) {
+      return !outer.tokenIndices.length && !inner.tokenIndices.length &&
+        outer.category === inner.category && bboxIou(outer.bbox, inner.bbox) >= 0.7;
+    }
+    return !ranges && inner.tokenIndices.every(idx => outer.tokenIndices.includes(idx));
+  };
   const kept: RedactionSpan[] = [];
   for (const cand of sorted) {
-    const dup = kept.some((existing) => {
-      if (existing.page !== cand.page) return false;
-      if (bboxIou(existing.bbox, cand.bbox) >= 0.7) return true;
-      if (cand.tokenIndices.length > 0 && existing.tokenIndices.length > 0) {
-        const existSet = new Set(existing.tokenIndices);
-        const allContained = cand.tokenIndices.every((idx) => existSet.has(idx));
-        if (allContained) return true;
-      }
-      return false;
-    });
-    if (dup) continue;
-    if (cand.tokenIndices.length > 0) {
-      const candSet = new Set(cand.tokenIndices);
-      for (let i = kept.length - 1; i >= 0; i -= 1) {
-        const existing = kept[i];
-        if (
-          existing !== undefined &&
-          existing.page === cand.page &&
-          existing.category === cand.category &&
-          existing.tokenIndices.length > 0 &&
-          existing.tokenIndices.length < cand.tokenIndices.length &&
-          existing.tokenIndices.every((idx) => candSet.has(idx))
-        ) {
-          kept.splice(i, 1);
-        }
-      }
+    if (kept.some(existing => contains(existing, cand))) continue;
+    for (let i = kept.length - 1; i >= 0; i--) {
+      const existing = kept[i]!;
+      if (existing.category === cand.category && contains(cand, existing)) kept.splice(i, 1);
     }
     kept.push(cand);
   }
@@ -128,7 +120,7 @@ function toPublicBoxes(spans: readonly RedactionSpan[], pages: readonly PageData
 async function verifyCandidate(
   candidate: BurnOutput,
   adapters: PipelineAdapters,
-  ocr: OcrAdapter,
+  ocr: OcrEngine,
   pages: readonly PageData[],
   spans: readonly RedactionSpan[],
   redactEin: boolean,
@@ -202,6 +194,7 @@ export async function redactPdf(
   const checkInk = options.checkInk ?? true;
   const shouldVerifyPixels = options.verifyOutputPixels ?? true;
 
+  const engine = adapters.ocrEngine ?? (adapters.ocr && asOcrEngine(adapters.ocr));
   const rawPages = await adapters.pdf.extractPages(sourcePdfBytes);
   const ocrOutcome = await enrichPagesWithOcr(
     sourcePdfBytes,
@@ -209,7 +202,7 @@ export async function redactPdf(
     ocrMode,
     adapters.pdf,
     adapters.canvas,
-    adapters.ocr,
+    engine,
   );
   const pages = ocrOutcome.pages;
   const warnings = [...ocrOutcome.warnings];
@@ -285,7 +278,7 @@ export async function redactPdf(
   let rejectedProtectedCount = prePropClean.rejectedCount + postPropClean.rejectedCount;
   let finalSpans = deduplicateSpans([...prePropClean.accepted, ...postPropClean.accepted]);
 
-  const ocr = shouldVerifyPixels ? adapters.ocr : undefined;
+  const ocr = shouldVerifyPixels ? engine : undefined;
   let burned: BurnOutput | undefined;
   let pixelReburnCount = 0;
   let residualPixelFindings = 0;

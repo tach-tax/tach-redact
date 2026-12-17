@@ -1,5 +1,5 @@
 import TesseractCore from 'tesseract.js-core/tesseract-core-simd-lstm.js';
-import { orchestratePageOcr } from '../core/ocrOrchestrate.ts';
+import { orchestratePageOcr } from '../core/tesseractEngine.ts';
 import {
   parseTesseractTsvWords,
   type TesseractCoreInstance,
@@ -20,7 +20,7 @@ function isTesseractCoreInstance(val: unknown): val is TesseractCoreInstance {
 
 /**
  * In-thread browser/WebWorker Tesseract LSTM OCR adapter using tesseract.js-core WASM directly.
- * Delegates rotation + sparse-pass orchestration to shared `core/ocrOrchestrate.ts`.
+ * Delegates rotation + sparse-pass orchestration to shared `core/tesseractEngine.ts`.
  */
 export class BrowserTesseractOcrAdapter implements OcrAdapter {
   private readonly options: BrowserTesseractOcrOptions;
@@ -118,8 +118,9 @@ export class BrowserTesseractOcrAdapter implements OcrAdapter {
     imageBytes: Uint8Array,
     imageWidth: number,
     imageHeight: number,
+    dpi = 300,
   ): Promise<OcrRecognitionResult> {
-    return orchestratePageOcr(this, imageBytes, imageWidth, imageHeight, 300);
+    return orchestratePageOcr(this, imageBytes, imageWidth, imageHeight, dpi);
   }
 
   public async dispose(): Promise<void> {

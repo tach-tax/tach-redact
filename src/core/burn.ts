@@ -1,3 +1,4 @@
+import { partitionToken, type TextRange } from './textGeometry.ts';
 import {
   PDFDict,
   PDFDocument,
@@ -218,7 +219,7 @@ function clampBoxAwayFromProtected<T extends BBox>(
   }
 
   // Preserves the input coordinate-space brand T (both candidate and protectedBoxes share T).
-  return { x: x1, y: y1, w: Math.max(2, x2 - x1), h: Math.max(2, y2 - y1) } as T;
+  return { x: x1, y: y1, w: Math.max(0, x2 - x1), h: Math.max(0, y2 - y1) } as T;
 }
 
 export function safePaddedBar(
@@ -234,6 +235,8 @@ export function safePaddedBar(
   for (const idx of span.tokenIndices) {
     const tok = pageTokenByIdx.get(idx);
     if (tok === undefined) continue;
+    const range = span.textRange?.find(r => r.tokenIndex === idx);
+    if (range && (range.start !== 0 || range.end !== tok.str.length)) continue;
     if (tok.widgetRect !== undefined) {
       const r = tok.widgetRect;
       const x1 = Math.min(base.x, r.x);
@@ -301,6 +304,28 @@ function computeNeighborBoundsForBar(
     minY,
     maxY,
   };
+}
+
+/** Fractional point edges may round into a neighboring character cell by
+ * less than one pixel. Clip that fringe. A deeper cut makes the fragment
+ * unreliable, especially for a number that must survive in its entirety. */
+function clipFragment(
+  box: RasterBBox, masks: readonly RasterBBox[], scaleX: number, scaleY: number,
+): RasterBBox | undefined {
+  let { x, y } = box;
+  let right = x + box.w;
+  let bottom = y + box.h;
+  for (const bar of masks) {
+    const x2 = bar.x + bar.w;
+    const y2 = bar.y + bar.h;
+    if (x2 <= x || y2 <= y || bar.x >= right || bar.y >= bottom) continue;
+    if ((x2 - x) * scaleX < 1) x = x2;
+    else if ((right - bar.x) * scaleX < 1) right = bar.x;
+    else if ((y2 - y) * scaleY < 1) y = y2;
+    else if ((bottom - bar.y) * scaleY < 1) bottom = bar.y;
+    else return undefined;
+  }
+  return right > x && bottom > y ? asRasterBBox({ x, y, w: right - x, h: bottom - y }) : undefined;
 }
 
 function isTokenInsideCropBox(tok: PageToken, width: number, height: number): boolean {
@@ -448,6 +473,8 @@ export async function burnAndRebuildPdf(
   for (const page of pages) {
     const pageRedactions = redactions.filter((r) => r.page === page.pageIndex);
     const pageProtected = protectedSpans.filter((p) => p.page === page.pageIndex);
+    const boundaries = [...pageRedactions, ...pageProtected].flatMap(s => s.textRange ?? []);
+    const fragments = page.tokens.flatMap(t => partitionToken(t, boundaries));
     const protectedTokenIndexSet = new Set<number>();
     for (const p of pageProtected) {
       for (const idx of p.tokenIndices) protectedTokenIndexSet.add(idx);
@@ -502,16 +529,25 @@ export async function burnAndRebuildPdf(
       const pageTokenByIdx = new Map<number, PageToken>();
       for (const t of page.tokens) pageTokenByIdx.set(t.tokenIndex, t);
 
+      const targets = (s: RedactionSpan | ProtectedSpan, r: TextRange) =>
+        s.textRange?.some(part => part.tokenIndex === r.tokenIndex && part.start < r.end && r.start < part.end)
+          ?? s.tokenIndices.includes(r.tokenIndex);
+      const partial = new Set(fragments.filter(({ token, range }) =>
+        range.start > 0 || range.end < pageTokenByIdx.get(token.tokenIndex)!.str.length).map(f => f.token));
+      const survivingParts = fragments.filter(({ token, range }) =>
+        partial.has(token) && !pageRedactions.some(s => targets(s, range)));
+      const neighbors = survivingParts.map(f => bboxFromToken(f.token));
+      const guards = [...pageProtected.map(p => p.bbox), ...neighbors];
       const initialBars = pageRedactions.map((span) => ({
         span,
-        bar: safePaddedBar(
+        bar: clampBoxAwayFromProtected(safePaddedBar(
           span,
           page.width,
           page.height,
           pageProtected,
           isScannedPage || span.source === 'output_closure' ? OCR_BAR_PAD_PT : BAR_PAD_PT,
           pageTokenByIdx,
-        ),
+        ), span.bbox, neighbors),
       }));
 
       const toRaster = (b: BBox): RasterBBox => unrotateBBoxFromUpright(asUprightBBox(b), pageWidth, pageHeight, rotDeg);
@@ -571,7 +607,7 @@ export async function burnAndRebuildPdf(
           scaleY,
           bounds,
         );
-        return { span, bar: clampBoxAwayFromProtected(snapped, span.bbox, pageProtected.map((p) => p.bbox), 0.5) };
+        return { span, bar: clampBoxAwayFromProtected(snapped, span.bbox, guards) };
       });
 
       for (const { span, bar } of paddedBars) markPlanningExclusions(span, bar);
@@ -579,21 +615,19 @@ export async function burnAndRebuildPdf(
       // Keep 'annot' (/V) tokens detection-only; drop invisible (Tr=3/alpha=0) and image/rect-occluded text tokens
       // unconditionally so hidden text never leaks into the rebuilt PDF text layer or --text-out.
       const visibleTokens: PageToken[] = [];
-      const intentionallyOverriddenProtectedTokens = new Set<number>();
-      for (const { span } of paddedBars) {
-        if (
-          span.category === 'DOB' ||
-          span.category === 'NAME' ||
-          span.category === 'ACCOUNT_NUMBER' ||
-          span.category === 'STREET_ADDRESS' ||
-          span.anchorLabel === 'anchored_ssn'
-        ) {
-          for (const idx of span.tokenIndices) {
-            if (protectedTokenIndexSet.has(idx)) intentionallyOverriddenProtectedTokens.add(idx);
-          }
+      const protectedFragments = new Set<PageToken>();
+      const overridden = new Set<PageToken>();
+      const masked = new Set<PageToken>();
+      for (const { token: tok, range } of fragments) {
+        const protectedFragment = pageProtected.some(p => targets(p, range));
+        const hits = pageRedactions.filter(s => targets(s, range));
+        if (hits.length) masked.add(tok);
+        if (protectedFragment) {
+          protectedFragments.add(tok);
+          if (hits.some(span => span.category === 'DOB' || span.category === 'NAME' ||
+              span.category === 'ACCOUNT_NUMBER' || span.category === 'STREET_ADDRESS' ||
+              span.anchorLabel === 'anchored_ssn')) overridden.add(tok);
         }
-      }
-      for (const tok of page.tokens) {
         if (tok.provenance === 'annot') {
           if (!planningExclusions.has(tok.tokenIndex)) droppedHiddenTokenCount += 1;
           continue;
@@ -613,7 +647,7 @@ export async function burnAndRebuildPdf(
           const py = Math.floor(box.y * scaleY);
           const pw = Math.max(2, Math.ceil(box.w * scaleX));
           const ph = Math.max(2, Math.ceil(box.h * scaleY));
-          const threshold = protectedTokenIndexSet.has(tok.tokenIndex) ? 0.0001 : MIN_VISIBLE_INK_RATIO;
+          const threshold = protectedFragment ? 0.0001 : MIN_VISIBLE_INK_RATIO;
           const isVisible =
             preBurnRuleFreeMask !== undefined && preBurnLuma !== undefined
               ? hasVisibleGlyphInk(
@@ -634,9 +668,9 @@ export async function burnAndRebuildPdf(
             continue;
           }
         }
-        if (protectedTokenIndexSet.has(tok.tokenIndex)) {
+        if (protectedFragment) {
           visibleInputProtectedTokens.push(tok);
-          if (!intentionallyOverriddenProtectedTokens.has(tok.tokenIndex)) {
+          if (!overridden.has(tok)) {
             expectedPreservedProtectedTokens.push(tok);
           }
         }
@@ -644,7 +678,7 @@ export async function burnAndRebuildPdf(
       }
 
       // Draw bars + straddle check in explicit RasterBBox space (compile-time proof against double-unrotation).
-      const rasterProtected: readonly RasterBBox[] = pageProtected.map((p) => toRaster(p.bbox));
+      const rasterProtected: readonly RasterBBox[] = guards.map(toRaster);
       const nonRedactedBoxes = visibleTokens
         .filter((t) => !planningExclusions.has(t.tokenIndex))
         .map((t) => toRaster(bboxFromToken(t)));
@@ -663,9 +697,15 @@ export async function burnAndRebuildPdf(
         const rawSpanBar: RasterBBox = toRaster(entry.span.bbox);
 
         if (preBurnGlyphMask !== undefined && preBurnLuma !== undefined && entry.span.category !== 'BARCODE') {
+          // Ink crossing a shared-token boundary cannot be dismissed as a
+          // neighbor. Try extending up to the guard and fail if still clipped.
+          const siblings = survivingParts.filter(f => entry.span.tokenIndices.includes(f.range.tokenIndex))
+            .map(f => toRaster(bboxFromToken(f.token)));
           const findStraddling = (bar: RasterBBox) =>
             componentsStraddling(preBurnGlyphMask, preBurnLuma.width, preBurnLuma.height, bar, scaleX, scaleY)
-              .filter((compBox) => !isNeighborComponent(compBox));
+              .filter(c => !isNeighborComponent(c) ||
+                (bboxIntersects(c, rawSpanBar, -1 / Math.min(scaleX, scaleY)) &&
+                  siblings.some(b => bboxIntersects(c, b, -1 / Math.min(scaleX, scaleY)))));
           let straddling = findStraddling(targetBar);
           for (let attempt = 0; attempt < 2 && straddling.length > 0; attempt += 1) {
             // Separate genuine clipped glyphs (overlapping the unpadded redacted span bbox) from adjacent
@@ -729,21 +769,23 @@ export async function burnAndRebuildPdf(
       const survivingTokens: PageToken[] = [];
       for (const tok of visibleTokens) {
         const box = toRaster(bboxFromToken(tok));
+        const protectedToken = protectedFragments.has(tok);
         const coverage = maskCoverage(box, painted);
-        const protectedToken = protectedTokenIndexSet.has(tok.tokenIndex);
-        if (protectedToken && !intentionallyOverriddenProtectedTokens.has(tok.tokenIndex) && coverage >= PROTECTED_OCCLUSION) {
+        const visible = partial.has(tok) ? clipFragment(box, painted, scaleX, scaleY) : box;
+        if (protectedToken && !overridden.has(tok) && (!visible || coverage >= PROTECTED_OCCLUSION)) {
           visuallyOccludedProtectedTokens.add(tok);
         }
-        if (targeted.has(tok.tokenIndex) || coverage >= TOKEN_MASK_COVERAGE) continue;
-        // Keep the stronger exclusion for direct intersections with the sensitive
-        // span even when only a small fraction of a long token was targeted.
-        if (pageRedactions.some((span) =>
+        if (masked.has(tok) || !visible || coverage >= TOKEN_MASK_COVERAGE) continue;
+        // Box-only findings still exclude intersecting text. Range-backed
+        // matches are already excluded by identity, even on a shared token.
+        if (pageRedactions.some(span =>
           (!protectedToken || span.category === 'DOB' || span.category === 'ACCOUNT_NUMBER') &&
+          !span.textRange?.some(r => r.tokenIndex === tok.tokenIndex) &&
           bboxIntersects(tok, span.bbox))) continue;
-        const rect = project(box);
+        const rect = project(visible);
         if (!bboxIntersects(rect, { x: 0, y: 0, w: pageWidth, h: pageHeight })) continue;
         survivingTokens.push({
-          ...rect, page: page.pageIndex, tokenIndex: tok.tokenIndex, str: tok.str,
+          ...rect, page: page.pageIndex, tokenIndex: survivingTokens.length, str: tok.str,
           fontSize: tok.fontSize, angleDeg: (tok.angleDeg ?? 0) - rotDeg + skew,
           ...(tok.provenance !== undefined ? { provenance: tok.provenance } : {}),
           ...(tok.invisibleText ? { invisibleText: true } : {}),

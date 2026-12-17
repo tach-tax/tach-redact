@@ -78,8 +78,12 @@ export class NodeCanvasSurface implements CanvasSurface {
     this.ctx.fillRect(0, 0, this.width, this.height);
   }
 
+  public readRgba(): Uint8ClampedArray {
+    return this.ctx.getImageData(0, 0, this.width, this.height).data;
+  }
+
   public readLuma(): LumaImage {
-    const rgba = this.ctx.getImageData(0, 0, this.width, this.height).data;
+    const rgba = this.readRgba();
     return {
       data: rgbaToLuma(rgba, this.width, this.height),
       width: this.width,

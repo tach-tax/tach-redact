@@ -15,7 +15,7 @@ import {
   mergeOcrRegions,
 } from './inkMap.ts';
 import { orchestrateRegionOcr } from './ocrOrchestrate.ts';
-import { sanitizeOcrWords } from './ocrText.ts';
+import { asOcrEngine, pixelImage, type OcrEngine, type OcrResult } from './ocrEngine.ts';
 import { detectPdf417ByStartStopPatterns } from './pdf417Detect.ts';
 import { hasUntrustedChars } from './pdfjsExtract.ts';
 import type {
@@ -25,7 +25,6 @@ import type {
   LumaImage,
   OcrAdapter,
   OcrMode,
-  OcrRecognitionResult,
   OcrWordBox,
   PageCoverage,
   PageData,
@@ -134,35 +133,6 @@ export function shouldRunOcrOnPage(page: PageData, mode: OcrMode): boolean {
   );
 }
 
-function normalizeOcrOutput(
-  raw: readonly OcrWordBox[] | OcrRecognitionResult,
-  fallbackW: number,
-  fallbackH: number,
-): OcrRecognitionResult {
-  if (Array.isArray(raw)) {
-    return {
-      words: sanitizeOcrWords(raw),
-      rotationDeg: 0,
-      uprightWidth: fallbackW,
-      uprightHeight: fallbackH,
-    };
-  }
-  if (
-    typeof raw === 'object' &&
-    raw !== null &&
-    'words' in raw &&
-    Array.isArray(raw.words) &&
-    typeof raw.uprightWidth === 'number' &&
-    typeof raw.uprightHeight === 'number'
-  ) {
-    return {
-      ...raw,
-      words: sanitizeOcrWords(raw.words),
-    };
-  }
-  throw new Error('OCR adapter returned an invalid recognition payload.');
-}
-
 function boxInsideAnyRegion(box: BBox, regions: readonly BBox[], margin = 4): boolean {
   const cx = box.x + box.w * 0.5;
   const cy = box.y + box.h * 0.5;
@@ -243,8 +213,6 @@ function normAlphaNum(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-const OCR_ZIP_PLUS4_RE = /^(\d{5})([-\u2010-\u2014\u2212]\d{4})([,;.]?)$/;
-
 function ocrWordsToPageTokens(
   words: readonly OcrWordBox[],
   pageIndex: number,
@@ -266,45 +234,10 @@ function ocrWordsToPageTokens(
     const fontSize = Math.max(6, height * 0.85);
     const conf = Number.isFinite(w.confidence) ? w.confidence : 0;
 
-    // Split OCR ZIP+4 tokens ("75097-4243") into 5-digit ZIP + "-4243" suffix just like digital
-    // extraction so `detectZipPlus4Suffixes` redacts only the "-NNNN" extension while keeping 5-digit ZIP.
-    const zip4 = OCR_ZIP_PLUS4_RE.exec(trimmed);
-    if (zip4 !== null && zip4[1] !== undefined && zip4[2] !== undefined) {
-      const zip5 = zip4[1];
-      const plus4 = `${zip4[2]}${zip4[3] ?? ''}`;
-      const splitFrac = zip5.length / trimmed.length;
-      const w1 = Math.max(2, width * splitFrac);
-      const w2 = Math.max(2, width - w1);
-      tokens.push({
-        str: zip5,
-        x,
-        y,
-        w: w1,
-        h: height,
-        fontSize,
-        page: pageIndex,
-        tokenIndex: tokens.length,
-        provenance: 'ocr',
-      });
-      tokens.push({
-        str: plus4,
-        x: x + w1,
-        y,
-        w: w2,
-        h: height,
-        fontSize,
-        page: pageIndex,
-        tokenIndex: tokens.length,
-        provenance: 'ocr',
-      });
-      charCount += trimmed.length;
-      confSum += conf;
-      confCount += 1;
-      continue;
-    }
-
     tokens.push({
       str: trimmed,
+      recognitionConfidence: conf,
+      ...(w.angleDeg ? { angleDeg: w.angleDeg } : {}),
       x,
       y,
       w: width,
@@ -328,8 +261,7 @@ function ocrWordsToPageTokens(
  *  - Renders each page at 144 DPI to locate unexplained glyph clusters, 2D barcodes, and handwriting
  *  - Only trusted `'text'` provenance tokens explain ink (`'annot'` and `untrusted` tokens do not)
  *  - Routes unexplained glyph clusters, untrusted tokens, and appearance-bearing widgets to OCR
- *  - Uses region OCR with pixel-hash caching on mostly-digital pages so digital tokens stay intact
- *    and repeated logos are read once; uses full-page rotated OCR on full-page scans / outlined forms
+ *  - Uses region OCR on mostly-digital pages to preserve native tokens and full-page rotated OCR on full-page scans / outlined forms
  *  - Produces an honest per-page `PageCoverage` record for `computeAssurance`
  */
 export async function enrichPagesWithOcr(
@@ -338,7 +270,7 @@ export async function enrichPagesWithOcr(
   ocrMode: OcrMode,
   pdfAdapter: PdfExtractorAdapter,
   canvasAdapter: CanvasAdapter,
-  ocrAdapter: OcrAdapter | undefined,
+  ocrAdapter: OcrAdapter | OcrEngine | undefined,
 ): Promise<{
   readonly pages: PageData[];
   readonly ocrPages: number[];
@@ -349,7 +281,7 @@ export async function enrichPagesWithOcr(
   const ocrPages: number[] = [];
   const imageOnlyUnscannedPages: number[] = [];
   const warnings: string[] = [];
-  const regionHashCache = new Map<string, readonly OcrWordBox[]>();
+  const engine = ocrAdapter && asOcrEngine(ocrAdapter);
 
   for (const page of pages) {
     if (page.hasImageDecodeError === true) {
@@ -438,7 +370,7 @@ export async function enrichPagesWithOcr(
     // are present so compact PDF417 symbols lost at 144 DPI or aliased at a single DPI are caught
     // with zero cost on plain text-only digital pages.
     if (
-      (!needsOcr || ocrAdapter === undefined) &&
+      (!needsOcr || engine === undefined) &&
       pdfBytes.byteLength > 0 &&
       (page.hasRasterImages === true || unexplainedClusterBoxes.length > 0 || barcodeBoxes.length > 0)
     ) {
@@ -498,7 +430,7 @@ export async function enrichPagesWithOcr(
       continue;
     }
 
-    if (ocrAdapter === undefined) {
+    if (engine === undefined) {
       imageOnlyUnscannedPages.push(page.pageIndex);
       warnings.push(
         `Page ${page.pageIndex + 1} requires OCR (${unexplainedClusterBoxes.length} unexplained region(s), ${page.rawCharCount} selectable characters) and no OCR adapter is enabled; manual review required.`,
@@ -550,7 +482,7 @@ export async function enrichPagesWithOcr(
       page.tokens.length === 0 && page.hasOpaqueAnnotations !== true && page.hasVectorOutlinedText !== true;
 
     const { width, height } = rendered.surface;
-    let pngBytes: Uint8Array;
+    let result: OcrResult;
     try {
       // Reuse the 300 DPI OCR render surface AND run a complementary 288 DPI pass on raster/scanned
       // pages so compact PDF417 symbols (0.40-0.55 pt modules or lightly skewed scans) are caught
@@ -595,7 +527,7 @@ export async function enrichPagesWithOcr(
         }
       }
 
-      // Path A: Targeted Region OCR (fast, zero interference with clean digital text tokens, hash-cached logos!)
+      // Path A: Targeted Region OCR on mixed pages
       if (!isFullPageOcr && rendered.surface.cropRegion !== undefined) {
         const sX = rendered.scaleX ?? rendered.scale;
         const sY = rendered.scaleY ?? rendered.scale;
@@ -606,12 +538,12 @@ export async function enrichPagesWithOcr(
         const regionResults =
           activeOcrRegions.length > 0
             ? await orchestrateRegionOcr(
-                ocrAdapter,
+                engine,
                 rendered.surface,
                 sX,
                 sY,
                 activeOcrRegions,
-                regionHashCache,
+                undefined,
                 OCR_RENDER_DPI,
               )
             : [];
@@ -676,20 +608,25 @@ export async function enrichPagesWithOcr(
       }
 
       // Path B: Full-Page OCR (pure scans, rotated scans, full-page vector-outlined PDFs, ocrMode='always')
-      pngBytes = await rendered.surface.toPngBytes();
+      result = await engine.recognize(pixelImage(rendered.surface), OCR_RENDER_DPI, 'fullPage');
     } finally {
       rendered.surface.dispose?.();
     }
-    const rawOcr = await ocrAdapter.recognizePage(pngBytes, width, height);
-    const recognized = normalizeOcrOutput(rawOcr, width, height);
-    const rotDeg: RotationDegrees = recognized.rotationDeg;
+    const rotDeg: RotationDegrees = result.orientation;
+    const swapped = rotDeg === 90 || rotDeg === 270;
+    const uprightPageW = swapped ? rendered.pageHeight : rendered.pageWidth;
+    const uprightPageH = swapped ? rendered.pageWidth : rendered.pageHeight;
+    const scaleX = uprightPageW / (swapped ? height : width);
+    const scaleY = uprightPageH / (swapped ? width : height);
+    const words = result.runs.map(w => {
+      const b = rotateBBoxToUpright(asRasterBBox({
+        x: w.x0, y: w.y0, w: w.x1 - w.x0, h: w.y1 - w.y0,
+      }), width, height, rotDeg);
+      return { ...w, x0: b.x, y0: b.y, x1: b.x + b.w, y1: b.y + b.h,
+        angleDeg: (w.angleDeg ?? -rotDeg) + rotDeg };
+    });
 
-    const uprightPageW = rotDeg === 90 || rotDeg === 270 ? rendered.pageHeight : rendered.pageWidth;
-    const uprightPageH = rotDeg === 90 || rotDeg === 270 ? rendered.pageWidth : rendered.pageHeight;
-    const scaleX = recognized.uprightWidth > 0 ? uprightPageW / recognized.uprightWidth : 1 / Math.max(rendered.scale, 1);
-    const scaleY = recognized.uprightHeight > 0 ? uprightPageH / recognized.uprightHeight : 1 / Math.max(rendered.scale, 1);
-
-    const convertedRaw = ocrWordsToPageTokens(recognized.words, page.pageIndex, scaleX, scaleY);
+    const convertedRaw = ocrWordsToPageTokens(words, page.pageIndex, scaleX, scaleY);
 
     // Map all raster-space ink regions once into upright coordinates before comparing against OCR tokens or storing on PageData.
     const toUpright = (b: RasterBBox) => rotateBBoxToUpright(b, rendered.pageWidth, rendered.pageHeight, rotDeg);
@@ -704,7 +641,7 @@ export async function enrichPagesWithOcr(
     const filteredBarcodes: typeof uprightBarcodes = [];
     let suppressedBarcodeCount = 0;
     for (const bb of uprightBarcodes) {
-      const highConfProseWords = recognized.words.filter((w) => {
+      const highConfProseWords = words.filter((w) => {
         const trimmed = w.text.trim();
         if (trimmed.length < 3 || w.confidence < 82) return false;
         const alnum = trimmed.replace(/[^A-Za-z0-9]/g, '');
@@ -739,7 +676,7 @@ export async function enrichPagesWithOcr(
     };
     const cleanedWords =
       filteredBarcodes.length > 0
-        ? recognized.words.filter(
+        ? words.filter(
             (w) =>
               !isInsideKeptBarcode(
                 w.x0 * scaleX,
@@ -748,9 +685,9 @@ export async function enrichPagesWithOcr(
                 Math.max(1, (w.y1 - w.y0) * scaleY),
               ),
           )
-        : recognized.words;
+        : words;
     const converted =
-      cleanedWords.length === recognized.words.length
+      cleanedWords.length === words.length
         ? convertedRaw
         : ocrWordsToPageTokens(cleanedWords, page.pageIndex, scaleX, scaleY);
 
@@ -776,7 +713,7 @@ export async function enrichPagesWithOcr(
         );
       } else {
         warnings.push(
-          `Page ${page.pageIndex + 1} OCR produced ${recognized.words.length} word(s) (mean confidence ${converted.meanConf.toFixed(0)}%); manual review required.`,
+          `Page ${page.pageIndex + 1} OCR produced ${words.length} word(s) (mean confidence ${converted.meanConf.toFixed(0)}%); manual review required.`,
         );
       }
     }

@@ -1,3 +1,4 @@
+import { selection, wholeToken } from './textGeometry.ts';
 import {
   CONFIRMED_NER_FINANCIAL_INSTITUTION_PHRASES,
   GOV_AND_TAX_AGENCY_PHRASES,
@@ -5,7 +6,7 @@ import {
   hasLegalEntitySuffix,
   isAmbiguousBrandPhrase,
 } from './financialBrands.ts';
-import { bboxFromToken, bboxIntersects, bboxOverlapArea, bboxUnion, detectTabularLineIndices, groupTokensIntoLines } from './geometry.ts';
+import { bboxIntersects, bboxOverlapArea, detectTabularLineIndices, groupTokensIntoLines } from './geometry.ts';
 import type { PageData, PageToken, ProtectedKind, ProtectedSpan, ProtectionTier, RedactionSpan } from './types.ts';
 
 const US_STATE_CODES = new Set<string>([
@@ -250,14 +251,8 @@ function addProtectedSpan(
   label: string,
 ): void {
   if (tokens.length === 0) return;
-  out.push({
-    page,
-    kind,
-    tier,
-    bbox: bboxUnion(tokens.map(bboxFromToken)),
-    tokenIndices: tokens.map((t) => t.tokenIndex),
-    label,
-  });
+  const { bbox, tokenIndices, textRange } = selection({ tokens }, tokens.map(wholeToken));
+  out.push({ page, kind, tier, bbox, tokenIndices, textRange, label });
 }
 
 function getLocalSegmentAround(lineTokens: readonly PageToken[], idx: number): {
@@ -621,6 +616,14 @@ export function detectProtectedSpans(page: PageData): ProtectedSpan[] {
     for (let i = 0; i < line.tokens.length; i += 1) {
       const tok = line.tokens[i];
       if (tok === undefined) continue;
+      if (!DOLLAR_RE.test(tok.str)) {
+        for (const m of tok.str.matchAll(/\(?[-+]?\$\d+(?:,\d{3})*(?:\.\d+)?\)?/g)) {
+          const { bbox, textRange, tokenIndices, value } = selection(page, [{
+            tokenIndex: tok.tokenIndex, start: m.index, end: m.index + m[0].length,
+          }]);
+          spans.push({ page: page.pageIndex, kind: 'DOLLAR', tier: 'HARD', bbox, tokenIndices, textRange, label: value });
+        }
+      }
       const classified = classifySingleTokenProtection(tok, i, lineLower, isTabular, line.tokens);
       if (classified !== null) {
         addProtectedSpan(spans, page.pageIndex, classified.kind, classified.tier, [tok], tok.str);
@@ -709,7 +712,7 @@ function isProtectedFromCandidate(candidate: RedactionSpan, prot: ProtectedSpan)
 /**
  * Two-tier Zero-Corruption Filter:
  *  - `CONTEXTUAL` protections never veto `spatial`, `manual`, or `acroform` spans.
- *  - `HARD` protections veto ONLY on token identity, NEVER on box-only overlap (adjacent boxes
+ *  - `HARD` protections veto ONLY on shared text, NEVER on box-only overlap (adjacent boxes
  *    are accepted so `safePaddedBar` clamps padding; hard base-box overlaps increment `rejectedCount`
  *    so `computeAssurance` records `IDENTIFIER_REJECTED_BY_PROTECTION` -> `review`).
  *  - Bare-ZIP drop after trimming applies ONLY when the bare-ZIP run immediately followed a
@@ -746,7 +749,11 @@ export function enforceZeroCorruption(
     const hardActiveProt: ProtectedSpan[] = [];
 
     for (const p of activeProt) {
+      const protectedRanges = p.textRange;
       for (const idx of p.tokenIndices) {
+        if (cand.textRange && protectedRanges && !cand.textRange.some(c =>
+          c.tokenIndex === idx && protectedRanges.some(r =>
+            r.tokenIndex === idx && c.start < r.end && r.start < c.end))) continue;
         blockedTokenSet.add(idx);
         if (p.kind === 'US_STATE') protectedStateTokenSet.add(idx);
       }
@@ -754,6 +761,9 @@ export function enforceZeroCorruption(
     }
 
     const overlapsProtectedToken = cand.tokenIndices.some((idx) => blockedTokenSet.has(idx));
+
+    const subset = (tokens: readonly PageToken[]) => selection({ tokens },
+      tokens.map(t => cand.textRange?.find(r => r.tokenIndex === t.tokenIndex) ?? wholeToken(t)));
 
     const emitByVisualLineIfOverlapsProt = (
       span: RedactionSpan,
@@ -766,9 +776,7 @@ export function enforceZeroCorruption(
           return visualLines.map((vl, li) => ({
             ...span,
             id: `${idSuffixBase}_l${li}`,
-            bbox: bboxUnion(vl.tokens.map(bboxFromToken)),
-            tokenIndices: vl.tokens.map((t) => t.tokenIndex),
-            value: vl.tokens.map((t) => t.str).join(' ').trim(),
+            ...subset(vl.tokens),
           }));
         }
       }
@@ -800,7 +808,7 @@ export function enforceZeroCorruption(
       const splitSpans = emitByVisualLineIfOverlapsProt(cand, candTokens, cand.id);
       // For token-backed candidates whose tokens are distinct from protected tokens, box-only proximity
       // never suppresses a real identifier (bar padding clamps in burn.ts); record review if base boxes touch.
-      if (splitSpans.some((s) => hardActiveProt.some((p) => bboxIntersects(s.bbox, p.bbox, 0)))) unverified += 1;
+      if (splitSpans.some((s) => hardActiveProt.some((p) => bboxIntersects(s.bbox, p.bbox, -1e-8)))) unverified += 1;
       else burned += 1;
       for (const s of splitSpans) accepted.push(s);
       continue;
@@ -831,14 +839,12 @@ export function enforceZeroCorruption(
 
       let emitted = 0;
       for (const r of runs) {
-        const runVal = r.tokens.map((t) => t.str).join(' ').trim();
-        if (cand.category === 'STREET_ADDRESS' && r.precededByState && BARE_ZIP_RE.test(runVal)) continue;
+        const part = subset(r.tokens);
+        if (cand.category === 'STREET_ADDRESS' && r.precededByState && BARE_ZIP_RE.test(part.value)) continue;
         const baseSpan: RedactionSpan = {
           ...cand,
           id: runs.length === 1 ? cand.id : `${cand.id}_s${emitted}`,
-          bbox: bboxUnion(r.tokens.map(bboxFromToken)),
-          tokenIndices: r.tokens.map((t) => t.tokenIndex),
-          value: runVal,
+          ...part,
         };
         for (const s of emitByVisualLineIfOverlapsProt(baseSpan, r.tokens, baseSpan.id)) {
           accepted.push(s);

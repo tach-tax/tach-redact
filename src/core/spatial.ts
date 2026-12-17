@@ -1,3 +1,4 @@
+import { intersectRanges, selection, wholeToken } from './textGeometry.ts';
 import {
   bboxFromToken,
   bboxUnion,
@@ -998,21 +999,30 @@ function addSpatialSpan(
   tokens: readonly PageToken[],
   confidence: number,
   anchorLabel: string,
+  match?: RegExpExecArray,
 ): void {
   if (tokens.length === 0) return;
-  const id = `spa_p${page}_${counter.n}`;
-  counter.n += 1;
-  out.push({
-    id,
-    page,
-    category,
-    bbox: bboxUnion(tokens.map(bboxFromToken)),
-    confidence,
-    source: 'spatial',
-    tokenIndices: tokens.map((t) => t.tokenIndex),
-    anchorLabel,
-    value: tokens.map((t) => t.str).join(' '),
+  const normalized = normalizeForPatternDetection(tokens.map(t => t.str).join(' '));
+  const tin = category === 'SSN' || category === 'EIN';
+  const matches = tin
+    ? [...normalized.matchAll(/\b(?:\d{3}[-.\s]\d{2}[-.\s]\d{4}|\d{2}-\d{7}|\d{9}|X{3}[-.\s]?X{2}[-.\s]?\d{4})\b/gi)]
+    : match ? [match] : [];
+  let offset = 0;
+  const offsets = tokens.map(t => {
+    const start = offset;
+    offset += t.str.length + 1;
+    return { tokenIndex: t.tokenIndex, start, end: offset - 1 };
   });
+  const groups = matches.length
+    ? matches.map(m => intersectRanges(offsets, m.index, m.index + m[0].length))
+    : [tokens.map(wholeToken)];
+  for (const ranges of groups) {
+    out.push({
+      id: `spa_p${page}_${counter.n++}`,
+      page, category, confidence, source: 'spatial', anchorLabel,
+      ...selection({ tokens }, ranges),
+    });
+  }
 }
 
 function pickOcrNameTokens(tokens: readonly PageToken[]): PageToken[] {
@@ -1310,12 +1320,9 @@ function resolveAnchorValue(
         : findSegmentsBelow(anchor, allSegments, rule.multiRowColumn === true ? 12 : 1, false);
     let matchedAny = false;
     for (const c of candidates) {
-      if (
-        /\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4}/i.test(
-          c.text,
-        )
-      ) {
-        addSpatialSpan(out, counter, anchor.page, 'DOB', c.tokens, 0.95, rule.id);
+      const date = /\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4}/i.exec(c.text);
+      if (date) {
+        addSpatialSpan(out, counter, anchor.page, 'DOB', c.tokens, 0.95, rule.id, date);
         matchedAny = true;
         if (rule.multiRowColumn !== true) return;
       } else if (matchedAny) {

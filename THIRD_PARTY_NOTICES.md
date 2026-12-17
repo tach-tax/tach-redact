@@ -7,6 +7,7 @@
 | Component | Version | License | Upstream |
 | --- | --- | --- | --- |
 | `pdfjs-dist` (Mozilla PDF.js) | 6.3.289 | Apache-2.0 | https://github.com/mozilla/pdf.js |
+| `@pdf-lib/upng` | 1.0.1 | MIT | https://github.com/Hopding/upng |
 | `pdf-lib` | 1.17.1 | MIT | https://github.com/Hopding/pdf-lib |
 | `onnxruntime-web` | 1.31.1 | MIT | https://github.com/microsoft/onnxruntime |
 | `tesseract.js-core` (Tesseract OCR WASM) | 7.0.0 | Apache-2.0 | https://github.com/naptha/tesseract.js-core |
@@ -18,7 +19,6 @@
 | Component | Version | License |
 | --- | --- | --- |
 | `@pdf-lib/standard-fonts` | 1.0.0 | MIT |
-| `@pdf-lib/upng` | 1.0.1 | MIT |
 | `@protobufjs/aspromise` | 1.1.2 | BSD-3-Clause |
 | `@protobufjs/base64` | 1.1.2 | BSD-3-Clause |
 | `@protobufjs/codegen` | 2.0.5 | BSD-3-Clause |

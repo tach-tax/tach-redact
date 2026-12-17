@@ -1,0 +1,248 @@
+import { degrees, PDFDocument, StandardFonts } from 'pdf-lib';
+import { describe, expect, it } from 'vitest';
+import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
+import { NodePdfJsAdapter } from '../src/cli/pdfjsAdapter.ts';
+import {
+  UnigramTokenizer,
+  burnAndRebuildPdf,
+  detectNerSpans,
+  detectPatternSpans,
+  detectProtectedSpans,
+  detectSpatialSpans,
+  locateRange,
+  propagateDocumentWide,
+  redactPdf,
+} from '../src/core/index.ts';
+import type { OnnxNerAdapter, PageData, PageToken } from '../src/core/types.ts';
+
+const pdf = new NodePdfJsAdapter();
+const canvas = await NodeCanvasAdapter.create();
+const ner: OnnxNerAdapter = {
+  tokenizerJson: JSON.stringify({ model: { vocab: [] } }),
+  async run({ seqLen }) {
+    return { seqLen, numLabels: 1, logits: new Float32Array(seqLen) };
+  },
+};
+const ocr = { recognizePage: async () => [
+  { text: 'Summary', confidence: 99, x0: 40, y0: 30, x1: 160, y1: 60 },
+] };
+
+describe('Adjacent identifiers and amounts', () => {
+  it('burns just the SSN and preserves the dollar amount in pixels, PDF, TXT and audited tokens', async () => {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Courier);
+    const page = doc.addPage([288, 180]);
+    page.drawText('Summary of earnings', { x: 20, y: 150, font, size: 10 });
+    page.drawText('SSN:000-00-1234$85,000', { x: 20, y: 110, font, size: 10 });
+    const bytes = await doc.save();
+    const result = await redactPdf(bytes, { pdf, canvas, ner, ocr }, { ocrMode: 'never' });
+    expect(result.report.assurance.level, JSON.stringify(result.report.assurance)).toBe('verified');
+    expect(result.report.selfAudit.protectedTokensPreserved).toBe(1);
+    const extracted = (await pdf.extractPages(result.pdfBytes))[0]!;
+    const tokens = result.audited!.pages[0]!.tokens;
+    expect(new Set(tokens.map(t => t.id)).size).toBe(tokens.length);
+    for (const text of [result.redactedText, extracted.tokens.map(t => t.str).join(' '), tokens.map(t => t.text).join(' ')]) {
+      expect(text).toContain('$85,000');
+      expect(text).toContain('SSN:');
+      expect(text.replace('$85,000', '')).not.toMatch(/\d/);
+    }
+    // Courier at 10pt has a 6pt advance. Compare every column to the original ink.
+    async function pixels(input: Uint8Array) {
+      const { surface } = await pdf.renderPageToSurface(input, 0, 300, 4096, canvas);
+      try {
+        return surface.readLuma!();
+      } finally {
+        surface.dispose?.();
+      }
+    }
+    const before = await pixels(bytes);
+    const after = await pixels(result.pdfBytes);
+    for (let y = 263; y < 291; y++) {
+      const row = y * after.width;
+      expect(after.data.slice(row + 184, row + 458).every(p => p < 60)).toBe(true);
+      for (let x = 459; x < 633; x++) {
+        expect(Math.abs(after.data[row + x]! - before.data[row + x]!), String([x, y])).toBeLessThan(100);
+      }
+    }
+  });
+});
+
+function fixture(...words: string[]): PageData {
+  let x = 10;
+  const tokens: PageToken[] = words.map((str, tokenIndex) => {
+    const token = { page: 0, tokenIndex, str, x, y: 20, w: str.length * 10, h: 10, fontSize: 10 };
+    x += token.w + 5;
+    return token;
+  });
+  return { pageIndex: 0, width: 500, height: 200, tokens, rawCharCount: 60, isImageOnly: false, ocrUsed: false };
+}
+
+describe('locateRange', () => {
+  it.each([
+    [0, 20, 20, 20, 10],
+    [90, 10, 30, 10, 20],
+    [180, 40, 20, 20, 10],
+    [270, 10, 50, 10, 20],
+  ])('follows reading direction at %i degrees', (angleDeg, x, y, w, h) => {
+    const base = fixture('ABCDEF').tokens[0]!;
+    const token = { ...base, angleDeg, ...(angleDeg % 180 ? { w: 10, h: 60 } : {}) };
+    const result = locateRange({ tokens: [token] }, { tokenIndex: 0, start: 1, end: 3 });
+    expect(result.value).toBe('BC');
+    expect(result.bbox.x).toBeCloseTo(x);
+    expect(result.bbox.y).toBeCloseTo(y);
+    expect(result.bbox.w).toBeCloseTo(w);
+    expect(result.bbox.h).toBeCloseTo(h);
+  });
+
+  it('expands partial UTF-16 offsets to grapheme boundaries and honors aligned glyph boxes', () => {
+    const token = { ...fixture('A😀e\u0301B').tokens[0]!, w: 40, recognitionConfidence: 99 };
+    const range = { tokenIndex: 0, start: 2, end: 4 };
+    expect(locateRange({ tokens: [token] }, range)).toMatchObject({
+      bbox: { x: 20, y: 20, w: 20, h: 10 }, value: '😀e\u0301', quality: 'estimated',
+      textRange: [{ tokenIndex: 0, start: 1, end: 5 }],
+    });
+    const bbox = { x: 14.25, y: 20, w: 31.5, h: 9 };
+    const characters = [{ start: 1, end: 5, bbox, uncertaintyPt: 0.75 }];
+    expect(locateRange({ tokens: [{ ...token, characters }] }, range)).toMatchObject({
+      bbox, quality: 'aligned', uncertaintyPt: 0.75,
+    });
+    expect(() => locateRange({ tokens: [token] }, { ...range, end: 7 })).toThrow(RangeError);
+  });
+
+  it('keeps offsets on both ends of a multi-token match', () => {
+    const page = fixture('SSN:000', '00', '1234$85,000');
+    const span = detectPatternSpans(page, { redactEin: false })[0]!;
+    expect(span.textRange).toEqual([
+      { tokenIndex: 0, start: 4, end: 7 },
+      { tokenIndex: 1, start: 0, end: 2 },
+      { tokenIndex: 2, start: 0, end: 4 },
+    ]);
+    expect(locateRange(page, span.textRange!).value).toBe('000 00 1234');
+    expect(detectProtectedSpans(page).find(p => p.kind === 'DOLLAR')?.bbox.x).toBeCloseTo(150);
+  });
+
+  it('selects only the ZIP+4 suffix, including when it shares a token with the ZIP', () => {
+    const page = fixture('Denver,', 'CO', '80301-4455');
+    const span = detectPatternSpans(page, { redactEin: false }).find(s => s.anchorLabel === 'zip_plus4_suffix');
+    expect(span).toMatchObject({ textRange: [{ tokenIndex: 2, start: 5, end: 10 }], value: '-4455',
+      bbox: { x: 160, y: 20, w: 50, h: 10 } });
+  });
+
+  it('propagates a repeated identifier inside another token without selecting the amount', () => {
+    const source = fixture('SSN:000-00-1234$85,000');
+    const page = fixture('ID:000-00-1234/000-00-1234$12.34');
+    const seed = detectPatternSpans(source, { redactEin: false });
+    const found = propagateDocumentWide([{ ...page, pageIndex: 1 }], seed);
+    expect(found[0]).toMatchObject({ textRange: [{ tokenIndex: 0, start: 3, end: 14 }], value: '000-00-1234' });
+    expect(found[1]).toMatchObject({ textRange: [{ tokenIndex: 0, start: 15, end: 26 }], value: '000-00-1234' });
+  });
+});
+
+it('uses native glyph advances when label and digits have different widths', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  doc.addPage([288, 180]).drawText('SSN:000-00-1234$85,000', { x: 20, y: 110, font, size: 10 });
+  const page = (await pdf.extractPages(await doc.save()))[0]!;
+  const [ssn] = detectPatternSpans(page, { redactEin: false });
+  expect(ssn!.bbox.x).toBeCloseTo(20 + font.widthOfTextAtSize('SSN:', 10));
+  expect(ssn!.bbox.w).toBeCloseTo(font.widthOfTextAtSize('000-00-1234', 10));
+});
+
+it('preserves two distinct SSN matches within one token through deduplication and burn', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Courier);
+  const page = doc.addPage([288, 180]);
+  page.drawText('Summary of earnings', { x: 20, y: 150, font, size: 10 });
+  page.drawText('000-00-1234/000-00-5678$85,000', { x: 20, y: 110, font, size: 10 });
+  const result = await redactPdf(await doc.save(), { pdf, canvas, ner, ocr }, { ocrMode: 'never' });
+  expect(result.report.countsByCategory.SSN).toBe(2);
+  expect(result.redactedText).toContain('$85,000');
+  expect(result.redactedText).not.toMatch(/1234|5678/);
+});
+
+it('keeps a spatial SSN anchor from swallowing a label or neighboring amount', () => {
+  const page = fixture("Employee's", 'SSN:', '000-00-1234$85,000');
+  const span = detectSpatialSpans(page, { redactEin: false }).find(s => s.category === 'SSN');
+  expect(span).toMatchObject({ value: '000-00-1234', textRange: [{ tokenIndex: 2, start: 0, end: 11 }] });
+});
+
+it('uses the tokenizer entity offsets for NER across partially matched words', async () => {
+  const page = fixture('Label:Jane', 'Doe$85,000');
+  const tokenizerJson = JSON.stringify({ model: { vocab: [
+    ['<s>', 0], ['▁Label:', 0], ['</s>', 0], ['<unk>', 0], ['Jane', 0], ['▁Doe', 0], ['$85,000', 0],
+  ] } });
+  const adapter: OnnxNerAdapter = {
+    tokenizerJson,
+    async run({ seqLen, inputIds }) {
+      const logits = new Float32Array(seqLen * 5);
+      inputIds.forEach((id, i) => { logits[i * 5 + (id === 4n ? 1 : id === 5n ? 2 : 0)] = 10; });
+      return { logits, seqLen, numLabels: 5 };
+    },
+  };
+  const spans = await detectNerSpans(page, adapter, new UnigramTokenizer(tokenizerJson));
+  expect(spans[0]).toMatchObject({ value: 'Jane Doe', textRange: [
+    { tokenIndex: 0, start: 6, end: 10 }, { tokenIndex: 1, start: 0, end: 3 },
+  ] });
+});
+
+it('clips surviving geometry to final pixel edges and withholds an amount if another bar covers a digit', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Courier);
+  doc.addPage([288, 180]).drawText('SSN:000-00-1234$85,000', { x: 20, y: 110, font, size: 10 });
+  const bytes = await doc.save();
+  const pages = await pdf.extractPages(bytes);
+  const source = pages[0]!;
+  const spans = detectPatternSpans(source, { redactEin: false });
+  const protectedSpans = detectProtectedSpans(source);
+  const burned = await burnAndRebuildPdf(bytes, pages, spans, protectedSpans, pdf, canvas, true);
+  const bar = burned.burnedBarsByPage.get(0)![0]!;
+  const amount = burned.survivingPages[0]!.tokens.find(t => t.text === '$85,000')!;
+  expect(amount.rect.x).toBeGreaterThanOrEqual(bar.x + bar.w - 1e-8);
+  const additional = await burnAndRebuildPdf(bytes, pages, [...spans, {
+    id: 'box', page: 0, source: 'manual', category: 'NAME', tokenIndices: [], confidence: 1,
+    bbox: { x: 118, y: 62, w: 3, h: 9 },
+  }], protectedSpans, pdf, canvas, true);
+  expect(additional.redactedText).not.toContain('$85,000');
+  expect(additional.visuallyOccludedProtectedCount).toBe(1);
+});
+
+it('does not verify a connected glyph that straddles the sensitive and protected ranges', async () => {
+  const page = fixture('SSN:000-00-1234$85,000');
+  const surface = canvas.createSurface(500, 200);
+  surface.ctx.fillStyle = 'black';
+  surface.ctx.fillRect(155, 20, 10, 9);
+  const burned = await burnAndRebuildPdf(new Uint8Array(), [page],
+    detectPatternSpans(page, { redactEin: false }), detectProtectedSpans(page), {
+      async extractPages() { return [page]; },
+      async renderPageToSurface() { return { surface, scale: 1, pageWidth: 500, pageHeight: 200 }; },
+    }, canvas, false);
+  expect(burned.barStraddleClean).toBe(false);
+});
+
+it.each([90, 180, 270])('keeps a tight amount and ZIP prefix after a %i degree PDF rotation', async angle => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Courier);
+  const page = doc.addPage([288, 180]);
+  page.drawText('SSN:000-00-1234$85,000', { x: 20, y: 110, font, size: 10 });
+  page.drawText('Denver, CO 80301-4455', { x: 20, y: 70, font, size: 10 });
+  page.setRotation(degrees(angle));
+  const bytes = await doc.save();
+  const result = await redactPdf(bytes, { pdf, canvas, ner, ocr }, { ocrMode: 'never' });
+  expect(result.report.assurance.level, JSON.stringify(result.report.selfAudit)).toBe('verified');
+  const output = (await pdf.extractPages(result.pdfBytes))[0]!;
+  for (const text of [result.redactedText, output.tokens.map(t => t.str).join(' '),
+    result.audited!.pages[0]!.tokens.map(t => t.text).join(' ')]) {
+    expect(text).toContain('$85,000');
+    expect(text).toContain('80301');
+    expect(text).not.toMatch(/4455|1234/);
+  }
+});
+
+it('places an estimated OCR suffix after the fifth digit on a skewed proportional-font scan', () => {
+  const page = fixture('CO', '80301-4455');
+  const zip = { ...page.tokens[1]!, x: 129.6, w: 52.56, provenance: 'ocr' as const };
+  const result = locateRange({ tokens: [zip] }, { tokenIndex: 1, start: 5, end: 10 });
+  // The fifth digit reaches the right edge of pixel 434 on the 200 dpi scan.
+  expect(Math.floor(result.bbox.x * 200 / 72)).toBe(435);
+  expect(result.quality).toBe('estimated');
+});

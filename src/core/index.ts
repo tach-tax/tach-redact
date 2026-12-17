@@ -1,3 +1,7 @@
+export { TesseractOcrEngine, fromLegacyOcrAdapter } from './tesseractEngine.ts';
+export type { OcrEngine, OcrResult, OcrRun, OcrScope, PixelImage } from './ocrEngine.ts';
+export { locateRange, type LocatedRange, type TextRange } from './textGeometry.ts';
+export type { CharacterSpan } from './types.ts';
 export type { AuditedDocument, SurvivingPage, SurvivingToken } from './document.ts';
 export {
   FORM_FLOORS,

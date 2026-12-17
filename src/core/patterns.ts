@@ -1,4 +1,5 @@
-import { bboxFromToken, bboxUnion, groupTokensIntoLines, readingGapBetweenTokens, type TextLine } from './geometry.ts';
+import { intersectRanges, selection } from './textGeometry.ts';
+import { bboxFromToken, groupTokensIntoLines, readingGapBetweenTokens, type TextLine } from './geometry.ts';
 import { compactDigitRuns, confusableDigitView } from './ocrText.ts';
 import type { PageData, PageToken, RedactionCategory, RedactionSpan } from './types.ts';
 
@@ -85,16 +86,10 @@ export function isValidIban(raw: string): boolean {
 }
 
 function tokensForCharRange(line: TextLine, start: number, end: number): PageToken[] {
-  const tokenByIndex = new Map<number, PageToken>();
-  for (const t of line.tokens) tokenByIndex.set(t.tokenIndex, t);
-  const matched: PageToken[] = [];
-  for (const range of line.tokenCharRanges) {
-    if (range.end > start && range.start < end) {
-      const tok = tokenByIndex.get(range.tokenIndex);
-      if (tok !== undefined) matched.push(tok);
-    }
-  }
-  return matched;
+  return line.tokens.filter((_, i) => {
+    const range = line.tokenCharRanges[i]!;
+    return range.end > start && range.start < end;
+  });
 }
 
 function tokensInSameSegment(toks: readonly PageToken[]): boolean {
@@ -115,38 +110,14 @@ function pushMatch(
   end: number,
   category: RedactionCategory,
   confidence: number,
-  value: string,
   anchorLabel?: string,
 ): void {
-  const toks = tokensForCharRange(line, start, end);
-  if (toks.length === 0) return;
-  pushTokensMatch(out, counter, line.page, toks, category, confidence, value, 'pattern', anchorLabel);
-}
-
-function pushTokensMatch(
-  out: RedactionSpan[],
-  counter: { n: number },
-  page: number,
-  toks: readonly PageToken[],
-  category: RedactionCategory,
-  confidence: number,
-  value: string,
-  source: RedactionSpan['source'] = 'pattern',
-  anchorLabel?: string,
-): void {
-  if (toks.length === 0) return;
-  const id = `pat_p${page}_${counter.n}`;
-  counter.n += 1;
+  const ranges = intersectRanges(line.tokenCharRanges, start, end);
+  if (!ranges.length) return;
   out.push({
-    id,
-    page,
-    category,
-    bbox: bboxUnion(toks.map(bboxFromToken)),
-    confidence,
-    source,
-    tokenIndices: toks.map((t) => t.tokenIndex),
+    id: `pat_p${line.page}_${counter.n++}`, page: line.page, category, confidence, source: 'pattern',
+    ...selection(line, ranges),
     ...(anchorLabel !== undefined ? { anchorLabel } : {}),
-    value,
   });
 }
 
@@ -249,8 +220,7 @@ function detectSsnAndEinOnLine(
       const isItin = isItinParts(area, group);
       const isSynthetic = area === '000' || area === '666' || area.startsWith('9');
       const conf = isItin ? 0.96 : isSynthetic ? 0.92 : 0.98;
-      const rawVal = rawText.slice(idx, idx + full.length);
-      pushTokensMatch(out, counter, line.page, toks, isItin ? 'ITIN' : 'SSN', conf, rawVal);
+      pushMatch(out, counter, line, idx, idx + full.length, isItin ? 'ITIN' : 'SSN', conf);
     }
   };
   scanSsnText(normText);
@@ -268,8 +238,7 @@ function detectSsnAndEinOnLine(
     // Require 9-character SSN length (or 8-11 for XXXXXXX1234 -> 7 X's + 4 digits = 11) with >= 5 mask chars and 1..4 digits
     if (maskCount < 5 || digitCount < 1 || digitCount > 4) continue;
     if (compact.length !== 9 && !(maskCount >= 5 && maskCount <= 8 && digitCount === 4)) continue;
-    const rawVal = rawText.slice(idx, idx + full.length);
-    pushMatch(out, counter, line, idx, idx + full.length, 'SSN', 0.95, rawVal);
+    pushMatch(out, counter, line, idx, idx + full.length, 'SSN', 0.95);
   }
 
   // Last-4 anchored SSN: "SSN ending in 1234"
@@ -277,7 +246,7 @@ function detectSsnAndEinOnLine(
     const full = m[0];
     const val = m[1] ?? '';
     const start = (m.index ?? 0) + full.lastIndexOf(val);
-    pushMatch(out, counter, line, start, start + val.length, 'SSN', 0.95, rawText.slice(start, start + val.length), 'anchored_ssn');
+    pushMatch(out, counter, line, start, start + val.length, 'SSN', 0.95, 'anchored_ssn');
   }
 
   // Recipient TIN in EIN format (2-7) is always redacted as SSN regardless of redactEin
@@ -285,7 +254,7 @@ function detectSsnAndEinOnLine(
     const full = m[0];
     const val = m[1] ?? '';
     const start = (m.index ?? 0) + full.lastIndexOf(val);
-    pushMatch(out, counter, line, start, start + val.length, 'SSN', 0.96, rawText.slice(start, start + val.length), 'anchored_ssn');
+    pushMatch(out, counter, line, start, start + val.length, 'SSN', 0.96, 'anchored_ssn');
   }
 
   const anchoredScanSrc = page.ocrUsed ? confusableText : normText;
@@ -299,17 +268,7 @@ function detectSsnAndEinOnLine(
     const start = (m.index ?? 0) + full.lastIndexOf(val);
     const toks = tokensForCharRange(line, start, start + val.length);
     if (!tokensInSameSegment(toks)) continue;
-    pushTokensMatch(
-      out,
-      counter,
-      line.page,
-      toks,
-      'SSN',
-      page.ocrUsed ? 0.94 : 0.95,
-      rawText.slice(start, start + val.length),
-      'pattern',
-      'anchored_ssn',
-    );
+    pushMatch(out, counter, line, start, start + val.length, 'SSN', page.ocrUsed ? 0.94 : 0.95, 'anchored_ssn');
   }
 
   // Comb-split / hyphen-split digit runs ("000-00- 1234" or "0 0 0 0 0 1 2 3 4" under SSN label)
@@ -328,17 +287,9 @@ function detectSsnAndEinOnLine(
     if (!isSingleDigitComb && !tokensInSameSegment(run.tokens)) continue;
     if (!hasValid324HyphenShape && run.tokens.length < 5 && !ssnAnchored) continue;
     const isItin = isItinParts(run.digits.slice(0, 3), run.digits.slice(3, 5));
-    pushTokensMatch(
-      out,
-      counter,
-      line.page,
-      run.tokens,
-      isItin ? 'ITIN' : 'SSN',
-      0.93,
-      run.rawText,
-      'pattern',
-      ssnAnchored ? 'anchored_ssn' : undefined,
-    );
+    const start = line.tokenCharRanges[line.tokens.indexOf(run.tokens[0]!)]!.start;
+    pushMatch(out, counter, line, start, start + run.rawText.length, isItin ? 'ITIN' : 'SSN',
+      0.93, ssnAnchored ? 'anchored_ssn' : undefined);
   }
 
   // Single-token bare 9-digit SSN/ITIN ONLY when positively anchored by a nearby SSN/TIN label
@@ -349,17 +300,9 @@ function detectSsnAndEinOnLine(
     if (isNonSsnNineDigitContext(page, tok, rawText)) continue;
     if (!hasNearbySsnLabelForTokens(page, [tok])) continue;
     const isItin = isItinParts(cleanTok.slice(0, 3), cleanTok.slice(3, 5));
-    pushTokensMatch(
-      out,
-      counter,
-      line.page,
-      [tok],
-      isItin ? 'ITIN' : 'SSN',
-      0.95,
-      tok.str,
-      'pattern',
-      'anchored_ssn',
-    );
+    const start = line.tokenCharRanges[line.tokens.indexOf(tok)]!.start + tok.str.indexOf(cleanTok);
+    pushMatch(out, counter, line, start, start + cleanTok.length, isItin ? 'ITIN' : 'SSN',
+      0.95, 'anchored_ssn');
   }
 
   if (options.redactEin) {
@@ -368,7 +311,7 @@ function detectSsnAndEinOnLine(
       const idx = m.index ?? 0;
       const prefix = m[1] ?? '';
       const conf = INVALID_EIN_PREFIXES.has(prefix) ? 0.72 : 0.93;
-      pushMatch(out, counter, line, idx, idx + full.length, 'EIN', conf, rawText.slice(idx, idx + full.length));
+      pushMatch(out, counter, line, idx, idx + full.length, 'EIN', conf);
     }
   }
 }
@@ -378,16 +321,15 @@ function detectSsnAndEinOnLine(
  * when preceded by a 5-digit ZIP token on an address line.
  */
 function detectZipPlus4Suffixes(page: PageData, line: TextLine, out: RedactionSpan[], counter: { n: number }): void {
-  for (let i = 1; i < line.tokens.length; i += 1) {
+  for (let i = 0; i < line.tokens.length; i += 1) {
     const tok = line.tokens[i]!;
-    const prev = line.tokens[i - 1]!;
-    const normCur = normalizeForPatternDetection(tok.str);
-    if (!/^-\d{4}[,;.]?$/.test(normCur)) continue;
-    if (!/^\d{5}$/.test(prev.str)) continue;
-    // Must be tightly adjacent (split from one ZIP+4 token or immediately following ZIP)
-    if (tok.x - (prev.x + prev.w) > Math.max(prev.fontSize, 8)) continue;
-    // Require a US state code or city word preceding the 5-digit ZIP (same line or immediately left on a tilted scan)
-    const beforeZip = i >= 2 ? line.tokens[i - 2]?.str.replace(/[,.:;]$/, '') ?? '' : '';
+    const norm = normalizeForPatternDetection(tok.str);
+    const joined = /^\d{5}-\d{4}[,;.]?$/.test(norm);
+    const zipIndex = joined ? i : i - 1;
+    const prev = line.tokens[zipIndex];
+    if (!prev || (!joined && (!/^-\d{4}[,;.]?$/.test(norm) || !/^\d{5}$/.test(prev.str) ||
+        readingGapBetweenTokens(prev, tok) > Math.max(prev.fontSize, 8)))) continue;
+    const beforeZip = line.tokens[zipIndex - 1]?.str.replace(/[,.:;]$/, '') ?? '';
     let hasCityOrState = /^[A-Z]{2}$/.test(beforeZip) || /[A-Za-z]{2,}/.test(beforeZip);
     if (!hasCityOrState) {
       const prevMidY = prev.y + prev.h * 0.5;
@@ -401,7 +343,8 @@ function detectZipPlus4Suffixes(page: PageData, line: TextLine, out: RedactionSp
       );
     }
     if (!hasCityOrState) continue;
-    pushTokensMatch(out, counter, line.page, [tok], 'STREET_ADDRESS', 0.94, tok.str, 'pattern', 'zip_plus4_suffix');
+    const start = line.tokenCharRanges[i]!.start + (joined ? 5 : 0);
+    pushMatch(out, counter, line, start, start + 5, 'STREET_ADDRESS', 0.94, 'zip_plus4_suffix');
   }
 }
 
@@ -443,32 +386,32 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
     for (const m of rawText.matchAll(EMAIL_RE)) {
       const full = m[0];
       const idx = m.index ?? 0;
-      pushMatch(out, counter, line, idx, idx + full.length, 'EMAIL', 0.97, full);
+      pushMatch(out, counter, line, idx, idx + full.length, 'EMAIL', 0.97);
     }
 
     for (const m of normText.matchAll(PHONE_PAREN_RE)) {
       const full = m[0];
       const idx = m.index ?? 0;
-      pushMatch(out, counter, line, idx, idx + full.length, 'PHONE', 0.94, rawText.slice(idx, idx + full.length));
+      pushMatch(out, counter, line, idx, idx + full.length, 'PHONE', 0.94);
     }
     for (const m of normText.matchAll(PHONE_ANCHORED_RE)) {
       const full = m[0];
       const val = m[1] ?? '';
       const start = (m.index ?? 0) + full.lastIndexOf(val);
-      pushMatch(out, counter, line, start, start + val.length, 'PHONE', 0.92, rawText.slice(start, start + val.length), 'phone');
+      pushMatch(out, counter, line, start, start + val.length, 'PHONE', 0.92, 'phone');
     }
     for (const m of normText.matchAll(PHONE_UNPAREN_RE)) {
       const full = m[0];
       const idx = m.index ?? 0;
       if (/\b(?:ssn|tin|ein|social\s+security)\b/i.test(normText.slice(Math.max(0, idx - 20), idx))) continue;
-      pushMatch(out, counter, line, idx, idx + full.length, 'PHONE', 0.87, rawText.slice(idx, idx + full.length));
+      pushMatch(out, counter, line, idx, idx + full.length, 'PHONE', 0.87);
     }
 
     for (const m of normText.matchAll(DOB_ANCHORED_RE)) {
       const full = m[0];
       const val = m[1] ?? '';
       const start = (m.index ?? 0) + full.lastIndexOf(val);
-      pushMatch(out, counter, line, start, start + val.length, 'DOB', 0.96, rawText.slice(start, start + val.length), 'dob');
+      pushMatch(out, counter, line, start, start + val.length, 'DOB', 0.96, 'dob');
     }
 
     for (const m of normText.matchAll(ROUTING_ANCHORED_RE)) {
@@ -476,7 +419,7 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       const val = m[1] ?? '';
       if (!isValidAbaRouting(val)) continue;
       const start = (m.index ?? 0) + full.lastIndexOf(val);
-      pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.96, rawText.slice(start, start + val.length), 'routing');
+      pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.96, 'routing');
     }
 
     // Grouped account numbers ("Account 1234 5678 9012 3456") + OCR splits ("SRB-101 0-2025")
@@ -506,7 +449,7 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       const end = start + val.length;
       const toks = tokensForCharRange(line, start, end);
       if (!tokensInSameSegment(toks)) continue;
-      pushTokensMatch(out, counter, line.page, toks, 'ACCOUNT_NUMBER', 0.93, rawText.slice(start, end), 'pattern', 'account');
+      pushMatch(out, counter, line, start, end, 'ACCOUNT_NUMBER', 0.93, 'account');
     }
 
     // Checksum-validated IBANs
@@ -516,7 +459,7 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       const idx = m.index ?? 0;
       const toks = tokensForCharRange(line, idx, idx + full.length);
       if (!tokensInSameSegment(toks)) continue;
-      pushTokensMatch(out, counter, line.page, toks, 'ACCOUNT_NUMBER', 0.96, rawText.slice(idx, idx + full.length), 'pattern', 'iban');
+      pushMatch(out, counter, line, idx, idx + full.length, 'ACCOUNT_NUMBER', 0.96, 'iban');
     }
 
     for (const m of normText.matchAll(STRUCTURED_ACCOUNT_CODE_RE)) {
@@ -527,19 +470,19 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       if (NON_ACCOUNT_CODE_PREFIX_RE.test(full)) continue;
       if (!isPlausibleAccountValue(full)) continue;
       const idx = m.index ?? 0;
-      pushMatch(out, counter, line, idx, idx + full.length, 'ACCOUNT_NUMBER', 0.91, rawText.slice(idx, idx + full.length), 'structured_account');
+      pushMatch(out, counter, line, idx, idx + full.length, 'ACCOUNT_NUMBER', 0.91, 'structured_account');
     }
 
     for (const m of normText.matchAll(IP_PIN_ANCHORED_RE)) {
       const full = m[0];
       const val = m[1] ?? '';
       const start = (m.index ?? 0) + full.lastIndexOf(val);
-      pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.95, rawText.slice(start, start + val.length), 'ip_pin');
+      pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.95, 'ip_pin');
     }
     for (const m of rawText.matchAll(PTIN_RE)) {
       const full = m[0];
       const idx = m.index ?? 0;
-      pushMatch(out, counter, line, idx, idx + full.length, 'ACCOUNT_NUMBER', 0.9, full, 'ptin');
+      pushMatch(out, counter, line, idx, idx + full.length, 'ACCOUNT_NUMBER', 0.9, 'ptin');
     }
   }
 

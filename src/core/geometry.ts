@@ -1,4 +1,4 @@
-import type { BBox, PageToken, RotationDegrees, TokenProvenance } from './types.ts';
+import type { BBox, PageToken, RotationDegrees, TextRange, TokenProvenance } from './types.ts';
 
 export interface TextLine {
   readonly page: number;
@@ -8,7 +8,7 @@ export interface TextLine {
   readonly xEnd: number;
   readonly tokens: readonly PageToken[];
   readonly text: string;
-  readonly tokenCharRanges: readonly { readonly tokenIndex: number; readonly start: number; readonly end: number }[];
+  readonly tokenCharRanges: readonly TextRange[];
 }
 
 export function bboxFromToken(token: PageToken): BBox {
@@ -216,6 +216,7 @@ export interface RawTextItem {
   readonly untrusted?: boolean;
   readonly angleDeg?: number;
   readonly runBasis?: OrientedRunBasis;
+  readonly glyphs?: readonly { readonly text: string; readonly advance: number }[];
   readonly widgetRect?: BBox;
   readonly widgetCategory?: 'SSN' | 'COMB9';
   readonly invisibleText?: boolean;
@@ -246,139 +247,7 @@ export function readingGapBetweenTokens(prev: PageToken, cur: PageToken): number
   return cur.x - (prev.x + prev.w);
 }
 
-function charWeight(ch: string): number {
-  if (/[0-9]/.test(ch)) return 0.56;
-  if (ch === '-' || ch === '\u2013' || ch === '\u2011' || ch === '\u2014' || ch === '\u2212') return 0.34;
-  if (ch === ' ') return 0.28;
-  if (/[ilI.,|!':;()[\]\\/]/.test(ch)) return 0.26;
-  if (/[fjrt]/.test(ch)) return 0.34;
-  if (/[mw]/.test(ch)) return 0.82;
-  if (/[MW@#%&]/.test(ch)) return 0.92;
-  if (/[a-z]/.test(ch)) return 0.54;
-  if (/[JLTFEPSZ]/.test(ch)) return 0.62;
-  if (/[A-Z]/.test(ch)) return 0.72;
-  return 0.60;
-}
-
-function computeOrientedSubBox(
-  basis: OrientedRunBasis,
-  fracStart: number,
-  fracEnd: number,
-): BBox {
-  const s0 = basis.advance * fracStart;
-  const s1 = basis.advance * fracEnd;
-  const x0 = basis.originX + s0 * basis.ux - basis.descent * basis.vx;
-  const y0 = basis.originY + s0 * basis.uy - basis.descent * basis.vy;
-  const x1 = basis.originX + s1 * basis.ux - basis.descent * basis.vx;
-  const y1 = basis.originY + s1 * basis.uy - basis.descent * basis.vy;
-  const x2 = basis.originX + s1 * basis.ux + basis.ascent * basis.vx;
-  const y2 = basis.originY + s1 * basis.uy + basis.ascent * basis.vy;
-  const x3 = basis.originX + s0 * basis.ux + basis.ascent * basis.vx;
-  const y3 = basis.originY + s0 * basis.uy + basis.ascent * basis.vy;
-
-  const minX = Math.max(0, Math.min(x0, x1, x2, x3));
-  const minY = Math.max(0, Math.min(y0, y1, y2, y3));
-  const maxX = Math.max(x0, x1, x2, x3);
-  const maxY = Math.max(y0, y1, y2, y3);
-  return {
-    x: minX,
-    y: minY,
-    w: Math.max(2, maxX - minX),
-    h: Math.max(2, maxY - minY),
-  };
-}
-
-const ZIP_PLUS4_WORD_RE = /^(\d{5})([-\u2010-\u2014\u2212]\d{4})([,;.]?)$/;
-
-/**
- * Splits a multi-word pdfjs text item into per-word PageTokens with realistic proportional
- * upper/lowercase x/w bboxes, exact 4-corner rotated run boxes, and ZIP+4 suffix splitting.
- */
-export function splitRawTextItemsToWordTokens(
-  items: readonly RawTextItem[],
-  pageIndex: number,
-): PageToken[] {
-  const tokens: PageToken[] = [];
-  let tokenIndex = 0;
-
-  for (const item of items) {
-    const raw = item.str;
-    if (raw.trim().length === 0) continue;
-
-    const cumW: number[] = [0];
-    for (let ci = 0; ci < raw.length; ci += 1) {
-      cumW.push((cumW[ci] ?? 0) + charWeight(raw[ci] ?? 'a'));
-    }
-    const totalWeight = Math.max(cumW[raw.length] ?? 1, 1);
-    const rawMatches = [...raw.matchAll(/\S+/g)];
-    const pieces: { readonly word: string; readonly offset: number; readonly endOffset: number }[] = [];
-
-    for (const m of rawMatches) {
-      const word = m[0];
-      const offset = m.index ?? 0;
-      const endOffset = Math.min(raw.length, offset + word.length);
-      const zip4 = ZIP_PLUS4_WORD_RE.exec(word);
-      if (zip4 !== null && zip4[1] !== undefined && zip4[2] !== undefined) {
-        const zip5 = zip4[1];
-        const plus4 = `${zip4[2]}${zip4[3] ?? ''}`;
-        pieces.push({ word: zip5, offset, endOffset: offset + zip5.length });
-        pieces.push({ word: plus4, offset: offset + zip5.length, endOffset });
-      } else {
-        pieces.push({ word, offset, endOffset });
-      }
-    }
-
-    const isSubSpanSplit = pieces.length > 1;
-    const isRotated = item.angleDeg !== undefined && Math.abs(item.angleDeg % 360) > 5 && Math.abs((item.angleDeg % 360) - 360) > 5;
-
-    for (const piece of pieces) {
-      const fracStart = (cumW[piece.offset] ?? 0) / totalWeight;
-      const fracEnd = (cumW[piece.endOffset] ?? totalWeight) / totalWeight;
-      const fracWidth = Math.max(0.04, fracEnd - fracStart);
-
-      let wordX: number;
-      let wordY: number;
-      let wordW: number;
-      let wordH: number;
-
-      if (isRotated && item.runBasis !== undefined) {
-        const box = computeOrientedSubBox(item.runBasis, fracStart, Math.min(1, fracStart + fracWidth));
-        wordX = box.x;
-        wordY = box.y;
-        wordW = box.w;
-        wordH = box.h;
-      } else {
-        const pieceWeight = (cumW[piece.endOffset] ?? totalWeight) - (cumW[piece.offset] ?? 0);
-        wordX = item.x + item.w * fracStart;
-        wordY = item.y;
-        wordW = Math.max(item.w * fracWidth, Math.min(item.fontSize * 0.72 * pieceWeight, Math.max(item.w, 4)));
-        wordH = Math.max(item.h, item.fontSize, 6);
-      }
-
-      tokens.push({
-        str: piece.word,
-        x: wordX,
-        y: wordY,
-        w: wordW,
-        h: wordH,
-        fontSize: Math.max(item.fontSize, 6),
-        page: pageIndex,
-        tokenIndex,
-        ...(item.provenance !== undefined ? { provenance: item.provenance } : {}),
-        ...(item.untrusted === true ? { untrusted: true } : {}),
-        ...(item.angleDeg !== undefined && item.angleDeg !== 0 ? { angleDeg: item.angleDeg } : {}),
-        ...(item.widgetRect !== undefined ? { widgetRect: item.widgetRect } : {}),
-        ...(item.widgetCategory !== undefined ? { widgetCategory: item.widgetCategory } : {}),
-        ...(item.invisibleText === true ? { invisibleText: true } : {}),
-        ...(item.occludedByLaterPaint === true ? { occludedByLaterPaint: true } : {}),
-        ...(item.paintOpIndex !== undefined ? { paintOpIndex: item.paintOpIndex } : {}),
-        ...(isSubSpanSplit ? { isSubSpanSplit: true } : {}),
-      });
-      tokenIndex += 1;
-    }
-  }
-  return tokens;
-}
+export { splitRawTextItemsToWordTokens } from './textGeometry.ts';
 
 /**
  * Groups page tokens into visual lines ordered top-to-bottom, left-to-right.
@@ -404,7 +273,7 @@ export function groupTokensIntoLines(tokens: readonly PageToken[]): TextLine[] {
     const first = g[0]!;
     const union = bboxUnion(g.map(bboxFromToken));
     let text = '';
-    const ranges: { readonly tokenIndex: number; readonly start: number; readonly end: number }[] = [];
+    const ranges: TextRange[] = [];
     for (let i = 0; i < g.length; i += 1) {
       const tok = g[i];
       if (tok === undefined) continue;

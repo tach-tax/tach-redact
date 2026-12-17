@@ -1190,7 +1190,7 @@ export function findUnexplainedGlyphClusters(
   };
 }
 
-/** Fast deterministic FNV-1a 64-bit (2x32) pixel hash for region OCR caching. */
+/** @deprecated Compatibility utility only. A hash cannot establish identical OCR inputs. */
 export function hashLumaRegion(luma: LumaImage, px: number, py: number, pw: number, ph: number): string {
   const x0 = Math.max(0, Math.min(luma.width - 1, Math.floor(px)));
   const y0 = Math.max(0, Math.min(luma.height - 1, Math.floor(py)));
@@ -1201,18 +1201,15 @@ export function hashLumaRegion(luma: LumaImage, px: number, py: number, pw: numb
 
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
-  const stepX = rw > 256 ? 2 : 1;
-  const stepY = rh > 256 ? 2 : 1;
   const { data, width } = luma;
 
-  for (let y = y0; y < y1; y += stepY) {
+  for (let y = y0; y < y1; y++) {
     const row = y * width;
-    for (let x = x0; x < x1; x += stepX) {
-      // Quantize to binary ink bucket so slight anti-alias jitter still hashes stably
-      const bit = (data[row + x] ?? 255) <= INK_LUMA_THRESHOLD ? 1 : 0;
-      h1 ^= bit;
+    for (let x = x0; x < x1; x++) {
+      const sample = data[row + x] ?? 255;
+      h1 ^= sample;
       h1 = Math.imul(h1, 0x01000193);
-      h2 ^= bit + ((x - x0) & 7);
+      h2 ^= sample + ((x - x0) & 7);
       h2 = Math.imul(h2, 0x85ebca6b);
     }
   }

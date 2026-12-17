@@ -1,3 +1,4 @@
+import { intersectRanges, selection, wholeToken } from './textGeometry.ts';
 import { bboxFromToken, bboxUnion, groupTokensIntoLines } from './geometry.ts';
 import { isPlausibleAccountValue } from './patterns.ts';
 import {
@@ -15,8 +16,7 @@ function normWord(w: string): string {
 
 interface PropagationTarget {
   readonly category: RedactionCategory;
-  readonly words: readonly string[];
-  readonly rawValue: string;
+  readonly pattern: RegExp;
 }
 
 function isUnambiguousBrand(text: string): boolean {
@@ -28,11 +28,17 @@ function collectPropagationTargets(seedSpans: readonly RedactionSpan[]): Propaga
   const targets: PropagationTarget[] = [];
   const seen = new Set<string>();
 
-  const addTarget = (category: RedactionCategory, words: readonly string[], rawValue: string): void => {
+  const addTarget = (category: RedactionCategory, words: readonly string[]): void => {
     const key = `${category}::${words.join(' ')}`;
     if (seen.has(key)) return;
     seen.add(key);
-    targets.push({ category, words, rawValue });
+    // Escape the literal seed. Punctuation between adjacent words may vary,
+    // but the match cannot start or end in the middle of a letter/digit run.
+    const terms = words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const edge = String.raw`[^\p{L}0-9*•&\s]*`;
+    const phrase = terms.join(`${edge} ${edge}`);
+    const pattern = new RegExp(String.raw`(?<![\p{L}\d])${phrase}(?![\p{L}\d])`, 'giu');
+    targets.push({ category, pattern });
   };
 
   for (const span of seedSpans) {
@@ -41,7 +47,7 @@ function collectPropagationTargets(seedSpans: readonly RedactionSpan[]): Propaga
     if (rawWords.length === 0) continue;
 
     if (span.category === 'SSN' || span.category === 'ITIN' || span.category === 'EMAIL' || span.category === 'PHONE') {
-      addTarget(span.category, rawWords, span.value);
+      addTarget(span.category, rawWords);
       continue;
     }
 
@@ -49,7 +55,7 @@ function collectPropagationTargets(seedSpans: readonly RedactionSpan[]): Propaga
       const compact = rawWords.join('');
       const digits = (compact.match(/\d/g) ?? []).length;
       if (compact.length >= 5 && digits >= 3) {
-        addTarget(span.category, rawWords, span.value);
+        addTarget(span.category, rawWords);
       }
       continue;
     }
@@ -62,13 +68,13 @@ function collectPropagationTargets(seedSpans: readonly RedactionSpan[]): Propaga
         !isCorporateEntityText(span.value, isAnchored) &&
         (isAnchored || !isTaxFormBoilerplate(span.value))
       ) {
-        addTarget('NAME', rawWords, span.value);
+        addTarget('NAME', rawWords);
         const alphaOnly = rawWords.filter((w) => /^\p{L}{2,}$/u.test(w) && w !== 'and');
         const first = alphaOnly[0];
         const last = alphaOnly[alphaOnly.length - 1];
         if (first !== undefined && last !== undefined && first !== last) {
-          addTarget('NAME', [last, first], span.value);
-          if (alphaOnly.length === 3) addTarget('NAME', [first, last], span.value);
+          addTarget('NAME', [last, first]);
+          if (alphaOnly.length === 3) addTarget('NAME', [first, last]);
         }
       }
       continue;
@@ -76,7 +82,7 @@ function collectPropagationTargets(seedSpans: readonly RedactionSpan[]): Propaga
 
     if (span.category === 'STREET_ADDRESS') {
       if (rawWords.length >= 2 && !isUnambiguousBrand(span.value)) {
-        addTarget('STREET_ADDRESS', rawWords, span.value);
+        addTarget('STREET_ADDRESS', rawWords);
       }
     }
   }
@@ -92,46 +98,23 @@ export function propagateDocumentWide(
   const targets = collectPropagationTargets(seedSpans);
   if (targets.length === 0) return [];
 
-  const existingKeys = new Set<string>();
-  for (const s of seedSpans) {
-    existingKeys.add(`${s.page}:${s.tokenIndices.join(',')}`);
-  }
-
   const out: RedactionSpan[] = [];
-  let counter = 0;
-
   for (const page of pages) {
-    const lines = groupTokensIntoLines(page.tokens);
-    for (const line of lines) {
-      const lineWords = line.tokens.map((t) => normWord(t.str));
+    const existing = seedSpans.filter(s => s.page === page.pageIndex);
+    for (const line of groupTokensIntoLines(page.tokens)) {
       for (const target of targets) {
-        const len = target.words.length;
-        if (len === 0 || len > lineWords.length) continue;
-        for (let i = 0; i <= lineWords.length - len; i += 1) {
-          let match = true;
-          for (let j = 0; j < len; j += 1) {
-            if (lineWords[i + j] !== target.words[j]) {
-              match = false;
-              break;
-            }
-          }
-          if (!match) continue;
-          const matchedTokens = line.tokens.slice(i, i + len);
-          const tokenIndices = matchedTokens.map((t) => t.tokenIndex);
-          const dedupKey = `${page.pageIndex}:${tokenIndices.join(',')}`;
-          if (existingKeys.has(dedupKey)) continue;
-          existingKeys.add(dedupKey);
-          out.push({
-            id: `prop_p${page.pageIndex}_${counter}`,
-            page: page.pageIndex,
-            category: target.category,
-            bbox: bboxUnion(matchedTokens.map(bboxFromToken)),
-            confidence: 0.92,
-            source: 'propagation',
-            tokenIndices,
-            value: matchedTokens.map((t) => t.str).join(' '),
-          });
-          counter += 1;
+        for (const m of line.text.matchAll(target.pattern)) {
+          const ranges = intersectRanges(line.tokenCharRanges, m.index, m.index + m[0].length);
+          if (existing.some(s => ranges.every(r => s.textRange?.some(part =>
+            part.tokenIndex === r.tokenIndex && part.start <= r.start && part.end >= r.end)
+            ?? s.tokenIndices.includes(r.tokenIndex)))) continue;
+          const span: RedactionSpan = {
+            id: `prop_p${page.pageIndex}_${out.length}`,
+            page: page.pageIndex, category: target.category, ...selection(line, ranges),
+            confidence: 0.92, source: 'propagation',
+          };
+          out.push(span);
+          existing.push(span);
         }
       }
     }
@@ -178,6 +161,7 @@ export function detectRepeatedHeaderFooterSpans(pages: readonly PageData[]): Red
         confidence: 0.88,
         source: 'header_repeat',
         tokenIndices: [h.token.tokenIndex],
+        textRange: [wholeToken(h.token)],
         value: h.token.str,
       });
       counter += 1;
@@ -263,6 +247,7 @@ export function recoverNamesAboveStreetAddresses(
           bbox: bboxUnion(bestRun.map(bboxFromToken)),
           confidence: 0.89,
           source: 'spatial',
+          textRange: bestRun.map(wholeToken),
           tokenIndices: bestRun.map((t) => t.tokenIndex),
           anchorLabel: 'above_street_address',
           value: candidateText,
@@ -313,15 +298,14 @@ export function expandTiltedOcrNames(
     const tokByIdx = new Map<number, PageToken>();
     for (const t of page.tokens) tokByIdx.set(t.tokenIndex, t);
     const existingToks = span.tokenIndices.map((idx) => tokByIdx.get(idx)).filter((t): t is PageToken => t !== undefined);
-    const mergedToks = [leftTok, ...existingToks];
+    const ranges = [wholeToken(leftTok), ...(span.textRange ?? existingToks.map(wholeToken))];
     out.push({
       id: `tilt_name_p${page.pageIndex}_${counter}`,
       page: page.pageIndex,
       category: 'NAME',
-      bbox: bboxUnion(mergedToks.map(bboxFromToken)),
+      ...selection(page, ranges),
       confidence: 0.9,
       source: 'spatial',
-      tokenIndices: mergedToks.map((t) => t.tokenIndex),
       anchorLabel: 'tilt_name_expand',
       value: combinedVal,
     });
@@ -411,6 +395,7 @@ export function recoverStreetAddressesBelowNames(
       bbox: bboxUnion(chain.map(bboxFromToken)),
       confidence: 0.89,
       source: 'spatial',
+      textRange: chain.map(wholeToken),
       tokenIndices: chain.map((t) => t.tokenIndex),
       anchorLabel: 'below_person_name',
       value: chain.map((t) => t.str).join(' '),

@@ -1,8 +1,5 @@
-import {
-  bboxFromToken,
-  bboxUnion,
-  groupTokensIntoLines,
-} from './geometry.ts';
+import { intersectRanges, selection, type TextRange } from './textGeometry.ts';
+import { groupTokensIntoLines } from './geometry.ts';
 import { hasLegalEntitySuffix, isFinancialInstitutionText, isTaxFormBoilerplate } from './protect.ts';
 import { isCorporateEntityText, splitLinesIntoSegments, type LineSegment } from './spatial.ts';
 import { UnigramTokenizer } from './tokenizer.ts';
@@ -27,7 +24,7 @@ interface RawEntitySpan {
 interface NonTabularBlock {
   readonly rawText: string;
   readonly nerInputText: string;
-  readonly tokenRanges: readonly { readonly token: PageToken; readonly start: number; readonly end: number }[];
+  readonly tokenRanges: readonly TextRange[];
 }
 
 /**
@@ -86,7 +83,7 @@ function buildNonTabularSegmentBlocks(
   const blocks: NonTabularBlock[] = [];
   let rawText = '';
   let nerInputText = '';
-  let tokenRanges: { readonly token: PageToken; readonly start: number; readonly end: number }[] = [];
+  let tokenRanges: TextRange[] = [];
 
   const flush = (): void => {
     if (tokenRanges.length === 0) return;
@@ -132,7 +129,7 @@ function buildNonTabularSegmentBlocks(
         if (i > 0) runStr += ' ';
         const start = runBase + runStr.length;
         runStr += tok.str;
-        tokenRanges.push({ token: tok, start, end: runBase + runStr.length });
+        tokenRanges.push({ tokenIndex: tok.tokenIndex, start, end: runBase + runStr.length });
       }
       rawText += runStr;
       nerInputText += titleCaseAllCapsLinePreserveLength(runStr);
@@ -279,16 +276,11 @@ export async function detectNerSpans(
       const entities = decodeWindowEntities(result.logits, result.seqLen, result.numLabels, win.offsets);
 
       for (const ent of entities) {
-        const matchedTokens = block.tokenRanges
-          .filter((r) => r.end > ent.start && r.start < ent.end)
-          .map((r) => r.token);
-        if (matchedTokens.length === 0) continue;
-
-        const value = matchedTokens.map((t) => t.str).join(' ');
-        if (!isValidNerSpan(ent.category, value)) continue;
-
-        const tokenIndices = matchedTokens.map((t) => t.tokenIndex);
-        const dedupKey = `${ent.category}:${tokenIndices.join(',')}`;
+        const ranges = intersectRanges(block.tokenRanges, ent.start, ent.end);
+        if (!ranges.length) continue;
+        const located = selection(page, ranges);
+        if (!isValidNerSpan(ent.category, located.value)) continue;
+        const dedupKey = `${ent.category}:${JSON.stringify(located.textRange)}`;
         if (seenSpanKeys.has(dedupKey)) continue;
         seenSpanKeys.add(dedupKey);
 
@@ -297,11 +289,9 @@ export async function detectNerSpans(
           id: `ner_p${page.pageIndex}_${counter}`,
           page: page.pageIndex,
           category,
-          bbox: bboxUnion(matchedTokens.map(bboxFromToken)),
+          ...located,
           confidence: ent.confidence,
           source: 'ner',
-          tokenIndices,
-          value,
         });
         counter += 1;
       }
