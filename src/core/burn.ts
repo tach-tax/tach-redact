@@ -1,5 +1,7 @@
 import { partitionToken, sensitiveEnvelope, type TextRange } from './textGeometry.ts';
 import {
+  degrees,
+  drawImage,
   PDFDict,
   PDFDocument,
   PDFName,
@@ -211,11 +213,19 @@ function clampBoxAwayFromProtected<T extends BBox>(
     const px2 = p.x + p.w;
     const py2 = p.y + p.h;
     if (!(x1 < px2 && x2 > p.x && y1 < py2 && y2 > p.y)) continue;
-    // Clamp only the side(s) that expanded into the protected box, preserving padding on all other edges.
-    if (base.x >= px2 - 1) x1 = Math.max(x1, Math.min(base.x, px2 + clearance));
-    if (base.x + base.w <= p.x + 1) x2 = Math.min(x2, Math.max(base.x + base.w, p.x - clearance));
-    if (base.y >= py2 - 1) y1 = Math.max(y1, Math.min(base.y, py2 + clearance));
-    if (base.y + base.h <= p.y + 1) y2 = Math.min(y2, Math.max(base.y + base.h, p.y - clearance));
+    // A diagonal neighbor only needs separation along one axis. Use the
+    // larger gap so a corner graze cannot strip both margins before deskew.
+    const gapX = Math.max(base.x - px2, p.x - base.x - base.w);
+    const gapY = Math.max(base.y - py2, p.y - base.y - base.h);
+    // For overlapping OCR boxes retain the one-point tolerance on both axes.
+    if (gapY < 0 || gapX >= gapY) {
+      if (base.x >= px2 - 1) x1 = Math.max(x1, Math.min(base.x, px2 + clearance));
+      if (base.x + base.w <= p.x + 1) x2 = Math.min(x2, Math.max(base.x + base.w, p.x - clearance));
+    }
+    if (gapX < 0 || gapY > gapX) {
+      if (base.y >= py2 - 1) y1 = Math.max(y1, Math.min(base.y, py2 + clearance));
+      if (base.y + base.h <= p.y + 1) y2 = Math.min(y2, Math.max(base.y + base.h, p.y - clearance));
+    }
   }
 
   // Preserves the input coordinate-space brand T (both candidate and protectedBoxes share T).
@@ -421,6 +431,35 @@ export interface BurnOutput {
   readonly visuallyOccludedProtectedCount: number;
   readonly visuallyOccludedProtectedTokens: ReadonlySet<PageToken>;
   readonly imageDecodeFailedPages: readonly number[];
+}
+
+/** Opaque monochrome scans need only one sample per pixel. Write the
+ * burned samples losslessly, avoiding PNG encode, decode and RGB re-encode.
+ * Preserve the existing PNG path for color, alpha and older runtimes. */
+async function drawGrayScan(page: PDFPage, surface: CanvasSurface): Promise<boolean> {
+  if (!surface.readRgba || typeof CompressionStream === 'undefined') return false;
+  const { width, height } = surface;
+  const rgba = surface.readRgba();
+  if (rgba.length !== width * height * 4) return false;
+  const gray = new Uint8Array(width * height);
+  for (let i = 0; i < gray.length; i++) {
+    const offset = i * 4;
+    const value = rgba[offset]!;
+    if (value !== rgba[offset + 1] || value !== rgba[offset + 2] || rgba[offset + 3] !== 255) return false;
+    gray[i] = value;
+  }
+  const compressed = new Blob([gray]).stream().pipeThrough(new CompressionStream('deflate'));
+  const data = new Uint8Array(await new Response(compressed).arrayBuffer());
+  const { context } = page.doc;
+  const stream = context.stream(data, {
+    Type: 'XObject', Subtype: 'Image', Width: width, Height: height,
+    BitsPerComponent: 8, ColorSpace: 'DeviceGray', Filter: 'FlateDecode',
+  });
+  const name = page.node.newXObject('Image', context.register(stream));
+  page.pushOperators(...drawImage(name, {
+    x: 0, y: 0, ...page.getSize(), rotate: degrees(0), xSkew: degrees(0), ySkew: degrees(0),
+  }));
+  return true;
 }
 
 /**
@@ -809,12 +848,14 @@ export async function burnAndRebuildPdf(
 
       const outPage = outDoc.addPage([pageWidth, pageHeight]);
       outPage.node.delete(PDFName.of('Annots'));
-      const image = isScannedPage
-        ? await outDoc.embedPng(await surface.toPngBytes())
-        : await outDoc.embedJpg(await surface.toJpegBytes(JPEG_QUALITY));
-      // pdf-lib otherwise retains decoded PNG buffers until the entire document is saved.
-      await image.embed();
-      outPage.drawImage(image, { x: 0, y: 0, width: pageWidth, height: pageHeight });
+      if (!isScannedPage || !(await drawGrayScan(outPage, surface))) {
+        const image = isScannedPage
+          ? await outDoc.embedPng(await surface.toPngBytes())
+          : await outDoc.embedJpg(await surface.toJpegBytes(JPEG_QUALITY));
+        // pdf-lib otherwise retains decoded PNG buffers until the entire document is saved.
+        await image.embed();
+        outPage.drawImage(image, { x: 0, y: 0, width: pageWidth, height: pageHeight });
+      }
       drawCleanInvisibleTextLayer(outPage, helvetica, pageWidth, pageHeight, survivingTokens, markers);
       pageTexts.push(buildLinePreservingText([...survivingTokens, ...markers], new Set()));
     } finally {

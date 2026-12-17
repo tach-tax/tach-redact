@@ -271,3 +271,27 @@ describe.runIf(cached)('Paddle release boundaries', () => {
     }, 240_000);
   }
 });
+
+describe('Degraded OCR release regressions', () => {
+  for (const engine of ['paddle-small', 'paddle-tiny'] as const) {
+    const files = paddleFiles(engine === 'paddle-small' ? 'small' : 'tiny', paddleCacheDir());
+    const available = !!resolveModelPaths() && Object.values(files).every(file => existsSync(file.path));
+    it.runIf(available)(engine + ' preserves every field across all release channels', async () => {
+      const session = await initialize(engine);
+      try {
+        // Deskewed SSN edge, joined recipient names, faint signs, missing and misread separators.
+        const indices = engine === 'paddle-small' ? [953] : [56, 837, 73, 447, 826, 991, 859];
+        for (const index of indices) {
+          const fixture = await syntheticDocument(index, 0xc0ffee);
+          const result = await measure(fixture, session.adapters);
+          expect(result.level, JSON.stringify({ index, reasons: result.reasons })).toBe('verified');
+          expect(await grade(engine, fixture, result), String(index)).toMatchObject({
+            leaked: 0, altered: 0, obscured: 0, failures: [],
+          });
+        }
+      } finally {
+        await session.dispose();
+      }
+    }, 240_000);
+  }
+});

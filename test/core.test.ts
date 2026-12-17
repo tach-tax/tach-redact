@@ -437,3 +437,15 @@ describe('Recipient columns', () => {
     expect(spans.every(s => s.bbox.x + s.bbox.w < 220)).toBe(true);
   });
 });
+
+it('redacts a single OCR word after a recipient label without taking the next field', () => {
+  const page = makePageFromLines([
+    { text: 'Form', x: 65, y: 29 },
+    { text: 'Recipient: JORDANRIVERA', x: 20, y: 40 },
+    { text: '$1,200.00', x: 250, y: 40 },
+    { text: 'Recipient: SSN: 000-01-1234', x: 20, y: 70 },
+  ], 0, true);
+  const names = detectSpatialSpans(page, { redactEin: false }).filter(s => s.category === 'NAME');
+  expect(names.map(s => s.value)).toEqual(['JORDANRIVERA']);
+  expect(expandTiltedOcrNames(page, names, new Set())).toEqual([]);
+});

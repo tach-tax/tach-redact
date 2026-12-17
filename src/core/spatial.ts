@@ -904,6 +904,7 @@ function matchAllAnchorRulesInSegment(seg: LineSegment, ocrUsed: boolean): SubAn
 
 function extractInlineLabeledSpans(
   line: TextLine,
+  page: PageData,
   out: RedactionSpan[],
   counter: { n: number },
 ): void {
@@ -934,8 +935,20 @@ function extractInlineLabeledSpans(
     if (collected.length === 0) continue;
 
     if (isNameLabel) {
+      // OCR can join both names into one word or assign a tilted surname
+      // to another row. Check for a close continuation before accepting one.
+      const recipient = page.ocrUsed && /^recipient:$/i.test(raw);
+      const first = collected[0]!;
+      if (recipient && collected.length === 1 && isValidSingleWordName(first.str, true)) {
+        const next = page.tokens.find(t =>
+          t.x >= first.x + first.w && t.x - first.x - first.w <= first.fontSize &&
+          Math.abs(t.y + t.h / 2 - first.y - first.h / 2) <= Math.max(t.h, first.h) / 2 &&
+          isValidSingleWordName(t.str, true) && !INLINE_STOP_TOKEN_RE.test(t.str));
+        if (next) collected.push(next);
+      }
       const value = collected.map((t) => t.str).join(' ');
-      if (looksLikePersonName(value, true) || (isMultiTokenNameLabel && isValidSingleWordName(value, true))) {
+      const singleAllowed = isMultiTokenNameLabel || recipient;
+      if (looksLikePersonName(value, true) || (singleAllowed && isValidSingleWordName(value, true))) {
         addSpatialSpan(out, counter, line.page, 'NAME', collected, 0.95, `inline_${raw.slice(0, -1).toLowerCase()}`);
       }
       continue;
@@ -1748,7 +1761,7 @@ export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
   const issuerOwnedSegments = new Set<LineSegment>();
 
   for (const line of lines) {
-    extractInlineLabeledSpans(line, out, counter);
+    extractInlineLabeledSpans(line, page, out, counter);
   }
 
   for (const seg of segments) {

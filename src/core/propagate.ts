@@ -278,6 +278,9 @@ export function expandTiltedOcrNames(
     const words = (span.value ?? '').trim().split(/\s+/).filter((w) => w.length > 0);
     if (words.length !== 1) continue;
 
+    // An inline recipient starts immediately after its label. Looking
+    // farther left can pull the label or a nearby heading into the name.
+    if (span.anchorLabel === 'inline_recipient') continue;
     const leftCands = page.tokens
       .filter(
         (t) =>

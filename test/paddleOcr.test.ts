@@ -11,7 +11,7 @@ import { orchestrateRegionOcr } from '../src/core/ocrOrchestrate.ts';
 import { ocrWordToToken } from '../src/core/ocrText.ts';
 import { locateRange } from '../src/core/textGeometry.ts';
 import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
-import { PaddleOcrEngine } from '../src/core/paddle.ts';
+import { matchesCurrencyRetry, PaddleOcrEngine } from '../src/core/paddle.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 
 const io = { writeOut: vi.fn(), writeErr: vi.fn() };
@@ -60,6 +60,19 @@ it('uses BGR ImageNet normalization, exact stride and independent rounded scales
   expect(input.data[0]).toBeCloseTo(-0.485 / 0.229);
   expect(input.data[32 * 64]).toBeCloseTo((128 / 255 - 0.456) / 0.224);
   expect(input.data[2 * 32 * 64]).toBeCloseTo((1 - 0.406) / 0.225);
+});
+
+it('accepts re-read grouping only with the same digits, sign and decimal position', () => {
+  expect(matchesCurrencyRetry('$29507.35', '$29,507.35')).toBe(true);
+  expect(matchesCurrencyRetry('$29507.35', '$29507.35')).toBe(true);
+  expect(matchesCurrencyRetry('$69;522.43', '$69,522.43')).toBe(true);
+  expect(matchesCurrencyRetry('$69;522.43', '$6,952.243')).toBe(false);
+  expect(matchesCurrencyRetry('$43;50', '$4350')).toBe(false);
+  expect(matchesCurrencyRetry('$29507.35', '$29,507.36')).toBe(false);
+  expect(matchesCurrencyRetry('$29507.35', '$295,073.5')).toBe(false);
+  expect(matchesCurrencyRetry('-$39,070.50', '$39,070.50')).toBe(false);
+  expect(matchesCurrencyRetry('-$39,070.50', '-$39070.50')).toBe(false);
+  expect(matchesCurrencyRetry('$69;522.43', '$69.522.43')).toBe(false);
 });
 
 it('scores and expands a tilted DB contour at the configured variant threshold', async () => {

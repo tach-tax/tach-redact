@@ -6,11 +6,11 @@ const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
 export function detectorInput(image: PixelImage, scope: OcrScope) {
-  // Keep a higher resolution for sparse verification. Small regional crops
-  // may need magnification before the stride-32 detector can separate lines.
+  // Sparse verification permits a longer long side on elongated scans.
+  // All scopes keep the 960px short-side bound, so on near-square pages
+  // sparse and full-page inputs have the same resolution.
   const limit = scope === 'sparse' ? 1920 : 1536;
-  // The detector's largest activation scales with area. Bound both axes
-  // together so near-square pages cannot grow the native working set.
+  // Only small regional crops may be magnified before stride-32 rounding.
   const ratio = Math.min(scope === 'region' ? 1.5 : 1, limit / Math.max(image.width, image.height),
     960 / Math.min(image.width, image.height));
   const resize = (n: number) => Math.max(32, 32 * Math.round((n * ratio) / 32));
@@ -20,10 +20,12 @@ export function detectorInput(image: PixelImage, scope: OcrScope) {
     sy = image.height / height;
   const plane = width * height;
   const data = new Float32Array(plane * 3);
+  // Resolve lazy canvas readback once, outside the resampling loop.
+  const pixels = { width: image.width, height: image.height, stride: image.stride, data: image.data };
   const rgb = new Float32Array(3);
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
-      sample(image, (x + 0.5) * sx, (y + 0.5) * sy, rgb);
+      sample(pixels, (x + 0.5) * sx, (y + 0.5) * sy, rgb);
       for (let k = 0; k < 3; k++) {
         data[k * plane + y * width + x] = (rgb[2 - k]! / 255 - MEAN[k]!) / STD[k]!;
       }
@@ -157,7 +159,8 @@ export async function detectLines(
   if (dims.join() !== [1, 1, height, width].join() || map.length !== width * height) {
     throw new Error('Invalid PP-OCRv6 detector output.');
   }
-  for (const value of map) {
+  for (let i = 0; i < map.length; i++) {
+    const value = map[i]!;
     if (!(value >= 0 && value <= 1)) throw new Error('Invalid PP-OCRv6 detector probability.');
   }
   const visited = new Uint8Array(map.length);

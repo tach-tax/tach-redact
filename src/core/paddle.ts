@@ -1,7 +1,7 @@
 import { PADDLE_MODELS, type PaddleVariant } from './assets.ts';
 import { alignInk, decodeCtc, parseDictionary, type Emission } from './ctc.ts';
 import { detectLines } from './dbNet.ts';
-import { buildInkMask, findConnectedComponents, rgbaToLuma } from './inkMap.ts';
+import { INK_LUMA_THRESHOLD, buildInkMask, findConnectedComponents, rgbaToLuma } from './inkMap.ts';
 import { bboxUnion } from './geometry.ts';
 import type { OcrEngine, OcrResult, OcrScope, PixelImage } from './ocrEngine.ts';
 import type { OnnxSession, OrtRuntime } from './onnx.ts';
@@ -88,6 +88,21 @@ function words(
 
 const currency = /^[-+]?\$(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,4})?$/;
 
+/** Only accept a complete second reading of the same signed digits.
+ * An intact decimal point must not move during a grouping repair. */
+export function matchesCurrencyRetry(expected: string, observed: string): boolean {
+  if (!currency.test(observed)) return false;
+  if (currency.test(expected)) {
+    if (expected.includes(',')) return observed === expected;
+    return observed.replaceAll(',', '') === expected;
+  }
+  if (expected.includes(';')) {
+    // A confused thousands separator cannot justify a new decimal position.
+    return observed === expected.replaceAll(';', ',');
+  }
+  return observed.replace(/[.,]/g, '') === expected.replace(/[.,]/g, '');
+}
+
 // A short leading minus can fall outside DB's contour. Inspect a strip in
 // reading order (including quarter turns) before accepting a positive value.
 function extendLeft(l: Line, fraction: number): Line {
@@ -102,10 +117,13 @@ function possibleMinus(source: PixelImage, l: Line): boolean {
   const x = d.y - a.y, y = a.x - d.x;
   const { image } = rectify(source, [a, { x: a.x + x, y: a.y + y }, { x: d.x + x, y: d.y + y }, d]);
   const { width, height } = image;
-  const mask = buildInkMask({ width, height, data: rgbaToLuma(image.data, width, height) }, 175);
-  return findConnectedComponents(mask, width, height).some(c =>
-    c.width >= height * 0.12 && c.width <= height * 0.45 && c.width >= 2 * c.height &&
-    c.minY > height * 0.3 && c.maxY < height * 0.8 && c.maxX >= width * 0.4 && c.fillRatio > 0.55);
+  // A faint minus can fragment at the darker threshold, while a darker
+  // one can merge with adjacent ink at the lighter threshold. Check both.
+  const luma = { width, height, data: rgbaToLuma(image.data, width, height) };
+  return [175, INK_LUMA_THRESHOLD].some(threshold =>
+    findConnectedComponents(buildInkMask(luma, threshold), width, height).some(c =>
+      c.width >= height * 0.12 && c.width <= height * 0.45 && c.width >= 2 * c.height &&
+      c.minY > height * 0.3 && c.maxY < height * 0.8 && c.maxX >= width * 0.4 && c.fillRatio > 0.55));
 }
 
 function score(runs: readonly OcrWordBox[]): number {
@@ -234,23 +252,24 @@ export class PaddleOcrEngine implements OcrEngine {
       const ordered = [...samples, ...lines];
       for (const [index, group] of groups.entries()) {
         const word = group[0];
-        if (group.length !== 1 || !word || !/^[-+]?\$\d[\d.,]*$/.test(word.text)) continue;
+        if (group.length !== 1 || !word || !/^[-+]?\$\d[\d.,;]*$/.test(word.text)) continue;
         const original = ordered[index]!;
         const crop = flip ? reverse(original) : original;
         const malformed = !currency.test(word.text);
-        if (!malformed && (!word.text.startsWith('$') || !possibleMinus(image, crop))) continue;
-        // Re-read source pixels. Never invent punctuation or change digits.
+        const checkGrouping = /^[-+]?\$\d{4,}(?:\.\d+)?$/.test(word.text);
+        const checkSign = word.text.startsWith('$') && possibleMinus(image, crop);
+        if (!malformed && !checkGrouping && !checkSign) continue;
+        // A possible minus must be present in the new reading itself.
+        const expected = checkSign ? '-' + word.text : word.text;
         const [a, b, c, d] = extendLeft(crop, 0.4).quad;
         const shift = (p: typeof a, delta: number) => ({
           x: p.x + (d.x - a.x) * delta, y: p.y + (d.y - a.y) * delta,
         });
-        for (const extra of [0.1, -0.14, 0]) {
+        for (const extra of [0.1, -0.14, 0, -0.07]) {
           const adjusted = line([shift(a, -extra), shift(b, -extra), shift(c, extra), shift(d, extra)]);
           const [retry] = await this.batch(image, dpi, [adjusted]);
           const candidate = retry?.[0];
-          if (!candidate || retry.length !== 1 || !currency.test(candidate.text)) continue;
-          if (malformed ? candidate.text.replace(/[.,]/g, '') === word.text.replace(/[.,]/g, '')
-            : candidate.text === '-' + word.text) {
+          if (candidate && retry.length === 1 && matchesCurrencyRetry(expected, candidate.text)) {
             groups[index] = retry;
             break;
           }

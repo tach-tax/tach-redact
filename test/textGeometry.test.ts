@@ -6,6 +6,7 @@ import {
   UnigramTokenizer,
   asRasterBBox,
   burnAndRebuildPdf,
+  safePaddedBar,
   componentsStraddling,
   splitRawTextItemsToWordTokens,
   detectNerSpans,
@@ -431,4 +432,39 @@ it('falls back to the unwidened NER range when widening pulls in a glued digit',
   }, new UnigramTokenizer(tokenizerJson));
   expect(spans).toHaveLength(1);
   expect(spans[0]!.value).toBe('Jane Quillfeather');
+});
+
+it('keeps lateral SSN padding when a diagonal neighbor is already clear vertically', () => {
+  const span = {
+    id: 'id', page: 0, category: 'SSN', source: 'pattern', confidence: 1, tokenIndices: [],
+    bbox: { x: 23.48, y: 162.21, w: 48.51, h: 8.17 },
+  } as const;
+  const neighbor = { x: 18, y: 171.36, w: 5.4, h: 1.8 };
+  const bar = safePaddedBar(span, 432, 360, [
+    { page: 0, kind: 'DOLLAR', label: 'amount', tokenIndices: [], bbox: neighbor },
+  ], 2, new Map());
+  expect(bar.x).toBeCloseTo(span.bbox.x - 2);
+  expect(bar.y + bar.h).toBeLessThan(neighbor.y);
+});
+
+it.each(['#757575', '#757576'])('preserves every burned scan sample for %s', async color => {
+  const page = { ...fixture(), width: 72, height: 72, isImageOnly: true };
+  const source = canvas.createSurface(200, 200);
+  source.ctx.fillStyle = color;
+  source.ctx.fillRect(10, 20, 153, 87);
+  const expected = source.readRgba();
+  const burned = await burnAndRebuildPdf(new Uint8Array(), [page], [], [], {
+    async extractPages() { return [page]; },
+    async renderPageToSurface() {
+      return { surface: source, scale: 200 / 72, pageWidth: 72, pageHeight: 72 };
+    },
+  }, canvas, true);
+  const { surface } = await pdf.renderPageToSurface(burned.pdfBytes, 0, 200, 4096, canvas);
+  try {
+    const actual = surface.readRgba!();
+    expect(actual.length).toBe(expected.length);
+    expect(actual.every((sample, i) => sample === expected[i])).toBe(true);
+  } finally {
+    surface.dispose?.();
+  }
 });

@@ -65,3 +65,10 @@ it('bounds detector activation size on square scans while preserving independent
   expect(input.width * input.sx).toBeCloseTo(width);
   expect(input.height * input.sy).toBeCloseTo(height);
 });
+
+it('keeps sparse verification at full detail on elongated scans within the short-side budget', () => {
+  const width = 1920, height = 960;
+  const image = { width, height, stride: width * 4, data: new Uint8ClampedArray(width * height * 4) };
+  expect(detectorInput(image, 'fullPage')).toMatchObject({ width: 1536, height: 768 });
+  expect(detectorInput(image, 'sparse')).toMatchObject({ width, height });
+});
