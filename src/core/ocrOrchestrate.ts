@@ -1,4 +1,5 @@
-import { asOcrEngine, pixelImage, type OcrEngine } from './ocrEngine.ts';
+import { asOcrEngine } from './tesseractEngine.ts';
+import { pixelImage, validOrientation, type OcrEngine } from './ocrEngine.ts';
 import type { BBox, CanvasSurface, OcrAdapter, OcrWordBox } from './types.ts';
 
 export { orchestratePageOcr, type LowLevelOcrRunner } from './tesseractEngine.ts';
@@ -37,8 +38,9 @@ export async function orchestrateRegionOcr(
 
     const cropped = surface.cropRegion(px, py, pw, ph);
     try {
-      const { runs, orientation } = await engine.recognize(pixelImage(cropped), dpi, 'region');
-      const shifted = runs.map(w => ({
+      const result = await engine.recognize(pixelImage(cropped), dpi, 'region');
+      const orientation = validOrientation(result.orientation);
+      const shifted = result.runs.map(w => ({
         ...w,
         ...(orientation ? { angleDeg: w.angleDeg ?? -orientation } : {}),
         x0: w.x0 + px, y0: w.y0 + py, x1: w.x1 + px, y1: w.y1 + py,

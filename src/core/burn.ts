@@ -1,4 +1,4 @@
-import { partitionToken, type TextRange } from './textGeometry.ts';
+import { partitionToken, sensitiveEnvelope, type TextRange } from './textGeometry.ts';
 import {
   PDFDict,
   PDFDocument,
@@ -471,10 +471,13 @@ export async function burnAndRebuildPdf(
   const imageDecodeFailedPages: number[] = [];
 
   for (const page of pages) {
-    const pageRedactions = redactions.filter((r) => r.page === page.pageIndex);
+    const pageTokenByIdx = new Map(page.tokens.map(t => [t.tokenIndex, t]));
     const pageProtected = protectedSpans.filter((p) => p.page === page.pageIndex);
+    const pageRedactions = redactions.filter(r => r.page === page.pageIndex)
+      .map(span => ({ ...span, bbox: sensitiveEnvelope(span, pageTokenByIdx, pageProtected) }));
+    const targeted = new Set(pageRedactions.flatMap(span => span.tokenIndices));
     const boundaries = [...pageRedactions, ...pageProtected].flatMap(s => s.textRange ?? []);
-    const fragments = page.tokens.flatMap(t => partitionToken(t, boundaries));
+    const fragments = page.tokens.flatMap(t => partitionToken(t, targeted.has(t.tokenIndex) ? boundaries : []));
     const protectedTokenIndexSet = new Set<number>();
     for (const p of pageProtected) {
       for (const idx of p.tokenIndices) protectedTokenIndexSet.add(idx);
@@ -526,9 +529,6 @@ export async function burnAndRebuildPdf(
             )
           : undefined;
 
-      const pageTokenByIdx = new Map<number, PageToken>();
-      for (const t of page.tokens) pageTokenByIdx.set(t.tokenIndex, t);
-
       const targets = (s: RedactionSpan | ProtectedSpan, r: TextRange) =>
         s.textRange?.some(part => part.tokenIndex === r.tokenIndex && part.start < r.end && r.start < part.end)
           ?? s.tokenIndices.includes(r.tokenIndex);
@@ -559,7 +559,6 @@ export async function burnAndRebuildPdf(
         return bboxOverlapArea(tb, bar) / area >= TOKEN_MASK_COVERAGE;
       };
 
-      const targeted = new Set(pageRedactions.flatMap((span) => span.tokenIndices));
       const planningExclusions = new Set(targeted);
       const markPlanningExclusions = (span: RedactionSpan, bar: BBox): void => {
         for (const tok of page.tokens) {
@@ -701,8 +700,10 @@ export async function burnAndRebuildPdf(
           // neighbor. Try extending up to the guard and fail if still clipped.
           const siblings = survivingParts.filter(f => entry.span.tokenIndices.includes(f.range.tokenIndex))
             .map(f => toRaster(bboxFromToken(f.token)));
+          const firstIndex = entry.span.tokenIndices[0];
+          const angle = firstIndex === undefined ? 0 : (pageTokenByIdx.get(firstIndex)?.angleDeg ?? 0) - rotDeg;
           const findStraddling = (bar: RasterBBox) =>
-            componentsStraddling(preBurnGlyphMask, preBurnLuma.width, preBurnLuma.height, bar, scaleX, scaleY)
+            componentsStraddling(preBurnGlyphMask, preBurnLuma.width, preBurnLuma.height, bar, scaleX, scaleY, angle)
               .filter(c => !isNeighborComponent(c) ||
                 (bboxIntersects(c, rawSpanBar, -1 / Math.min(scaleX, scaleY)) &&
                   siblings.some(b => bboxIntersects(c, b, -1 / Math.min(scaleX, scaleY)))));

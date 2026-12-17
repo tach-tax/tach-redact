@@ -1,6 +1,6 @@
 import UPNG from '@pdf-lib/upng';
 import { asUprightBBox, unrotateBBoxFromUpright } from './geometry.ts';
-import type { OcrEngine, OcrResult, OcrScope, PixelImage } from './ocrEngine.ts';
+import { validOrientation, type OcrEngine, type OcrResult, type OcrScope, type PixelImage } from './ocrEngine.ts';
 import { mergeOcrPasses, sanitizeOcrWords } from './ocrText.ts';
 import { scoreOcrWords } from './tesseractTsv.ts';
 import type {
@@ -108,9 +108,15 @@ export class TesseractOcrEngine implements OcrEngine {
       return { runs: mergeOcrPasses(primary, sparse), orientation: 0 };
     }
 
+    return this.recognizePagePng(png, width, height, dpi);
+  }
+
+  async recognizePagePng(png: Uint8Array, width: number, height: number, dpi: number): Promise<OcrResult> {
+    if (this.disposed) throw new Error('OCR engine disposed.');
     const result = await this.adapter.recognizePage(png, width, height, dpi);
     if (!('words' in result)) return { runs: sanitizeOcrWords(result), orientation: 0 };
-    const { rotationDeg: orientation, uprightWidth, uprightHeight } = result;
+    const { uprightWidth, uprightHeight } = result;
+    const orientation = validOrientation(result.rotationDeg);
     const swapped = orientation === 90 || orientation === 270;
     const sx = (swapped ? height : width) / uprightWidth;
     const sy = (swapped ? width : height) / uprightHeight;
@@ -135,4 +141,8 @@ export class TesseractOcrEngine implements OcrEngine {
 
 export function fromLegacyOcrAdapter(adapter: LegacyAdapter): OcrEngine {
   return new TesseractOcrEngine(adapter);
+}
+
+export function asOcrEngine(ocr: OcrEngine | OcrAdapter): OcrEngine {
+  return 'recognize' in ocr ? ocr : fromLegacyOcrAdapter(ocr);
 }

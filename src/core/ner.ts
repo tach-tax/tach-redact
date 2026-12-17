@@ -257,6 +257,7 @@ export async function detectNerSpans(
   tokenizer: UnigramTokenizer,
   issuerTokenIndices?: ReadonlySet<number>,
 ): Promise<RedactionSpan[]> {
+  const tokens = new Map(page.tokens.map(t => [t.tokenIndex, t.str]));
   const lines = groupTokensIntoLines(page.tokens);
   const segments = splitLinesIntoSegments(lines, page.width);
   const blocks = buildNonTabularSegmentBlocks(segments, issuerTokenIndices);
@@ -278,7 +279,19 @@ export async function detectNerSpans(
       for (const ent of entities) {
         const ranges = intersectRanges(block.tokenRanges, ent.start, ent.end);
         if (!ranges.length) continue;
-        const located = selection(page, ranges);
+        // A window or BIO tag can end mid-word. Expand only runs touched by
+        // the entity, so adjacent labels and amounts stay outside the range.
+        const located = selection(page, ranges.map(r => {
+          let { start, end } = r;
+          for (const word of tokens.get(r.tokenIndex)!.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+            const limit = word.index + word[0].length;
+            if (word.index < r.end && limit > r.start) {
+              start = Math.min(start, word.index);
+              end = Math.max(end, limit);
+            }
+          }
+          return { ...r, start, end };
+        }));
         if (!isValidNerSpan(ent.category, located.value)) continue;
         const dedupKey = `${ent.category}:${JSON.stringify(located.textRange)}`;
         if (seenSpanKeys.has(dedupKey)) continue;

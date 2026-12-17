@@ -185,6 +185,8 @@ export interface RedactionSpan {
   readonly tokenIndices: readonly number[];
   /** In reading order. Absent for boxes and legacy whole-token selections. */
   readonly textRange?: readonly TextRange[];
+  readonly quality?: 'aligned' | 'estimated';
+  readonly uncertaintyPt?: number;
   readonly anchorLabel?: string;
   /** Internal only for propagation and in-memory self-audit; never serialized in RedactionReport. */
   readonly value?: string;

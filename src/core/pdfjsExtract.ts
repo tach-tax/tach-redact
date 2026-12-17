@@ -5,6 +5,7 @@ import {
   computeVectorOutlinedGlyphStats,
   extractAnnotationItems,
   type PdfOpsLike,
+  type TextOpVisibilityRecord,
 } from './annotations.ts';
 import {
   bboxOverlapArea,
@@ -54,15 +55,24 @@ export interface PdfJsModuleLike {
 
 /** Only trust advances for an exact, uninterrupted operator-to-item match.
  * A spaced TJ array or a partial match needs the estimated fallback. */
-function readGlyphs(args: unknown, text: string): RawTextItem['glyphs'] {
-  if (!Array.isArray(args) || !Array.isArray(args[0])) return undefined;
+function readGlyphs(
+  args: unknown, text: string, scale: number, op: TextOpVisibilityRecord | undefined,
+): RawTextItem['glyphs'] {
+  if (!op || !Array.isArray(args) || !Array.isArray(args[0])) return undefined;
   const glyphs: { text: string; advance: number }[] = [];
   for (const glyph of args[0] as readonly unknown[]) {
     if (!glyph || typeof glyph !== 'object' ||
         !('unicode' in glyph) || typeof glyph.unicode !== 'string' || !glyph.unicode ||
         !('width' in glyph) || typeof glyph.width !== 'number' || !Number.isFinite(glyph.width) ||
         glyph.width <= 0) return undefined;
-    glyphs.push({ text: glyph.unicode, advance: glyph.width });
+    // The text matrix already includes font size and horizontal scaling.
+    // pdf.js excludes trailing Tc from the reported item width.
+    const last = glyphs.length === args[0].length - 1;
+    const spacing = (last ? 0 : op.charSpacing) + (glyph.unicode === ' ' ? op.wordSpacing : 0);
+    if (spacing !== 0 && !(op.fontSize > 0)) return undefined;
+    const advance = scale * (glyph.width / 1000 + (spacing === 0 ? 0 : spacing / op.fontSize));
+    if (!(advance > 0) || !Number.isFinite(advance)) return undefined;
+    glyphs.push({ text: glyph.unicode, advance });
   }
   return glyphs.map(g => g.text).join('') === text ? glyphs : undefined;
 }
@@ -328,6 +338,7 @@ export async function extractPagesWithPdfjs(
         // Handles single-item Tj, gapped TJ arrays (multiple items from 1 showText op), and Tc-spaced runs.
         let invisibleText = false;
         let matchedOpIndex = -1;
+        let matchedOp: TextOpVisibilityRecord | undefined;
         const normItem = trimmed.replace(/\s+/g, '');
         const searchStart = Math.max(0, textOpCursor - 2);
         const searchEnd = Math.min(visAnalysis.textOps.length, textOpCursor + 32);
@@ -347,6 +358,7 @@ export async function extractPagesWithPdfjs(
           if (textMatches && posClose) {
             invisibleText = opRec.invisible;
             matchedOpIndex = opRec.opIndex;
+            matchedOp = opRec;
             // Only advance cursor past this op when the item consumed the whole op; keep cursor on op
             // when a single TJ/Tc op emits multiple textContent items.
             textOpCursor = normOp === normItem ? ci + 1 : ci;
@@ -370,7 +382,9 @@ export async function extractPagesWithPdfjs(
           }
         }
 
-        const glyphs = readGlyphs(opList.argsArray[matchedOpIndex], item.str);
+        const glyphs = item.width * vpScale > 0.5
+          ? readGlyphs(opList.argsArray[matchedOpIndex], item.str, Math.hypot(tx[0]!, tx[1]!), matchedOp)
+          : undefined;
         rawItems.push({
           ...(glyphs ? { glyphs } : {}),
           str: item.str,

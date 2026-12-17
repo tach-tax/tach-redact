@@ -93,3 +93,9 @@ describe('@tach-tax/redact core/browser zero-network invariant', () => {
     expect(hits).toEqual([]);
   });
 });
+
+it('keeps the OCR contract free of runtime dependencies and engine imports', () => {
+  const source = readFileSync(join(CORE_DIR, 'ocrEngine.ts'), 'utf8');
+  expect(source).not.toMatch(/\bimport(?!\s+type\b)|\bexport\s+(?:\*|\{)[^;]*\bfrom\b/);
+  expect(source).not.toMatch(/tesseract|@pdf-lib\/upng/i);
+});

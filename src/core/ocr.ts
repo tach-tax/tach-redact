@@ -15,7 +15,9 @@ import {
   mergeOcrRegions,
 } from './inkMap.ts';
 import { orchestrateRegionOcr } from './ocrOrchestrate.ts';
-import { asOcrEngine, pixelImage, type OcrEngine, type OcrResult } from './ocrEngine.ts';
+import { asOcrEngine } from './tesseractEngine.ts';
+import { validOrientation, type OcrEngine, type OcrResult } from './ocrEngine.ts';
+import { glyphUncertainty } from './textGeometry.ts';
 import { detectPdf417ByStartStopPatterns } from './pdf417Detect.ts';
 import { hasUntrustedChars } from './pdfjsExtract.ts';
 import type {
@@ -30,7 +32,6 @@ import type {
   PageData,
   PageToken,
   PdfExtractorAdapter,
-  RotationDegrees,
 } from './types.ts';
 
 const OCR_AUTO_MIN_CHARS = 10;
@@ -237,6 +238,8 @@ function ocrWordsToPageTokens(
     tokens.push({
       str: trimmed,
       recognitionConfidence: conf,
+      estimatedCharacters: true,
+      uncertaintyPt: glyphUncertainty({ str: trimmed, w: width, h: height, angleDeg: w.angleDeg ?? 0 }),
       ...(w.angleDeg ? { angleDeg: w.angleDeg } : {}),
       x,
       y,
@@ -482,7 +485,7 @@ export async function enrichPagesWithOcr(
       page.tokens.length === 0 && page.hasOpaqueAnnotations !== true && page.hasVectorOutlinedText !== true;
 
     const { width, height } = rendered.surface;
-    let result: OcrResult;
+    let recognizePage: () => Promise<OcrResult>;
     try {
       // Reuse the 300 DPI OCR render surface AND run a complementary 288 DPI pass on raster/scanned
       // pages so compact PDF417 symbols (0.40-0.55 pt modules or lightly skewed scans) are caught
@@ -608,11 +611,21 @@ export async function enrichPagesWithOcr(
       }
 
       // Path B: Full-Page OCR (pure scans, rotated scans, full-page vector-outlined PDFs, ocrMode='always')
-      result = await engine.recognize(pixelImage(rendered.surface), OCR_RENDER_DPI, 'fullPage');
+      // Detach only the representation needed by this engine. Neither path
+      // retains the 300 DPI backing store while recognition is in flight.
+      if (engine.recognizePagePng) {
+        const png = await rendered.surface.toPngBytes();
+        recognizePage = engine.recognizePagePng.bind(engine, png, width, height, OCR_RENDER_DPI);
+      } else {
+        if (!rendered.surface.readRgba) throw new Error('Canvas does not support RGBA readback.');
+        const image = { width, height, stride: width * 4, data: rendered.surface.readRgba() };
+        recognizePage = () => engine.recognize(image, OCR_RENDER_DPI, 'fullPage');
+      }
     } finally {
       rendered.surface.dispose?.();
     }
-    const rotDeg: RotationDegrees = result.orientation;
+    const result = await recognizePage();
+    const rotDeg = validOrientation(result.orientation);
     const swapped = rotDeg === 90 || rotDeg === 270;
     const uprightPageW = swapped ? rendered.pageHeight : rendered.pageWidth;
     const uprightPageH = swapped ? rendered.pageWidth : rendered.pageHeight;

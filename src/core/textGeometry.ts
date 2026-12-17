@@ -1,5 +1,5 @@
-import { bboxUnion, type RawTextItem, type OrientedRunBasis } from './geometry.ts';
-import type { BBox, PageData, PageToken, TextRange } from './types.ts';
+import { bboxIntersects, bboxUnion, isVerticalAngle, type RawTextItem, type OrientedRunBasis } from './geometry.ts';
+import type { BBox, PageData, PageToken, ProtectedSpan, RedactionSpan, TextRange } from './types.ts';
 
 export type { TextRange } from './types.ts';
 
@@ -25,6 +25,12 @@ export function intersectRanges(offsets: readonly TextRange[], start: number, en
     start: Math.max(0, start - r.start),
     end: Math.min(end, r.end) - r.start,
   }));
+}
+
+/** One average grapheme advance along the reading axis. */
+export function glyphUncertainty(t: Pick<PageToken, 'angleDeg' | 'str' | 'w' | 'h'>): number {
+  const extent = isVerticalAngle(t.angleDeg) ? t.h : t.w;
+  return extent / Math.max(1, [...segmenter.segment(t.str)].length);
 }
 
 function estimate(t: PageToken, from: number, to: number): BBox {
@@ -61,7 +67,7 @@ export function locateRange(
       boxes.push({ x: t.x, y: t.y, w: t.w, h: t.h });
       textRange.push(r);
       values.push(t.str);
-      uncertaintyPt = Math.max(uncertaintyPt, t.uncertaintyPt ?? 0);
+      uncertaintyPt = Math.max(uncertaintyPt, t.uncertaintyPt ?? glyphUncertainty(t));
       continue;
     }
     const units = [...segmenter.segment(t.str)];
@@ -81,7 +87,6 @@ export function locateRange(
       end = units.find(u => u.index >= end)?.index ?? t.str.length;
       changed = start !== prevStart || end !== prevEnd;
     }
-    if (t.estimatedCharacters) aligned = false;
     const selected = glyphs.filter(g => g.start < end && g.end > start);
     for (const g of selected) {
       boxes.push(g.bbox);
@@ -90,8 +95,11 @@ export function locateRange(
     uncertaintyPt = Math.max(uncertaintyPt, t.uncertaintyPt ?? 0);
     let covered = start;
     for (const g of selected) if (g.start <= covered) covered = Math.max(covered, g.end);
-    if (covered < end) {
+    if (t.estimatedCharacters || covered < end) {
       aligned = false;
+      uncertaintyPt = Math.max(uncertaintyPt, glyphUncertainty(t));
+    }
+    if (covered < end) {
       // Scanned words have no font metrics. Use the same advance estimates
       // as native runs with missing glyphs, especially for narrow separators.
       let first = 0;
@@ -115,12 +123,34 @@ export function locateRange(
 }
 
 export function selection(page: Pick<PageData, 'tokens'>, ranges: readonly TextRange[]) {
-  const { bbox, tokenIndices, textRange, value, uncertaintyPt: pad } = locateRange(page, ranges);
-  // Keep the entire sensitive envelope, even if protection must then flag a collision.
-  const envelope = pad > 0
-    ? { x: bbox.x - pad, y: bbox.y - pad, w: bbox.w + 2 * pad, h: bbox.h + 2 * pad }
-    : bbox;
-  return { bbox: envelope, tokenIndices, textRange, value };
+  // Keep protection and detection in the same nominal coordinate system.
+  // Expand individual uncertain boundaries when planning a mask.
+  return locateRange(page, ranges);
+}
+
+/** Padding and ink snapping may never cut into this minimum mask.
+ * Recompute each shared boundary independently, including for callers
+ * supplying ranges without detection metadata. */
+export function sensitiveEnvelope(
+  span: RedactionSpan, tokens: ReadonlyMap<number, PageToken>, protectedSpans: readonly ProtectedSpan[] = [],
+): BBox {
+  let bbox = span.bbox;
+  for (const range of span.textRange ?? []) {
+    const t = tokens.get(range.tokenIndex);
+    if (!t || (range.start === 0 && range.end === t.str.length)) continue;
+    const { bbox: cell, quality, uncertaintyPt: pad } = locateRange({ tokens: [t] }, range);
+    if (pad <= 0) continue;
+    const vertical = isVerticalAngle(t.angleDeg);
+    const dx = vertical ? 0 : pad;
+    const dy = vertical ? pad : 0;
+    const expanded = { x: cell.x - dx, y: cell.y - dy, w: cell.w + 2 * dx, h: cell.h + 2 * dy };
+    // No defensible cut between the two values. Cover the token and let
+    // protected-fragment accounting report the loss, even for tiny overlaps.
+    const collision = quality === 'estimated' && protectedSpans.some(p =>
+      p.tokenIndices.includes(t.tokenIndex) && bboxIntersects(expanded, p.bbox));
+    bbox = bboxUnion(collision ? [bbox, expanded, t] : [bbox, expanded]);
+  }
+  return bbox;
 }
 
 /** Partition before visibility testing, so hidden fragments cannot borrow ink
@@ -189,9 +219,15 @@ function computeOrientedSubBox(
 export function splitRawTextItemsToWordTokens(items: readonly RawTextItem[], page: number): PageToken[] {
   const tokens: PageToken[] = [];
   for (const item of items) {
-    const { glyphs, runBasis, ...fields } = item;
+    const { glyphs: metrics, runBasis, ...fields } = item;
     const words = [...item.str.matchAll(/\S+/g)];
     if (!words.length) continue;
+    const extent = runBasis?.advance ?? (isVerticalAngle(item.angleDeg) ? item.h : item.w);
+    // Never normalize unmeasured spacing or kerning into seemingly exact cells.
+    const glyphs = metrics && metrics.every(g => g.text && g.advance > 0) &&
+      metrics.map(g => g.text).join('') === item.str &&
+      Math.abs(metrics.reduce((sum, g) => sum + g.advance, 0) - extent) <= 0.01
+      ? metrics : undefined;
     const units = glyphs ?? Array.from(segmenter.segment(item.str),
       ({ segment }) => ({ text: segment, advance: charWeight(segment) }));
     const total = units.reduce((sum, u) => sum + u.advance, 0);
@@ -213,6 +249,7 @@ export function splitRawTextItemsToWordTokens(items: readonly RawTextItem[], pag
       const { bbox } = locateRange({ tokens: [run] }, range);
       tokens.push({
         ...run, ...bbox, str: m[0], tokenIndex: tokens.length,
+        ...(!glyphs ? { uncertaintyPt: glyphUncertainty({ ...base, ...bbox, str: m[0] }) } : {}),
         characters: characters.filter(c => c.start >= range.start && c.end <= range.end)
           .map(c => ({ ...c, start: c.start - range.start, end: c.end - range.start })),
         ...(words.length > 1 ? { isSubSpanSplit: true } : {}),

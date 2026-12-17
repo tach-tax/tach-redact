@@ -1,4 +1,5 @@
-import { asOcrEngine, type OcrEngine } from './ocrEngine.ts';
+import { asOcrEngine } from './tesseractEngine.ts';
+import type { OcrEngine } from './ocrEngine.ts';
 import { finalizeRedaction } from './finalize.ts';
 import { runSelfAudit, verifyOutputPixels } from './audit.ts';
 import { burnAndRebuildPdf, isOpaqueRedactionBar, type BurnedPageSurface, type BurnOutput } from './burn.ts';

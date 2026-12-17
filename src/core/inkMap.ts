@@ -1,4 +1,4 @@
-import { asRasterBBox, bboxOverlapArea, type RasterBBox } from './geometry.ts';
+import { asRasterBBox, bboxOverlapArea, isVerticalAngle, type RasterBBox } from './geometry.ts';
 import { detectPdf417ByStartStopPatterns } from './pdf417Detect.ts';
 import type { BBox, LumaImage } from './types.ts';
 
@@ -1364,7 +1364,9 @@ export function componentsStraddling(
   barPt: RasterBBox,
   scaleX: number,
   scaleY: number,
+  angleDeg = 0,
 ): RasterBBox[] {
+  const isHorizontalBar = !isVerticalAngle(angleDeg);
   const bx0 = Math.max(0, Math.floor(barPt.x * scaleX));
   const by0 = Math.max(0, Math.floor(barPt.y * scaleY));
   const bx1 = Math.min(width, Math.ceil((barPt.x + barPt.w) * scaleX));
@@ -1398,7 +1400,6 @@ export function componentsStraddling(
     const overlapY = Math.max(0, Math.min(c.maxY + 1, by1) - Math.max(c.minY, by0));
     if (overlapX <= 0 || overlapY <= 0) continue;
 
-    const isHorizontalBar = bx1 - bx0 >= by1 - by0;
     const sameAxisOverlap = isHorizontalBar
       ? overlapY / Math.max(1, c.height) >= 0.45
       : overlapX / Math.max(1, c.width) >= 0.45;

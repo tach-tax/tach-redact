@@ -1,10 +1,13 @@
-import { degrees, PDFDocument, StandardFonts } from 'pdf-lib';
+import { degrees, PDFDocument, setCharacterSpacing, setWordSpacing, StandardFonts } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
 import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
 import { NodePdfJsAdapter } from '../src/cli/pdfjsAdapter.ts';
 import {
   UnigramTokenizer,
+  asRasterBBox,
   burnAndRebuildPdf,
+  componentsStraddling,
+  splitRawTextItemsToWordTokens,
   detectNerSpans,
   detectPatternSpans,
   detectProtectedSpans,
@@ -207,7 +210,12 @@ it('clips surviving geometry to final pixel edges and withholds an amount if ano
 });
 
 it('does not verify a connected glyph that straddles the sensitive and protected ranges', async () => {
-  const page = fixture('SSN:000-00-1234$85,000');
+  const base = fixture('SSN:000-00-1234$85,000');
+  const page = { ...base, tokens: base.tokens.map(t => ({ ...t,
+    characters: Array.from(t.str, (_, start) => ({
+      start, end: start + 1, bbox: { x: 10 + start * 10, y: 20, w: 10, h: 10 },
+    })),
+  })) };
   const surface = canvas.createSurface(500, 200);
   surface.ctx.fillStyle = 'black';
   surface.ctx.fillRect(155, 20, 10, 9);
@@ -245,4 +253,138 @@ it('places an estimated OCR suffix after the fifth digit on a skewed proportiona
   // The fifth digit reaches the right edge of pixel 434 on the 200 dpi scan.
   expect(Math.floor(result.bbox.x * 200 / 72)).toBe(435);
   expect(result.quality).toBe('estimated');
+});
+
+it.each([['▁Label:', 'Jane'], ['▁Label:Ja', 'ne']])(
+  'widens NER pieces after %s before propagation and burning', async (label, firstPiece) => {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Courier);
+    doc.addPage([288, 180]).drawText('Label:Jane Quillfeather$85,000', { x: 20, y: 110, font, size: 10 });
+    const bytes = await doc.save();
+    const [page] = await pdf.extractPages(bytes);
+    const tokenizerJson = JSON.stringify({ model: { vocab: [
+      ['<s>', 0], [label, 0], ['</s>', 0], ['<unk>', 0], [firstPiece, 0], ['▁Quill', 0],
+      ['feather', 0], ['$85,000', 0],
+    ] } });
+    const spans = await detectNerSpans(page!, {
+      tokenizerJson,
+      async run({ seqLen, inputIds }) {
+        const logits = new Float32Array(seqLen * 5);
+        inputIds.forEach((id, i) => { logits[i * 5 + (id === 4n ? 1 : id === 5n ? 2 : 0)] = 10; });
+        return { logits, seqLen, numLabels: 5 };
+      },
+    }, new UnigramTokenizer(tokenizerJson));
+    expect(spans[0]).toMatchObject({ value: 'Jane Quillfeather', textRange: [
+      { tokenIndex: 0, start: 6, end: 10 }, { tokenIndex: 1, start: 0, end: 12 },
+    ] });
+    const repeat = { ...fixture('Jane', 'Quillfeather'), pageIndex: 1 };
+    expect(propagateDocumentWide([repeat], spans)[0]?.value).toBe('Jane Quillfeather');
+    const burned = await burnAndRebuildPdf(bytes, [page!], spans, detectProtectedSpans(page!), pdf, canvas, true);
+    const bar = burned.burnedBarsByPage.get(0)![0]!;
+    expect(bar.x + bar.w).toBeGreaterThanOrEqual(158);
+    for (const text of [burned.redactedText, burned.survivingPages[0]!.tokens.map(t => t.text).join(' '),
+      (await pdf.extractPages(burned.pdfBytes))[0]!.tokens.map(t => t.str).join(' ')]) {
+      expect(text).not.toMatch(/Jane|Quill|feather/);
+      expect(text).toContain('Label:');
+      expect(text).toContain('$85,000');
+    }
+  },
+);
+
+it('covers a separated edge digit and flags the adjacent protected amount for review on estimated OCR', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Courier);
+  const page = doc.addPage([288, 180]);
+  page.drawText('Summary of earnings', { x: 20, y: 150, font, size: 10 });
+  page.drawText('SSN:000-00-1234$85,000', { x: 20, y: 110, font, size: 10 });
+  const bytes = await doc.save();
+  const pages = await pdf.extractPages(bytes);
+  const source = pages[0]!;
+  const tokens = source.tokens.map(t => {
+    if (!t.str.startsWith('SSN:')) return t;
+    const { characters, ...rest } = t;
+    // Move the estimated right edge into the gap before the final digit.
+    return { ...rest, provenance: 'ocr' as const, x: 14, estimatedCharacters: true };
+  });
+  const estimated = { ...source, tokens };
+  const spans = detectPatternSpans(estimated, { redactEin: false });
+  const burned = await burnAndRebuildPdf(bytes, [estimated], spans, detectProtectedSpans(estimated), pdf, canvas, true);
+  const bar = burned.burnedBarsByPage.get(0)![0]!;
+  expect(bar.x + bar.w).toBeGreaterThanOrEqual(146);
+  expect(burned.redactedText).not.toMatch(/1234|85,000/);
+  expect(burned.visuallyOccludedProtectedCount).toBe(1);
+  expect(spans[0]).toMatchObject({ quality: 'estimated', value: '000-00-1234' });
+  expect(locateRange(estimated, spans[0]!.textRange!).uncertaintyPt).toBeGreaterThanOrEqual(6);
+  const result = await redactPdf(bytes, { canvas, ner, pdf: {
+    extractPages: async data => data === bytes
+      ? [{ ...source, tokens: [], isImageOnly: true, rawCharCount: 0 }] : pdf.extractPages(data),
+    renderPageToSurface: pdf.renderPageToSurface.bind(pdf),
+  }, ocrEngine: {
+    async recognize(input, _dpi, scope) {
+      const scale = input.width / 288;
+      return { orientation: 0, runs: scope === 'fullPage' ? tokens.map(t => ({
+        text: t.str, confidence: 99, x0: t.x * scale, y0: t.y * scale,
+        x1: (t.x + t.w) * scale, y1: (t.y + t.h) * scale,
+      })) : await ocr.recognizePage() };
+    },
+    async dispose() {},
+  } }, { ocrMode: 'always' });
+  expect(result.report.assurance.level, JSON.stringify(result.report.assurance)).toBe('review');
+  expect(result.report.assurance.reasons.map(r => r.code)).toContain('PROTECTED_TOKEN_DROPPED');
+  expect(result.audited).toBeUndefined();
+  // At 300 DPI the last digit spans x=433..458. Check the encoded PDF.
+  const { surface } = await pdf.renderPageToSurface(result.pdfBytes, 0, 300, 4096, canvas);
+  try {
+    expect(surface.sampleInkRatio(434, 263, 24, 28)).toBe(1);
+  } finally {
+    surface.dispose?.();
+  }
+});
+
+it('keeps untouched embedded amounts verbatim in PDF, text and audited tokens', async () => {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([288, 180]);
+  page.drawText('Total:$85,000', { x: 20, y: 150, size: 10 });
+  page.drawText('SSN:000-00-1234', { x: 20, y: 110, size: 10 });
+  const result = await redactPdf(await doc.save(), { pdf, canvas, ner, ocr }, { ocrMode: 'never' });
+  expect(result.redactedText).toContain('Total:$85,000');
+  expect(result.audited!.pages[0]!.tokens.map(t => t.text)).toContain('Total:$85,000');
+  expect((await pdf.extractPages(result.pdfBytes))[0]!.tokens.map(t => t.str)).toContain('Total:$85,000');
+  expect(result.report.selfAudit.protectedTokensPreserved).toBe(1);
+});
+
+it('checks the reading axis even for one-glyph bars narrower than the font height', () => {
+  const mask = new Uint8Array(40 * 40);
+  for (let y = 14; y < 22; y++) mask.fill(1, y * 40 + 11, y * 40 + 21);
+  const bar = asRasterBBox({ x: 15, y: 10, w: 5, h: 16 });
+  expect(componentsStraddling(mask, 40, 40, bar, 1, 1)).toHaveLength(1);
+  expect(componentsStraddling(mask, 40, 40, bar, 1, 1, 90)).toHaveLength(0);
+});
+
+it('rejects inconsistent native advances even if the glyph strings match', () => {
+  const str = 'A123';
+  const [token] = splitRawTextItemsToWordTokens([{
+    str, x: 10, y: 10, w: 30, h: 10, fontSize: 10, provenance: 'text',
+    glyphs: Array.from(str, text => ({ text, advance: 6 })),
+  }], 0);
+  expect(token).toMatchObject({ estimatedCharacters: true, uncertaintyPt: 7.5 });
+  expect(locateRange({ tokens: [token!] }, { tokenIndex: 0, start: 1, end: 4 }).quality).toBe('estimated');
+});
+
+it('uses measured PDF character spacing and falls back when word spacing splits the operator', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Courier);
+  const page = doc.addPage([288, 180]);
+  page.pushOperators(setCharacterSpacing(0.2));
+  page.drawText('SSN:000-00-1234$85,000', { x: 20, y: 110, font, size: 10 });
+  page.pushOperators(setWordSpacing(1));
+  page.drawText('A BCD', { x: 20, y: 60, font, size: 10 });
+  const [source] = await pdf.extractPages(await doc.save());
+  const [span] = detectPatternSpans(source!, { redactEin: false });
+  expect(span!.bbox.x).toBeCloseTo(44.8, 5);
+  expect(span!.bbox.w).toBeCloseTo(68.2, 5);
+  expect(span).toMatchObject({ quality: 'aligned', uncertaintyPt: 0 });
+  const split = source!.tokens.find(t => t.str === 'BCD')!;
+  expect(split.estimatedCharacters).toBe(true);
+  expect(split.uncertaintyPt).toBeGreaterThanOrEqual(6);
 });

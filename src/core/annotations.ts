@@ -232,6 +232,9 @@ export interface PdfOpsLike {
   readonly nextLine?: number;
   readonly setLeading?: number;
   readonly setTextRenderingMode?: number;
+  readonly setCharSpacing?: number;
+  readonly setWordSpacing?: number;
+  readonly setFont?: number;
   readonly showText?: number;
   readonly showSpacedText?: number;
   readonly nextLineShowText?: number;
@@ -579,6 +582,9 @@ export function computeVectorOutlinedGlyphStats(
 }
 
 export interface TextOpVisibilityRecord {
+  readonly charSpacing: number;
+  readonly wordSpacing: number;
+  readonly fontSize: number;
   readonly opIndex: number;
   readonly text: string;
   readonly originX: number;
@@ -630,6 +636,9 @@ export function analyzeOperatorListVisibility(
   interface GState {
     ctm: [number, number, number, number, number, number];
     trMode: number;
+    charSpacing: number;
+    wordSpacing: number;
+    fontSize: number;
     fillAlpha: number;
     strokeAlpha: number;
   }
@@ -637,6 +646,9 @@ export function analyzeOperatorListVisibility(
   let state: GState = {
     ctm: [1, 0, 0, 1, 0, 0],
     trMode: 0,
+    charSpacing: 0,
+    wordSpacing: 0,
+    fontSize: 0,
     fillAlpha: 1,
     strokeAlpha: 1,
   };
@@ -702,12 +714,7 @@ export function analyzeOperatorListVisibility(
   for (let i = 0; i < fnArray.length; i += 1) {
     const fn = fnArray[i];
     if (fn === ops.save) {
-      stack.push({
-        ctm: [...state.ctm],
-        trMode: state.trMode,
-        fillAlpha: state.fillAlpha,
-        strokeAlpha: state.strokeAlpha,
-      });
+      stack.push({ ...state, ctm: [...state.ctm] });
     } else if (fn === ops.restore || fn === ops.paintFormXObjectEnd || fn === ops.endAnnotation) {
       const prev = stack.pop();
       if (prev !== undefined) state = prev;
@@ -715,29 +722,26 @@ export function analyzeOperatorListVisibility(
       const m = toMatrix6(argsArray[i]);
       if (m !== null) state.ctm = mulMatrix(state.ctm, m);
     } else if (fn === ops.paintFormXObjectBegin) {
-      stack.push({
-        ctm: [...state.ctm],
-        trMode: state.trMode,
-        fillAlpha: state.fillAlpha,
-        strokeAlpha: state.strokeAlpha,
-      });
+      stack.push({ ...state, ctm: [...state.ctm] });
       const args = argsArray[i];
       if (Array.isArray(args)) {
         const m = toMatrix6(args[0]);
         if (m !== null) state.ctm = mulMatrix(state.ctm, m);
       }
     } else if (fn === ops.beginAnnotation) {
-      stack.push({
-        ctm: [...state.ctm],
-        trMode: state.trMode,
-        fillAlpha: state.fillAlpha,
-        strokeAlpha: state.strokeAlpha,
-      });
+      stack.push({ ...state, ctm: [...state.ctm] });
       const args = argsArray[i];
       if (Array.isArray(args)) {
         const m = toMatrix6(args[2]);
         if (m !== null) state.ctm = mulMatrix(state.ctm, m);
       }
+    } else if (fn === ops.setCharSpacing || fn === ops.setWordSpacing || fn === ops.setFont) {
+      const args = argsArray[i];
+      const value = Array.isArray(args) ? args[fn === ops.setFont ? 1 : 0] : undefined;
+      const metric = typeof value === 'number' ? value : NaN;
+      if (fn === ops.setFont) state.fontSize = metric;
+      else if (fn === ops.setCharSpacing) state.charSpacing = metric;
+      else state.wordSpacing = metric;
     } else if (ops.setTextRenderingMode !== undefined && fn === ops.setTextRenderingMode) {
       const args = argsArray[i];
       if (Array.isArray(args) && typeof args[0] === 'number') {
@@ -798,6 +802,10 @@ export function analyzeOperatorListVisibility(
         textMatrix = [...lineMatrix];
       }
       const args = argsArray[i];
+      if (fn === ops.nextLineSetSpacingShowText && Array.isArray(args)) {
+        state.wordSpacing = typeof args[0] === 'number' ? args[0] : NaN;
+        state.charSpacing = typeof args[1] === 'number' ? args[1] : NaN;
+      }
       const textArg =
         ops.nextLineSetSpacingShowText !== undefined && fn === ops.nextLineSetSpacingShowText && Array.isArray(args)
           ? args[2]
@@ -814,6 +822,9 @@ export function analyzeOperatorListVisibility(
         textOps.push({
           opIndex: i,
           text: trimmed,
+          charSpacing: state.charSpacing,
+          wordSpacing: state.wordSpacing,
+          fontSize: state.fontSize,
           originX: fullM[4],
           originY: fullM[5],
           invisible: isInvisibleMode || isTransparent,

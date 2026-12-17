@@ -216,6 +216,7 @@ export interface RawTextItem {
   readonly untrusted?: boolean;
   readonly angleDeg?: number;
   readonly runBasis?: OrientedRunBasis;
+  /** Advances in viewport points, including measured spacing. */
   readonly glyphs?: readonly { readonly text: string; readonly advance: number }[];
   readonly widgetRect?: BBox;
   readonly widgetCategory?: 'SSN' | 'COMB9';

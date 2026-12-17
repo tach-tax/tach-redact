@@ -1,5 +1,4 @@
-import { fromLegacyOcrAdapter } from './tesseractEngine.ts';
-import type { CanvasSurface, OcrAdapter, OcrWordBox, RotationDegrees } from './types.ts';
+import type { CanvasSurface, OcrWordBox, RotationDegrees } from './types.ts';
 
 /** Top-left RGBA8. Stride is in bytes. Borrowed for one recognize call. */
 export interface PixelImage {
@@ -22,6 +21,8 @@ export interface OcrResult {
 }
 
 export interface OcrEngine {
+  /** Optional native PNG path avoids full-page RGBA readback and re-encoding. */
+  recognizePagePng?(png: Uint8Array, width: number, height: number, dpi: number): Promise<OcrResult>;
   recognize(image: PixelImage, dpi: number, scope: OcrScope): Promise<OcrResult>;
   dispose(): Promise<void>;
 }
@@ -39,6 +40,6 @@ export function pixelImage(surface: CanvasSurface): PixelImage {
   };
 }
 
-export function asOcrEngine(ocr: OcrEngine | OcrAdapter): OcrEngine {
-  return 'recognize' in ocr ? ocr : fromLegacyOcrAdapter(ocr);
+export function validOrientation(value: unknown): RotationDegrees {
+  return value === 90 || value === 180 || value === 270 ? value : 0;
 }

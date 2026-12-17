@@ -8,7 +8,9 @@ import {
 } from 'pdf-lib';
 import type { BurnedPageSurface } from './burn.ts';
 import { bboxFromToken, groupTokensIntoLines, maskCoverage } from './geometry.ts';
-import { asOcrEngine, pixelImage, type OcrEngine, type OcrResult } from './ocrEngine.ts';
+import { glyphUncertainty, sensitiveEnvelope } from './textGeometry.ts';
+import { asOcrEngine } from './tesseractEngine.ts';
+import { pixelImage, validOrientation, type OcrEngine, type OcrResult } from './ocrEngine.ts';
 import { detectPatternSpans, normalizeForPatternDetection } from './patterns.ts';
 import { isTaxFormBoilerplate, isValidCusip, isValidIsin } from './protect.ts';
 import { detectSpatialSpans } from './spatial.ts';
@@ -426,9 +428,12 @@ export async function verifyOutputPixels(
       // Protruding text, digits and joined label/value tokens remain evidence.
       if (pageBars && !/[0-9:@/-]/.test(trimmed) &&
           maskCoverage({ x, y, w: width, h: height }, pageBars) >= 1 - 1e-9) continue;
+      const angleDeg = w.angleDeg ?? -validOrientation(recognized.orientation);
       tokens.push({
         str: trimmed,
-        angleDeg: w.angleDeg ?? -recognized.orientation,
+        angleDeg,
+        estimatedCharacters: true,
+        uncertaintyPt: glyphUncertainty({ str: trimmed, w: width, h: height, angleDeg }),
         recognitionConfidence: w.confidence,
         x,
         y,
@@ -459,13 +464,14 @@ export async function verifyOutputPixels(
       ocrUsed: true,
     };
 
+    const tokenByIndex = new Map(tokens.map(t => [t.tokenIndex, t]));
     const pageSeenBoxes: string[] = [];
     const pushFinding = (span: RedactionSpan, reason: string): void => {
       const key = `${Math.round(span.bbox.x / 4)}:${Math.round(span.bbox.y / 4)}:${span.category}`;
       if (pageSeenBoxes.includes(key)) return;
       pageSeenBoxes.push(key);
       findings.push({
-        page: span.page, category: span.category, bbox: span.bbox, confidence: span.confidence,
+        page: span.page, category: span.category, bbox: sensitiveEnvelope(span, tokenByIndex), confidence: span.confidence,
         ...(span.value !== undefined ? { value: span.value } : {}),
         id: `outpx_p${bp.pageIndex}_${counter}`,
         source: 'output_closure',
