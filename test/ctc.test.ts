@@ -88,4 +88,40 @@ describe('PP-OCRv6 alignment', () => {
       { x: 27, y: 5, w: 4, h: 15 },
     ]);
   });
+
+  it('does not shift boxes off by one when a broken glyph plus merged pair yields equal island count', () => {
+    const width = 100,
+      height = 20,
+      stride = width * 4;
+    const data = new Uint8ClampedArray(height * stride).fill(255);
+    function black(x: number, y: number, w: number, h: number) {
+      for (let j = y; j < y + h; j++)
+        for (let i = x; i < x + w; i++) data.fill(0, j * stride + i * 4, j * stride + i * 4 + 3);
+    }
+    // 5 ink islands for 5 glyphs, but NOT 1-to-1:
+    // '1' at 5..15, broken 'H' as two islands 25..28 & 31..34, '3' at 45..55, merged '4$' at 60..80
+    black(5, 4, 10, 12);
+    black(25, 4, 3, 12);
+    black(31, 4, 3, 12);
+    black(45, 4, 10, 12);
+    black(60, 4, 20, 12);
+    const result = alignInk(
+      { width, height, stride, data },
+      0,
+      [
+        { text: '1', a: 9, b: 11, start: 0, end: 1, confidence: 0.99 },
+        { text: 'H', a: 29, b: 31, start: 1, end: 2, confidence: 0.99 },
+        { text: '3', a: 49, b: 51, start: 2, end: 3, confidence: 0.99 },
+        { text: '4', a: 64, b: 66, start: 3, end: 4, confidence: 0.99 },
+        { text: '$', a: 74, b: 76, start: 4, end: 5, confidence: 0.99 },
+      ],
+      { frames: 100, modelWidth: 100, contentWidth: 100, leftPadding: 0 },
+    );
+    // '4' MUST land inside 60..80 (never shifted back to '3' at 45..55), and both '4' and '$' MUST be estimated!
+    expect(result[3]!.bbox.x).toBeGreaterThanOrEqual(60);
+    expect(result[3]!.estimated).toBe(true);
+    expect(result[4]!.estimated).toBe(true);
+    expect(result[0]!.bbox).toEqual({ x: 5, y: 4, w: 10, h: 12 });
+    expect(result[2]!.bbox).toEqual({ x: 45, y: 4, w: 10, h: 12 });
+  });
 });

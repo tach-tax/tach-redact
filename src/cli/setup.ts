@@ -42,7 +42,44 @@ export async function setup(argv: readonly string[]): Promise<string> {
       signal: AbortSignal.timeout(120_000),
     });
     if (!response.ok) throw new Error(`PP-OCRv6 download failed (HTTP ${response.status}).`);
-    const bytes = file.verify(new Uint8Array(await response.arrayBuffer()));
+    const MAX_ASSET_BYTES = 64 * 1024 * 1024;
+    const contentLength = Number(response.headers.get('content-length') ?? '0');
+    if (Number.isFinite(contentLength) && contentLength > MAX_ASSET_BYTES) {
+      throw new Error(`PP-OCRv6 download exceeded ${MAX_ASSET_BYTES}-byte safety cap.`);
+    }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    if (response.body) {
+      const reader = response.body.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_ASSET_BYTES) {
+            await reader.cancel();
+            throw new Error(`PP-OCRv6 download exceeded ${MAX_ASSET_BYTES}-byte safety cap.`);
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const buf = new Uint8Array(await response.arrayBuffer());
+      if (buf.byteLength > MAX_ASSET_BYTES) {
+        throw new Error(`PP-OCRv6 download exceeded ${MAX_ASSET_BYTES}-byte safety cap.`);
+      }
+      chunks.push(buf);
+      total = buf.byteLength;
+    }
+    const raw = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      raw.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const bytes = file.verify(raw);
     writeFileAtomic(file.path, bytes);
   }
   return `PP-OCRv6 ${variant} assets verified (SHA-256).`;

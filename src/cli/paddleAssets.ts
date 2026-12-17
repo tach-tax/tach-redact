@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { PADDLE_MODELS, type PaddleVariant } from '../core/assets.ts';
 
 export function paddleCacheDir(): string {
-  return join(process.env['XDG_CACHE_HOME']?.trim() || join(homedir(), '.cache'), 'tach-redact', 'ppocrv6');
+  const xdg = process.env['XDG_CACHE_HOME']?.trim();
+  const base = xdg && isAbsolute(xdg) ? xdg : join(homedir(), '.cache');
+  return join(base, 'tach-redact', 'ppocrv6');
 }
 
 export class PaddleAssetError extends Error {}

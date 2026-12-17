@@ -39,12 +39,15 @@ export async function createNodeAdapters(options: NodeRedactOptions & {
   readonly enableNer: boolean;
   readonly ocrMode: OcrMode;
 }): Promise<ManagedNodeAdapters> {
-  const paddle = options.ocrEngine === 'paddle' ? readPaddleAssets(options.variant, options.cacheDir) : undefined;
-  const pdf = new NodePdfJsAdapter();
-  const canvas = await NodeCanvasAdapter.create();
   // Separate input OCR policy (`ocrMode`) from post-burn output pixel verification (`verifyOutputPixels`)
   // so Node and Browser behave identically when `ocrMode: 'never'` and OCR assets are available.
   const needsOcrAdapter = options.ocrMode !== 'never' || options.verifyOutputPixels !== false;
+  const paddle =
+    needsOcrAdapter && options.ocrEngine === 'paddle'
+      ? readPaddleAssets(options.variant, options.cacheDir)
+      : undefined;
+  const pdf = new NodePdfJsAdapter();
+  const canvas = await NodeCanvasAdapter.create();
   const ocrDataResolved = needsOcrAdapter && !paddle ? resolveOcrDataPath(options.ocrDataPath) : null;
   // Parity with browser worker: never construct a throwing OCR adapter when eng.traineddata is absent;
   // let pipeline.ts emit a structured `blocked` result (`OCR_UNAVAILABLE`) for `ocrMode: 'always'`.

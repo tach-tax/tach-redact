@@ -129,8 +129,12 @@ export function alignInk(
       }
     }
   }
-  const islands: number[] = [];
-  for (let x = 0; x < width; x++) if (columns[x] && !columns[x - 1]) islands.push(x);
+  const islands: { start: number; end: number }[] = [];
+  for (let x = 0; x < width; x++) {
+    if (!columns[x]) continue;
+    if (!columns[x - 1]) islands.push({ start: x, end: x + 1 });
+    else islands.at(-1)!.end = x + 1;
+  }
   const centers = glyphs.map(({ a, b }) =>
     Math.min(
       width,
@@ -140,10 +144,18 @@ export function alignInk(
       ),
     ),
   );
+  // Only take the 1-island-per-glyph shortcut when EVERY CTC center sits inside
+  // its matching ink island (prevents 1 extra speck/broken stroke + 1 merged glyph pair
+  // from having equal counts and shifting character boxes off by one).
+  const exactIslands =
+    islands.length === glyphs.length &&
+    glyphs.every((_, i) => centers[i]! >= islands[i]!.start && centers[i]! < islands[i]!.end);
   const cuts = [0];
+  const uncertainCut = [false];
   for (let i = 1; i < glyphs.length; i++) {
-    if (islands.length === glyphs.length) {
-      cuts.push(islands[i]!);
+    if (exactIslands) {
+      cuts.push(islands[i]!.start);
+      uncertainCut.push(false);
       continue;
     }
     const prev = centers[i - 1]!,
@@ -161,8 +173,11 @@ export function alignInk(
       }
     }
     cuts.push(best);
+    const touchingInk = best > 0 && best < width && !!columns[best - 1] && !!columns[best];
+    uncertainCut.push(lo > hi || !!crossing[best] || touchingInk);
   }
   cuts.push(width);
+  uncertainCut.push(false);
   return glyphs.map((glyph, i) => {
     const a = cuts[i]!,
       b = cuts[i + 1]!;
@@ -181,6 +196,10 @@ export function alignInk(
     const bbox = empty
       ? { x: Math.min(width - 1, a), y: 0, w: Math.max(1, b - a), h: height }
       : { x: left, y: y0, w: right - left, h: y1 - y0 };
-    return { ...glyph, bbox, estimated: empty || !!crossing[a] || !!crossing[b] };
+    return {
+      ...glyph,
+      bbox,
+      estimated: empty || !!crossing[a] || !!crossing[b] || uncertainCut[i]! || uncertainCut[i + 1]!,
+    };
   });
 }
