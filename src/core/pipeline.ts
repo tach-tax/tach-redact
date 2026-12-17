@@ -19,7 +19,7 @@ import {
   collectIssuerOwnedTokenIndices,
   detectFormTypes,
   detectPageFormInstances,
-  detectSpatialSpans,
+  inspectSpatialFields,
 } from './spatial.ts';
 import { UnigramTokenizer } from './tokenizer.ts';
 import {
@@ -225,10 +225,13 @@ export async function redactPdf(
   }
 
   const rawCandidates: RedactionSpan[] = [];
+  const ambiguousPages = new Set<number>();
   let barcodeCounter = 0;
   for (const page of pages) {
     for (const s of detectPatternSpans(page, { redactEin })) rawCandidates.push(s);
-    for (const s of detectSpatialSpans(page, { redactEin })) rawCandidates.push(s);
+    const spatial = inspectSpatialFields(page, { redactEin });
+    rawCandidates.push(...spatial.spans);
+    if (spatial.ambiguous) ambiguousPages.add(page.pageIndex);
     // Redact detected 2D barcodes (QR / PDF417) by default
     for (const bb of page.barcodeBoxes ?? []) {
       rawCandidates.push({
@@ -363,6 +366,10 @@ export async function redactPdf(
         ocrMeanConf: p.ocrMeanConfidence ?? null,
       },
   );
+
+  for (const [index, c] of coverage.entries()) {
+    if (ambiguousPages.has(c.pageIndex)) coverage[index] = { ...c, ambiguousFields: true };
+  }
 
   const publicBoxes = toPublicBoxes(finalSpans, pages);
 

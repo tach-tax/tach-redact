@@ -6,6 +6,7 @@ export { orchestratePageOcr, type LowLevelOcrRunner } from './tesseractEngine.ts
 
 export interface RegionOcrResult {
   readonly words: readonly OcrWordBox[];
+  readonly ambiguousFields?: boolean;
   readonly regionIndex: number;
   /** @deprecated Always false. Crops are recognized independently. */
   readonly cacheHit: boolean;
@@ -48,7 +49,7 @@ export async function orchestrateRegionOcr(
         ...(orientation ? { angleDeg: w.angleDeg ?? -orientation } : {}),
         x0: w.x0 + px, y0: w.y0 + py, x1: w.x1 + px, y1: w.y1 + py,
       }));
-      results.push({ words: shifted, regionIndex: idx, cacheHit: false });
+      results.push({ ...(result.ambiguousFields && { ambiguousFields: true }), words: shifted, regionIndex: idx, cacheHit: false });
     } finally {
       cropped.dispose?.();
     }

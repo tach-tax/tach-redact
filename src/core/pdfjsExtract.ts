@@ -21,6 +21,7 @@ export interface PdfJsObjsLike {
 }
 
 export interface PdfJsPageLike {
+  cleanup?(): boolean;
   readonly rotate?: number;
   readonly objs?: PdfJsObjsLike;
   readonly commonObjs?: PdfJsObjsLike;
@@ -485,6 +486,9 @@ export async function extractPagesWithPdfjs(
         ...(annotExtracted.emptyAppearanceRects.length > 0 ? { emptyAppearanceRects: annotExtracted.emptyAppearanceRects } : {}),
         ...(annotExtracted.textWidgetRects.length > 0 ? { textWidgetRects: annotExtracted.textWidgetRects } : {}),
       });
+      // The document caches page proxies, including decoded image XObjects.
+      // Only token geometry is needed by later passes.
+      page.cleanup?.();
     }
 
     return pages;

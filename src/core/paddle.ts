@@ -1,6 +1,7 @@
 import { PADDLE_MODELS, type PaddleVariant } from './assets.ts';
 import { alignInk, decodeCtc, parseDictionary, type Emission } from './ctc.ts';
 import { detectLines } from './dbNet.ts';
+import { buildInkMask, findConnectedComponents, rgbaToLuma } from './inkMap.ts';
 import { bboxUnion } from './geometry.ts';
 import type { OcrEngine, OcrResult, OcrScope, PixelImage } from './ocrEngine.ts';
 import type { OnnxSession, OrtRuntime } from './onnx.ts';
@@ -85,6 +86,28 @@ function words(
   return result;
 }
 
+const currency = /^[-+]?\$(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,4})?$/;
+
+// A short leading minus can fall outside DB's contour. Inspect a strip in
+// reading order (including quarter turns) before accepting a positive value.
+function extendLeft(l: Line, fraction: number): Line {
+  const [a, b, c, d] = l.quad;
+  const x = (d.y - a.y) * fraction;
+  const y = (a.x - d.x) * fraction;
+  return line([{ x: a.x - x, y: a.y - y }, b, c, { x: d.x - x, y: d.y - y }]);
+}
+
+function possibleMinus(source: PixelImage, l: Line): boolean {
+  const [a, , , d] = extendLeft(l, 0.6).quad;
+  const x = d.y - a.y, y = a.x - d.x;
+  const { image } = rectify(source, [a, { x: a.x + x, y: a.y + y }, { x: d.x + x, y: d.y + y }, d]);
+  const { width, height } = image;
+  const mask = buildInkMask({ width, height, data: rgbaToLuma(image.data, width, height) }, 175);
+  return findConnectedComponents(mask, width, height).some(c =>
+    c.width >= height * 0.12 && c.width <= height * 0.45 && c.width >= 2 * c.height &&
+    c.minY > height * 0.3 && c.maxY < height * 0.8 && c.maxX >= width * 0.4 && c.fillRatio > 0.55);
+}
+
 function score(runs: readonly OcrWordBox[]): number {
   return runs.reduce((sum, r) => sum + r.text.length * (r.confidence / 100) ** 3, 0);
 }
@@ -119,7 +142,7 @@ export class PaddleOcrEngine implements OcrEngine {
   ) {
     const config = PADDLE_MODELS[variant];
     const dictionary = parseDictionary(yaml, config.classes);
-    const detector = await runtime.createSession(det);
+    const detector = await runtime.createSession(det, 'detector');
     try {
       return new PaddleOcrEngine(detector, await runtime.createSession(rec), dictionary, config.boxThreshold);
     } catch (err) {
@@ -171,12 +194,14 @@ export class PaddleOcrEngine implements OcrEngine {
     if (!lines.length) return { runs: [], orientation: 0 };
     // Compare opposite reading directions on representative long crops. DB
     // determines the axis but does not distinguish upside-down text.
+    const samples: Line[] = [];
     const normal: OcrWordBox[][] = [],
       flipped: OcrWordBox[][] = [];
     let forward = 0,
       backward = 0;
     while (lines.length && normal.length < 3) {
       const l = lines.pop()!;
+      samples.push(l);
       const opposite = reverse(l);
       const [a, b] =
         l.width <= 1600
@@ -192,16 +217,46 @@ export class PaddleOcrEngine implements OcrEngine {
     const groups = flip ? flipped : normal;
     for (let i = 0; i < lines.length; ) {
       let end = i + 1;
-      // Limit the padded batch to 3200 columns (about 30 MiB of Small CTC scores).
+      // Bound the usual CTC score buffer to about 15 MiB on Small.
+      // A longer individual line still runs alone at full width.
       while (
         end < lines.length &&
-        end - i < 8 &&
-        (end + 1 - i) * Math.max(320, Math.ceil(lines[end]!.width / 8) * 8) <= 3200
+        end - i < 4 &&
+        (end + 1 - i) * Math.max(320, Math.ceil(lines[end]!.width / 8) * 8) <= 1600
       )
         end++;
       const batch = lines.slice(i, end);
       groups.push(...(await this.batch(image, dpi, flip ? batch.map(reverse) : batch)));
       i = end;
+    }
+    let ambiguousFields = false;
+    if (scope !== 'sparse') {
+      const ordered = [...samples, ...lines];
+      for (const [index, group] of groups.entries()) {
+        const word = group[0];
+        if (group.length !== 1 || !word || !/^[-+]?\$\d[\d.,]*$/.test(word.text)) continue;
+        const original = ordered[index]!;
+        const crop = flip ? reverse(original) : original;
+        const malformed = !currency.test(word.text);
+        if (!malformed && (!word.text.startsWith('$') || !possibleMinus(image, crop))) continue;
+        // Re-read source pixels. Never invent punctuation or change digits.
+        const [a, b, c, d] = extendLeft(crop, 0.4).quad;
+        const shift = (p: typeof a, delta: number) => ({
+          x: p.x + (d.x - a.x) * delta, y: p.y + (d.y - a.y) * delta,
+        });
+        for (const extra of [0.1, -0.14, 0]) {
+          const adjusted = line([shift(a, -extra), shift(b, -extra), shift(c, extra), shift(d, extra)]);
+          const [retry] = await this.batch(image, dpi, [adjusted]);
+          const candidate = retry?.[0];
+          if (!candidate || retry.length !== 1 || !currency.test(candidate.text)) continue;
+          if (malformed ? candidate.text.replace(/[.,]/g, '') === word.text.replace(/[.,]/g, '')
+            : candidate.text === '-' + word.text) {
+            groups[index] = retry;
+            break;
+          }
+        }
+        if (groups[index] === group) ambiguousFields = true;
+      }
     }
     const runs = groups.flat();
     const votes = new Map<RotationDegrees, number>();
@@ -210,7 +265,7 @@ export class PaddleOcrEngine implements OcrEngine {
       votes.set(correction, (votes.get(correction) ?? 0) + run.text.length);
     }
     const orientation = [...votes].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 0;
-    return { runs, orientation };
+    return { runs, orientation, ...(ambiguousFields && { ambiguousFields }) };
   }
 
   public async dispose(): Promise<void> {

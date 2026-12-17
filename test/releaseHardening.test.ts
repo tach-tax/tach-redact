@@ -1671,6 +1671,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       'SSN: 900-00-1234',
       'Spouse Name: SAMPLE, JANE',
       'Dependent SSN: 900-00-1236',
+      'Home address: 81 Oak Lane',
     ];
     const w = [
       'Form W-2 Wage and Tax Statement 2025',
@@ -1690,14 +1691,14 @@ describe('Release hardening regressions (v0.3.0)', () => {
     }
     // Missing taxpayer SSN with spouse + dependent SSNs present -> EXPECTED_IDENTIFIER_MISSING
     const rMissingMain = await run(
-      await makeDoc([...j.slice(0, 3), j[4]!, 'Spouse SSN: 900-00-1235', j[5]!], 24),
+      await makeDoc([...j.slice(0, 3), j[4]!, 'Spouse SSN: 900-00-1235', ...j.slice(5)], 24),
     );
     expect(rMissingMain.report.assurance.reasons.some((x) => x.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(true);
     // 100pt stacked W-2s where second lacks SSN -> EXPECTED_IDENTIFIER_MISSING
     const rCompact = await run(await makeDoc([...w, w[0]!, w[1]!, w[3]!, w[4]!], 20));
     expect(rCompact.report.assurance.reasons.some((x) => x.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(true);
     // Valid joint 1040 (explicit Spouse SSN + generic SSN) & W-2 with trailing Form W-2 footer -> NO EXPECTED_IDENTIFIER_MISSING
-    const rGeneric = await run(await makeDoc([...j.slice(0, 5), 'SSN: 900-00-1235', j[5]!], 24));
+    const rGeneric = await run(await makeDoc([...j.slice(0, 5), 'SSN: 900-00-1235', ...j.slice(5)], 24));
     expect(rGeneric.report.assurance.reasons.some((x) => x.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(false);
     const rFooter = await run(await makeDoc([...w, 'Box 12 Code DD $5,000.00', 'Form W-2 2025'], 24));
     expect(rFooter.report.assurance.reasons.some((x) => x.code === 'EXPECTED_IDENTIFIER_MISSING')).toBe(false);
@@ -2013,6 +2014,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     p.drawText('Alex M', { x: 40, y: 696, size: 10, font: f });
     p.drawText(surname, { x: 220, y: 696, size: 10, font: f });
     p.drawText('900-00-1234', { x: 340, y: 696, size: 10, font: f });
+    p.drawText('Home address: 48 Maple Lane', { x: 40, y: 620, size: 10, font: f });
     p.drawText('1a Wages, salaries, tips .... $125,000.00', { x: 40, y: 650, size: 10, font: f });
     return new Uint8Array(await d.save());
   };
@@ -2058,6 +2060,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     slp.drawText('Form 1040 2025', { x: 40, y: 740, size: 12, font: slf });
     slp.drawText('Taxpayer Name: Alex Example', { x: 40, y: 710, size: 10, font: slf });
     slp.drawText('SSN: 900-00-1234', { x: 40, y: 690, size: 10, font: slf });
+    slp.drawText('Home address: 48 Maple Lane', { x: 40, y: 630, size: 10, font: slf });
     slp.drawText('1a Wages, salaries, tips .... $125,000.00', { x: 40, y: 660, size: 10, font: slf });
     const slRes = await redactPdfBufferNode(new Uint8Array(await ssnLabelDoc.save()), {
       enableNer: true,

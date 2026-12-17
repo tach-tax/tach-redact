@@ -8,6 +8,7 @@ import type { CanvasAdapter, CanvasSurface, LumaImage } from '../core/types.ts';
 interface NapiCanvasLike {
   width: number;
   height: number;
+  data?(): Uint8Array;
   getContext(type: '2d'): NapiCtx2DLike;
   toBuffer(mime: 'image/jpeg', quality?: number): Uint8Array;
   toBuffer(mime: 'image/png'): Uint8Array;
@@ -70,8 +71,8 @@ export class NodeCanvasSurface implements CanvasSurface {
 
   public constructor(mod: NapiCanvasModule, width: number, height: number) {
     this.mod = mod;
-    this.width = Math.max(1, Math.ceil(width));
-    this.height = Math.max(1, Math.ceil(height));
+    this.width = Math.max(1, Math.ceil(width - 1e-8));
+    this.height = Math.max(1, Math.ceil(height - 1e-8));
     this.canvas = mod.createCanvas(this.width, this.height);
     this.ctx = this.canvas.getContext('2d');
     this.ctx.fillStyle = '#FFFFFF';
@@ -83,7 +84,12 @@ export class NodeCanvasSurface implements CanvasSurface {
   }
 
   public readLuma(): LumaImage {
-    const rgba = this.readRgba();
+    // Opaque white-backed pages can be read synchronously from Skia's
+    // native pixels. Never retain this borrowed view across a draw/resize.
+    const pixels = this.canvas.data?.();
+    const rgba = pixels && pixels.byteLength === this.width * this.height * 4
+      ? new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength)
+      : this.readRgba();
     return {
       data: rgbaToLuma(rgba, this.width, this.height),
       width: this.width,

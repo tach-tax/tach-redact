@@ -14,6 +14,7 @@ export type OcrScope = 'fullPage' | 'sparse' | 'region';
 export type OcrRun = OcrWordBox;
 
 export interface OcrResult {
+  readonly ambiguousFields?: boolean;
   /** Always in original input pixels, including for internally rotated crops. */
   readonly runs: readonly OcrRun[];
   /** Clockwise correction to make the input upright. */

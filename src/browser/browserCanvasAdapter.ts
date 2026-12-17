@@ -71,8 +71,8 @@ export class BrowserCanvasSurface implements CanvasSurface {
   public readonly ctx: BrowserContext2D;
 
   public constructor(width: number, height: number) {
-    this.width = Math.max(1, Math.ceil(width));
-    this.height = Math.max(1, Math.ceil(height));
+    this.width = Math.max(1, Math.ceil(width - 1e-8));
+    this.height = Math.max(1, Math.ceil(height - 1e-8));
     const backing = makeBacking(this.width, this.height);
     this.canvas = backing.canvas;
     this.ctx = backing.ctx;

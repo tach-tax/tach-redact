@@ -18,7 +18,7 @@ import {
   isFinancialInstitutionText,
   isValidCusip,
 } from '../src/core/protect.ts';
-import { collectIssuerOwnedTokenIndices, detectSpatialSpans } from '../src/core/spatial.ts';
+import { collectIssuerOwnedTokenIndices, detectFormTypes, detectSpatialSpans, inspectSpatialFields } from '../src/core/spatial.ts';
 import { UnigramTokenizer } from '../src/core/tokenizer.ts';
 import type { PageData, RedactionSpan } from '../src/core/types.ts';
 
@@ -370,5 +370,70 @@ describe('geometry bboxUnion and bboxExpand regression', () => {
       { x: 10, y: 35, w: 40, h: 12 },
     ]);
     expect(out).toEqual({ x: 10, y: 20, w: 40, h: 27 });
+  });
+});
+
+describe('Recipient columns', () => {
+  it.each(['482 North Willow Road Unit 7', '482North Willow Road Unit 7', '482 North WillowRoad'])(
+    'finds %s beside the name without absorbing another column', address => {
+      const page = makePageFromLines([
+        { text: 'Recipient: Robin Example', x: 20, y: 25 },
+        { text: address, x: 225, y: 25 },
+        { text: '$3,665.21', x: 490, y: 25 },
+      ]);
+      expect(detectSpatialSpans(page, { redactEin: false }).filter(s => s.category === 'STREET_ADDRESS'))
+        .toMatchObject([{ value: address }]);
+    },
+  );
+
+  it('recognizes RSU statements as forms with recipient floors', () => {
+    const page = makePageFromLines([{ text: 'Restricted stock unit statement', x: 20, y: 12 }]);
+    expect(detectFormTypes([page])).toEqual(['RSU supplement']);
+  });
+
+  it('flags a corrupted comb even if the adjacent amount contributes enough digits', () => {
+    const page = makePageFromLines([
+      { text: 'Recipient SSN', x: 20, y: 12 },
+      { text: 'Proceeds', x: 220, y: 12 },
+      { text: 'SSN0 0 0001 885,000', x: 20, y: 33 },
+      { text: '$92.40', x: 250, y: 33 },
+    ], 0, true);
+    expect(inspectSpatialFields(page, { redactEin: false }).ambiguous).toBe(true);
+    const damaged = makePageFromLines([
+      { text: 'Payee TIN', x: 20, y: 12 },
+      { text: 'Unclear', x: 20, y: 33 },
+      { text: '1|2[0/4', x: 20, y: 54 },
+    ], 0, true);
+    expect(inspectSpatialFields({
+      ...damaged, tokens: damaged.tokens.map(t => ({ ...t, recognitionConfidence: 25 })),
+    }, { redactEin: false }).ambiguous).toBe(true);
+  });
+
+  it('detects a partial SSN in an aligned column when the header was unreadable', () => {
+    const page = makePageFromLines(
+      ['000-89-2001', '000-42-2002', '00-11-2003', '000-01-2004'].flatMap((text, i) => [
+        { text, x: 34, y: 35 + i * 20 },
+        { text: '$1,234.56', x: 200, y: 35 + i * 20 },
+      ]), 0, true,
+    );
+    expect(inspectSpatialFields(page, { redactEin: false }).ambiguous).toBe(true);
+  });
+
+  it('keeps following the SSN column past the first rows beside money without touching neighboring CUSIPs', () => {
+    const page = makePageFromLines([
+      { text: 'Recipient SSN', x: 20, y: 12 },
+      { text: 'Proceeds', x: 220, y: 12 },
+      { text: 'CUSIP', x: 400, y: 12 },
+      ...Array.from({ length: 16 }, (_, i) => [
+        { text: i === 15 ? '0 0 0 8 9 6 7 8 9' : '000451234', x: 20, y: 32 + i * 18 },
+        { text: '$5,679.10', x: 220, y: 32 + i * 18 },
+        { text: '037833100', x: 400, y: 32 + i * 18 },
+      ]).flat(),
+    ], 0, true);
+    const spans = detectSpatialSpans(page, { redactEin: false });
+    const ids = spans.filter(s => s.category === 'SSN');
+    expect(ids).toHaveLength(16);
+    expect(ids.at(-1)?.value).toBe('0 0 0 8 9 6 7 8 9');
+    expect(spans.every(s => s.bbox.x + s.bbox.w < 220)).toBe(true);
   });
 });

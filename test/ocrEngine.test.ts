@@ -204,3 +204,16 @@ it('retains the uncertainty margin when turning OCR ranges into box-only finding
     surface.dispose();
   }
 });
+
+it('keeps ambiguous financial-field evidence when translating a regional OCR result', async () => {
+  const surface = canvas.createSurface(200, 100);
+  try {
+    const results = await orchestrateRegionOcr({
+      recognize: async () => ({ runs: [word], orientation: 0, ambiguousFields: true }),
+      dispose: async () => {},
+    }, surface, 2, 2, [{ x: 20, y: 10, w: 40, h: 20 }]);
+    expect(results[0]).toMatchObject({ ambiguousFields: true, words: [{ x0: 45, y0: 30 }] });
+  } finally {
+    surface.dispose();
+  }
+});

@@ -18,6 +18,21 @@ function localPdfjsResourceOptions(): Record<string, unknown> {
   };
 }
 
+// A fresh PDF.js task transfers its input. For a single page of a large
+// statement, copy only the ranges PDF.js actually requests.
+class LocalRanges extends pdfjs.PDFDataRangeTransport {
+  private readonly bytes: Uint8Array;
+
+  constructor(bytes: Uint8Array) {
+    super(bytes.length, null, true);
+    this.bytes = bytes;
+  }
+
+  override requestDataRange(begin: number, end: number): void {
+    queueMicrotask(() => this.onDataRange(begin, new Uint8Array(this.bytes.subarray(begin, end))));
+  }
+}
+
 /**
  * Node pdfjs-dist adapter: delegates extraction to shared core `extractPagesWithPdfjs`
  * and always renders pages through pdf.js onto `NodeCanvasSurface` with local wasm/cmaps/fonts.
@@ -47,9 +62,10 @@ export class NodePdfJsAdapter implements PdfExtractorAdapter {
     readonly pageWidth: number;
     readonly pageHeight: number;
   }> {
-    const dataCopy = new Uint8Array(pdfBytes);
     const loadingTask = pdfjs.getDocument({
-      data: dataCopy,
+      ...(pdfBytes.length > 2 ** 20
+        ? { range: new LocalRanges(pdfBytes), disableStream: true, disableAutoFetch: true }
+        : { data: new Uint8Array(pdfBytes) }),
       ...localPdfjsResourceOptions(),
       verbosity: 0,
     });
@@ -74,7 +90,14 @@ export class NodePdfJsAdapter implements PdfExtractorAdapter {
         canvas: surface.canvas,
       };
       // pdfjs-dist legacy Node build accepts @napi-rs/canvas contexts while its .d.ts targets DOM CanvasRenderingContext2D.
-      await page.render(renderParams as Parameters<typeof page.render>[0]).promise;
+      try {
+        await page.render(renderParams as Parameters<typeof page.render>[0]).promise;
+      } catch (error) {
+        surface.dispose();
+        throw error;
+      } finally {
+        page.cleanup();
+      }
 
       return {
         surface,

@@ -9,7 +9,10 @@ export function detectorInput(image: PixelImage, scope: OcrScope) {
   // Keep a higher resolution for sparse verification. Small regional crops
   // may need magnification before the stride-32 detector can separate lines.
   const limit = scope === 'sparse' ? 1920 : 1536;
-  const ratio = Math.min(scope === 'region' ? 1.5 : 1, limit / Math.max(image.width, image.height));
+  // The detector's largest activation scales with area. Bound both axes
+  // together so near-square pages cannot grow the native working set.
+  const ratio = Math.min(scope === 'region' ? 1.5 : 1, limit / Math.max(image.width, image.height),
+    960 / Math.min(image.width, image.height));
   const resize = (n: number) => Math.max(32, 32 * Math.round((n * ratio) / 32));
   const width = resize(image.width),
     height = resize(image.height);

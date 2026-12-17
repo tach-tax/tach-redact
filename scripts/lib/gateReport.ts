@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { readdirSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { resolveModelPaths } from '../../src/cli/onnxAdapter.ts';
 import { resolveOcrDataPath } from '../../src/cli/ocrAdapter.ts';
@@ -20,10 +20,6 @@ function browserAssets(engine: Engine) {
     tokenizer: ner.tokenizerPath,
     ort: join(dirname(require.resolve('onnxruntime-web')), 'ort-wasm-simd-threaded.wasm'),
   };
-  const ortDir = dirname(paths.ort!);
-  for (const name of readdirSync(ortDir)) {
-    if (name.endsWith('.wasm') && name !== 'ort-wasm-simd-threaded.wasm') paths[name] = join(ortDir, name);
-  }
   for (const name of Object.keys(EXPECTED_PDFJS_WASM_SHA256S)) {
     paths[name] = join(dirname(require.resolve('pdfjs-dist/package.json')), 'wasm', name);
   }
@@ -295,7 +291,7 @@ export function report(rows: Score[], options: Options) {
       'Clean includes high-quality scans with layout stresses. Paired comparisons use common releases only.',
     '',
     'Latency is warm end-to-end document time divided by pages, weighted by page count. The separate 40-page statement ' +
-      'uses a fresh warmed process, RSS high-water growth and sampled JS heap growth. Asset sizes include the optional ONNX Runtime Web WASM variants. See oversized in JSON. ' +
+      'uses a fresh warmed process, RSS high-water growth and sampled JS heap growth. Asset sizes cover the selected browser engine, NER, PDF.js and the shipped threaded SIMD WASM runtime. See oversized in JSON. ' +
       'These CPU measurements do not qualify mobile browsers or downstream tax preparation.',
     '',
   ].join('\n');

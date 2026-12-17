@@ -23,7 +23,7 @@ import {
   type Score,
 } from '../scripts/lib/maskGrader.ts';
 import { compare, type report } from '../scripts/lib/gateReport.ts';
-import { engines, type Paint } from '../scripts/lib/benchmark.ts';
+import { engines, initialize, measure, type Paint } from '../scripts/lib/benchmark.ts';
 
 describe('Independent synthetic corpus', () => {
   it('repeats byte-for-byte with the same seed and changes across seeds', async () => {
@@ -229,6 +229,14 @@ it.runIf(cached)(
         expect(r.releasedIdentifiers).toBeGreaterThan(0);
         expect(r.warmMs.p95).toBeGreaterThan(0);
         expect(r.checks.heldOut).toBe(false);
+        expect(r.checks.assets).toBe(true);
+        expect(r.assets.ort).toBeGreaterThan(0);
+        expect(Object.keys(r.assets).some(name => /jsep|jspi|asyncify/.test(name))).toBe(false);
+        if (r.engine !== 'tesseract') {
+          expect(r.assets.detector).toBeGreaterThan(0);
+          expect(r.assets.recognizer).toBeGreaterThan(0);
+          expect(r).toMatchObject({ leaked: 0, altered: 0, obscured: 0 });
+        }
       }
       expect(readFileSync(join(dir, 'summary.md'), 'utf8')).toContain('FAIL');
     } finally {
@@ -237,3 +245,29 @@ it.runIf(cached)(
   },
   620000,
 );
+
+describe.runIf(cached)('Paddle release boundaries', () => {
+  for (const engine of ['paddle-tiny', 'paddle-small'] as const) {
+    it(engine + ' releases tight columns intact and withholds overlapping comb ink', async () => {
+      const session = await initialize(engine);
+      try {
+        // Multi-page schedule with adjacent ID and money, rotated decimal
+        // separators, and a cropped leading minus on a tilted or inverted scan.
+        for (const index of [22, 15, engine === 'paddle-tiny' ? 29 : 92]) {
+          const fixture = await syntheticDocument(index, 42);
+          const actual = await measure(fixture, session.adapters);
+          expect(actual.withheld, JSON.stringify(actual.reasons)).toBe(false);
+          expect(await grade(engine, fixture, actual)).toMatchObject({ leaked: 0, altered: 0, obscured: 0 });
+        }
+        const overlap = await measure(await syntheticDocument(31, 42), session.adapters);
+        expect(overlap.reasons).toContain('AMBIGUOUS_OCR_FIELD');
+        expect(overlap.withheld).toBe(true);
+        expect(overlap.output).toHaveLength(0);
+        expect(overlap.text).toBe('');
+        expect(overlap.audited).toBeUndefined();
+      } finally {
+        await session.dispose();
+      }
+    }, 240_000);
+  }
+});

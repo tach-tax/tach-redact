@@ -358,3 +358,28 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     }
   }, 60_000);
 });
+
+it.each(['W-2', '1099-B', '1099-INT', '1099-DIV', '1099-NEC', '1040', 'RSU supplement'])(
+  'denies verified when %s has a name and TIN but no street', form => {
+    const verdict = computeAssurance(cleanInput({
+      formTypesDetected: [form], totalRedactions: 2, countsByCategory: baseCounts({ STREET_ADDRESS: 0 }),
+    }));
+    expect(verdict.level).toBe('review');
+    expect(verdict.reasons).toContainEqual(expect.objectContaining({
+      code: 'EXPECTED_IDENTIFIER_MISSING', message: expect.stringContaining('STREET_ADDRESS'),
+    }));
+  },
+);
+
+it('does not let a ZIP+4 suffix satisfy a missing street on the same page', () => {
+  const bbox = { x: 0, y: 0, w: 1, h: 1 };
+  const boxes = (['NAME', 'SSN', 'STREET_ADDRESS'] as const).map(category => ({
+    category, bbox, normalizedBBox: bbox, id: category, page: 0, confidence: 1,
+    source: category === 'STREET_ADDRESS' ? 'pattern' as const : 'spatial' as const,
+  }));
+  const verdict = computeAssurance(cleanInput({
+    formsByPage: [{ pageIndex: 0, formTypes: ['W-2'] }], boxes,
+  }));
+  expect(verdict.level).toBe('review');
+  expect(verdict.reasons[0]?.message).toContain('STREET_ADDRESS');
+});

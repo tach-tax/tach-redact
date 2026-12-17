@@ -136,6 +136,7 @@ export interface PageCoverage {
   readonly explainedByOcr: number;
   readonly unexplained: number;
   readonly ocrMeanConf: number | null;
+  readonly ambiguousFields?: boolean;
   readonly unreadHandwritingRegions?: number;
 }
 
@@ -209,6 +210,7 @@ export type AssuranceLevel = 'verified' | 'review' | 'blocked';
 export type AssuranceReasonCode =
   | 'AUDIT_LEAK_OR_RESIDUAL'
   | 'RESIDUAL_PIXEL_FINDING'
+  | 'AMBIGUOUS_OCR_FIELD'
   | 'UNSCANNED_PAGE'
   | 'VISUAL_BAR_FAILED'
   | 'IMAGE_DECODE_FAILED'

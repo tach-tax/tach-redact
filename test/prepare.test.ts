@@ -26,7 +26,7 @@ async function statement(title: string, ...lines: string[]) {
   const doc = await PDFDocument.create();
   const page = doc.addPage([360, 240]);
   const font = await doc.embedFont(StandardFonts.Helvetica);
-  [title, "Recipient's TIN: 900-00-1234", "Recipient's name: ALEXANDER J VANCE", ...lines].forEach((text, i) =>
+  [title, "Recipient's TIN: 900-00-1234", "Recipient's name: ALEXANDER J VANCE", "Home address: 742 Evergreen Terrace", ...lines].forEach((text, i) =>
     page.drawText(text, { x: 20, y: 215 - i * 30, size: 10, font }));
   return doc.save();
 }

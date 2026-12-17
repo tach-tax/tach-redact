@@ -24,10 +24,10 @@ export interface FormIdentifierFloor {
  */
 export const FORM_FLOORS: Readonly<Record<string, FormIdentifierFloor>> = {
   'W-2': { formType: 'W-2', requireTin: true, requireName: true, requireStreetAddress: true },
-  '1099-B': { formType: '1099-B', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1099-DIV': { formType: '1099-DIV', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1099-INT': { formType: '1099-INT', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1099-NEC': { formType: '1099-NEC', requireTin: true, requireName: true, requireStreetAddress: false },
+  '1099-B': { formType: '1099-B', requireTin: true, requireName: true, requireStreetAddress: true },
+  '1099-DIV': { formType: '1099-DIV', requireTin: true, requireName: true, requireStreetAddress: true },
+  '1099-INT': { formType: '1099-INT', requireTin: true, requireName: true, requireStreetAddress: true },
+  '1099-NEC': { formType: '1099-NEC', requireTin: true, requireName: true, requireStreetAddress: true },
   '1099-MISC': { formType: '1099-MISC', requireTin: true, requireName: true, requireStreetAddress: false },
   '1099-R': { formType: '1099-R', requireTin: true, requireName: true, requireStreetAddress: false },
   '1099-SA': { formType: '1099-SA', requireTin: true, requireName: true, requireStreetAddress: false },
@@ -38,7 +38,8 @@ export const FORM_FLOORS: Readonly<Record<string, FormIdentifierFloor>> = {
   '1098-T': { formType: '1098-T', requireTin: true, requireName: true, requireStreetAddress: false },
   '1098-E': { formType: '1098-E', requireTin: true, requireName: true, requireStreetAddress: false },
   'K-1': { formType: 'K-1', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1040': { formType: '1040', requireTin: true, requireName: true, requireStreetAddress: false },
+  'RSU supplement': { formType: 'RSU supplement', requireTin: true, requireName: true, requireStreetAddress: true },
+  '1040': { formType: '1040', requireTin: true, requireName: true, requireStreetAddress: true },
 };
 
 export const LOW_OCR_CONFIDENCE_THRESHOLD = 55;
@@ -100,7 +101,9 @@ function checkFormFloors(input: AssuranceInput): { readonly messages: string[]; 
       for (const box of regionBoxes) {
         if (box.category === 'SSN' || box.category === 'ITIN') tin += 1;
         else if (box.category === 'NAME') name += 1;
-        else if (box.category === 'STREET_ADDRESS') addr += 1;
+        // The pattern layer masks ZIP+4 extensions separately. A postal
+        // suffix alone provides no evidence that the street was found.
+        else if (box.category === 'STREET_ADDRESS' && box.source !== 'pattern') addr += 1;
       }
 
       for (const formType of inst.formTypes) {
@@ -238,6 +241,12 @@ export function computeAssurance(report: AssuranceInput | RedactionReport): Assu
       'blocked',
       'One or more burned redaction bars failed opacity or glyph-coverage verification.',
     );
+  }
+
+  const ambiguous = report.coverage?.filter(c => c.ambiguousFields).map(c => c.pageIndex) ?? [];
+  if (ambiguous.length) {
+    addReason(reasons, 'AMBIGUOUS_OCR_FIELD', 'blocked',
+      'OCR could not separate or read an identifier or financial field safely.', ambiguous);
   }
 
   // --- REVIEW reasons ---

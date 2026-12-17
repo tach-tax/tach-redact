@@ -320,6 +320,7 @@ const FORM_SIGNATURES: readonly { readonly label: string; readonly re: RegExp }[
   { label: '1098', re: /\bform\s+1098\b|mortgage\s+interest\s+statement/i },
   { label: '1095-A', re: /\b1095-?a\b|health\s+insurance\s+marketplace\s+statement/i },
   { label: 'K-1', re: /\bschedule\s+k-?1\b/i },
+  { label: 'RSU supplement', re: /\b(?:rsu|restricted stock unit)\s+(?:tax\s+)?(?:supplement|statement)\b/i },
   { label: '1040', re: /\bform\s+1040\b|u\.?s\.?\s+individual\s+income\s+tax\s+return/i },
   { label: 'BROKERAGE_STATEMENT', re: /\b(?:consolidated|composite)\s+(?:tax\s+)?statement\b|\bbrokerage\s+statement\b/i },
 ];
@@ -1626,8 +1627,120 @@ export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolea
   return owned;
 }
 
+// A recipient block may put the street in a separate column, without
+// an address label or city/ZIP. Require a house number and a street suffix
+// here since the looser mailing-block heuristic also accepts numeric labels.
+function recipientStreets(
+  segments: readonly LineSegment[],
+  issuer: ReadonlySet<LineSegment>,
+  out: RedactionSpan[],
+  counter: { n: number },
+): void {
+  const labels = segments.filter(s => !issuer.has(s) &&
+    /\b(?:recipient|employee|taxpayer|participant|payee|beneficiary|holder|owner)\b/i.test(s.text));
+  for (const seg of segments) {
+    if (issuer.has(seg) || isNumericOrTabularSegment(seg)) continue;
+    // Skew may split a wide header into different text lines.
+    if (!labels.some(s => s.x <= seg.x && (s.lineIndex === seg.lineIndex ||
+        (s.xEnd <= seg.x && Math.abs(s.y - seg.y) <= Math.max(s.h, seg.h) * 1.5)))) continue;
+    const start = seg.tokens.findIndex(t => /^\d{1,6}(?:\p{L}+)?$/u.test(t.str));
+    if (start < 0) continue;
+    const tokens = seg.tokens.slice(start);
+    // OCR can omit either space in a numbered street. Normalize only for
+    // detection, keeping the original tokens and coordinates for the mask.
+    const address = tokens.map(t => t.str).join(' ')
+      .replace(/^(\d+)\s*[,;:]\s*/, '$1 ')
+      .replace(/^(\d+)(?=\p{L})/u, '$1 ')
+      .replace(/(\p{L})(street|road|avenue|boulevard|lane|drive|court|place|way|terrace)\b/iu, '$1 $2');
+    if (!STREET_START_RE.test(address) || !STREET_SUFFIX_RE.test(address) || CITY_STATE_ZIP_RE.test(address)) continue;
+    addSpatialSpan(out, counter, seg.page, 'STREET_ADDRESS', tokens, 0.94, 'recipient_street');
+  }
+}
+
+const ID_HEADER = /^(?:(?:recipient|employee|taxpayer|payee|participant)(?:'s|s)?\s+)?(?:ssn|tin|social security number)[:#]?$/i;
+
+// Follow the ID column through the table, irrespective of the presence of
+// currency in sibling columns. Short or overlong OCR runs are unsafe cuts.
+function inspectIdentifierColumns(page: PageData, lines: readonly TextLine[], segments: readonly LineSegment[]) {
+  const spans: RedactionSpan[] = [];
+  let ambiguous = false;
+  for (const header of segments) {
+    if (!ID_HEADER.test(header.text)) continue;
+    // A comb may be the only readable evidence below a heading. Broken
+    // grid strokes are often decoded as pipes, brackets or slashes.
+    if (page.ocrUsed && page.tokens.some(t =>
+      t.y > header.y + header.h && t.x >= header.x - 12 && t.x < header.nextSiblingX - 6 &&
+      (t.recognitionConfidence ?? 100) < 60 && /\d/.test(t.str) && /[\[\]|/\\].*[\[\]|/\\]/.test(t.str))) {
+      ambiguous = true;
+    }
+    let last = header.y + header.h;
+    for (const row of lines.slice(header.lineIndex + 1)) {
+      if (row.y - last > Math.max(32, header.h * 3)) break;
+      const cell = row.tokens.filter(t => t.x >= header.x - 12 && t.x < header.nextSiblingX - 6);
+      if (!cell.length || Math.abs(cell[0]!.x - header.x) > Math.max(20, header.h * 2)) break;
+      const text = cell.map(t => t.str).join(' ');
+      if (/\[REDACTED:/.test(text)) break;
+      const labeled = /^(?:ssn|tin)/i.test(text);
+      if (labeled && page.ocrUsed && row.text.includes('$') &&
+          !/^(?:ssn|tin)\s*[:#]?\s*(?:\d{3}[-. ]\d{2}[-. ]\d{4}|\d{9})(?=$|\s*[-+]?\$)/i.test(text)) {
+        ambiguous = true;
+        break;
+      }
+      const value = text.replace(/^(?:ssn|tin)\s*[:#{]?\s*/i, '').split(/[$,]/)[0]!.trim();
+      const digits = value.replace(/[\s.-]/g, '');
+      if (!/^\d+$/.test(digits)) {
+        if (page.ocrUsed && row.text.includes('$') && (text.match(/\d/g)?.length ?? 0) >= 4) ambiguous = true;
+        break;
+      }
+      last = row.y + row.h;
+      if (digits.length !== 9) {
+        if (page.ocrUsed && (labeled || digits.length >= 5) && row.text.includes('$')) ambiguous = true;
+        break;
+      }
+      if (labeled || /[$,]/.test(text)) continue;
+      if (/^\d{2}-\d{7}$/.test(value) || /^\d{5}-\d{4}$/.test(value)) break;
+      spans.push({
+        id: 'column_p' + page.pageIndex + '_' + spans.length, page: page.pageIndex,
+        category: 'SSN', confidence: 0.97, source: 'spatial', anchorLabel: 'ssn_column',
+        ...selection({ tokens: cell }, cell.map(wholeToken)),
+      });
+    }
+  }
+  // A degraded scan can lose the heading or turn grid lines into glyphs.
+  // Use aligned, hyphenated IDs to locate that column independently. Do
+  // not release broken digit groups or comb fragments inside it.
+  if (page.ocrUsed) {
+    const standard = /^\d{3}-\d{2}-\d{4}$/;
+    const ids = page.tokens.filter(t => standard.test(t.str));
+    if (ids.length >= 3) {
+      const left = ids[0]!.x;
+      const tolerance = Math.max(12, ids[0]!.h * 2);
+      const aligned = (t: PageToken) => Math.abs(t.x - left) <= tolerance;
+      if (ids.every(aligned)) {
+        const top = Math.min(...ids.map(t => t.y)) - 3 * tolerance;
+        const bottom = Math.max(...ids.map(t => t.y + t.h)) + 3 * tolerance;
+        const covered = new Set(spans.flatMap(s => s.tokenIndices));
+        for (const row of lines) {
+          if (row.y < top || row.y > bottom) continue;
+          const first = row.tokens.find(t => aligned(t) && /\d/.test(t.str));
+          if (!first || standard.test(first.str) || covered.has(first.tokenIndex)) continue;
+          if (/^(?:ssn|tin)[:#]?\d{3}-\d{2}-\d{4}(?:\$|$)/i.test(first.str)) continue;
+          const damaged = /\d{2,4}-\d{2,3}-\d{3,5}/.test(first.str) ||
+            (/[\[\]|/\\]/.test(first.str) && /\d.*\d/.test(first.str));
+          if (damaged || (row.text.includes('$') && !first.str.startsWith('$'))) ambiguous = true;
+        }
+      }
+    }
+  }
+  return { spans, ambiguous };
+}
+
 /** Layer 2: 2D Box-Anchor + Inline Key-Value + Column-Table Spatial Engine over a single page. */
 export function detectSpatialSpans(page: PageData, options: SpatialOptions): RedactionSpan[] {
+  return inspectSpatialFields(page, options).spans;
+}
+
+export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
   const lines = groupTokensIntoLines(page.tokens);
   const segments = splitLinesIntoSegments(lines, page.width);
   const out: RedactionSpan[] = [];
@@ -1684,8 +1797,11 @@ export function detectSpatialSpans(page: PageData, options: SpatialOptions): Red
     }
   }
 
+  recipientStreets(segments, issuerOwnedSegments, out, counter);
   detectUnanchoredAddressBlocks(segments, issuerOwnedSegments, page.ocrUsed, out, counter);
-  return out;
+  const columns = inspectIdentifierColumns(page, lines, segments);
+  out.push(...columns.spans);
+  return { spans: out, ambiguous: columns.ambiguous };
 }
 
 export { isFinancialInstitutionText };

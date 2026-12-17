@@ -560,6 +560,7 @@ export async function enrichPagesWithOcr(
         const coverage: PageCoverage = {
           pageIndex: page.pageIndex,
           basis: 'text+ocr',
+          ...(regionResults.some(r => r.ambiguousFields) && { ambiguousFields: true }),
           glyphClusters: inkGlyphClusters,
           explainedByText,
           explainedByOcr,
@@ -736,6 +737,7 @@ export async function enrichPagesWithOcr(
         (ocrFailedOrBlank ? Math.max(1, uprightClusters.length) : unreadClusters.length) +
         unreadHandwriting.length +
         suppressedBarcodeCount,
+      ...(result.ambiguousFields && { ambiguousFields: true }),
       ocrMeanConf: converted.tokens.length > 0 ? Math.round(converted.meanConf * 10) / 10 : 0,
       ...(unreadHandwriting.length > 0 ? { unreadHandwritingRegions: unreadHandwriting.length } : {}),
     };

@@ -484,9 +484,13 @@ export async function burnAndRebuildPdf(
     }
 
     const isScannedPage = page.isImageOnly || page.ocrUsed;
-    const renderDpi = isScannedPage ? Math.min(SCANNED_PAGE_DPI, digitalDpi) : digitalDpi;
+    // Preserve OCR resolution when a single word contains both an ID
+    // and money. Downsampling can fuse a terminal digit to the dollar sign.
     const rotDeg: RotationDegrees = page.ocrRotationDeg ?? 0;
-
+    const tightCut = pageRedactions.some(span => span.textRange?.some(r =>
+      pageProtected.some(p => p.tokenIndices.includes(r.tokenIndex)) &&
+      pageTokenByIdx.get(r.tokenIndex)?.characters?.length));
+    const renderDpi = isScannedPage ? (tightCut ? 300 : Math.min(SCANNED_PAGE_DPI, digitalDpi)) : digitalDpi;
     // Always render through pdf.js (`preferNativeRaster = false`) so OCR, preview, and burn match pixel-for-pixel.
     const rendered = await pdfAdapter.renderPageToSurface(
       sourcePdfBytes,
