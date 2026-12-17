@@ -701,7 +701,7 @@ export async function burnAndRebuildPdf(
           const siblings = survivingParts.filter(f => entry.span.tokenIndices.includes(f.range.tokenIndex))
             .map(f => toRaster(bboxFromToken(f.token)));
           const firstIndex = entry.span.tokenIndices[0];
-          const angle = firstIndex === undefined ? 0 : (pageTokenByIdx.get(firstIndex)?.angleDeg ?? 0) - rotDeg;
+          const angle = (firstIndex === undefined ? 0 : (pageTokenByIdx.get(firstIndex)?.angleDeg ?? 0)) - rotDeg;
           const findStraddling = (bar: RasterBBox) =>
             componentsStraddling(preBurnGlyphMask, preBurnLuma.width, preBurnLuma.height, bar, scaleX, scaleY, angle)
               .filter(c => !isNeighborComponent(c) ||

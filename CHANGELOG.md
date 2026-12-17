@@ -5,7 +5,7 @@ All notable changes to `@tach-tax/redact` are documented in this file.
 ## [Unreleased]
 
 ### Security, Correctness & Architecture
-- `locateRange` keeps UTF-16 offsets through detection and burn. Glyph boxes and rotation-aware estimates isolate sub-token identifiers and ZIP+4 suffixes while preserving adjacent amounts in the PDF, text output and audited document.
+- `locateRange` keeps UTF-16 offsets through detection and burn. Aligned glyph boxes isolate sub-token identifiers and ZIP+4 suffixes while preserving adjacent amounts in the PDF, text output, and audited document; estimated geometry pads interior cut boundaries safely (clamped to the token's outer edges), covers colliding shared tokens, and reports protected-fragment loss.
 - `OcrEngine` accepts page, region and sparse requests and returns boxes in the original input pixels. Tesseract remains the offline backend. Legacy `OcrAdapter` callers remain supported, and each crop is recognized independently.
 - **Unified post-burn surviving-token finalization & `AuditedDocument` capability boundary:** Computes surviving tokens strictly after final bar extension, merging, pixel rounding, and deskew so the rebuilt PDF text layer, `--text-out`, and `survivingPages` always share one post-burn projection. Issues a nominal, deeply frozen, brand-checked `AuditedDocument` handle exclusively from finalization for `verified` runs (never for `review`, `blocked`, or `allowUnverified`).
 - **Solid opaque black masks:** Paints solid opaque black bars without white raster text labels (preserving `[REDACTED:<CATEGORY>]` placeholders in the rebuilt text layer and preview UI), strengthening raw and re-encoded mask opacity checks and narrowing post-burn OCR noise suppression to opacity-verified bars only.

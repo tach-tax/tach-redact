@@ -140,14 +140,32 @@ export function sensitiveEnvelope(
     if (!t || (range.start === 0 && range.end === t.str.length)) continue;
     const { bbox: cell, quality, uncertaintyPt: pad } = locateRange({ tokens: [t] }, range);
     if (pad <= 0) continue;
-    const vertical = isVerticalAngle(t.angleDeg);
-    const dx = vertical ? 0 : pad;
-    const dy = vertical ? pad : 0;
-    const expanded = { x: cell.x - dx, y: cell.y - dy, w: cell.w + 2 * dx, h: cell.h + 2 * dy };
+    // Pad only interior cut boundaries (never past the token's outer edges, so
+    // an estimated range cannot spill across a word gap into a neighboring token).
+    const padStart = range.start > 0 ? pad : 0;
+    const padEnd = range.end < t.str.length ? pad : 0;
+    const quadrant = ((Math.round((t.angleDeg ?? 0) / 90) % 4) + 4) % 4;
+    let x0 = cell.x;
+    let y0 = cell.y;
+    let x1 = cell.x + cell.w;
+    let y1 = cell.y + cell.h;
+    if (quadrant === 0) {
+      x0 = Math.max(t.x, x0 - padStart);
+      x1 = Math.min(t.x + t.w, x1 + padEnd);
+    } else if (quadrant === 2) {
+      x0 = Math.max(t.x, x0 - padEnd);
+      x1 = Math.min(t.x + t.w, x1 + padStart);
+    } else if (quadrant === 1) {
+      y0 = Math.max(t.y, y0 - padStart);
+      y1 = Math.min(t.y + t.h, y1 + padEnd);
+    } else {
+      y0 = Math.max(t.y, y0 - padEnd);
+      y1 = Math.min(t.y + t.h, y1 + padStart);
+    }
+    const expanded = { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
     // No defensible cut between the two values. Cover the token and let
     // protected-fragment accounting report the loss, even for tiny overlaps.
-    const collision = quality === 'estimated' && protectedSpans.some(p =>
-      p.tokenIndices.includes(t.tokenIndex) && bboxIntersects(expanded, p.bbox));
+    const collision = quality === 'estimated' && protectedSpans.some(p => bboxIntersects(expanded, p.bbox));
     bbox = bboxUnion(collision ? [bbox, expanded, t] : [bbox, expanded]);
   }
   return bbox;

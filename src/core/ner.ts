@@ -280,8 +280,10 @@ export async function detectNerSpans(
         const ranges = intersectRanges(block.tokenRanges, ent.start, ent.end);
         if (!ranges.length) continue;
         // A window or BIO tag can end mid-word. Expand only runs touched by
-        // the entity, so adjacent labels and amounts stay outside the range.
-        const located = selection(page, ranges.map(r => {
+        // the entity, so adjacent labels and amounts stay outside the range;
+        // if widening pulls in a glued digit that fails validation (e.g. "Quillfeather1"),
+        // fall back to the unwidened entity range rather than dropping the name.
+        const widened = selection(page, ranges.map(r => {
           let { start, end } = r;
           for (const word of tokens.get(r.tokenIndex)!.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
             const limit = word.index + word[0].length;
@@ -292,6 +294,9 @@ export async function detectNerSpans(
           }
           return { ...r, start, end };
         }));
+        const located = isValidNerSpan(ent.category, widened.value)
+          ? widened
+          : selection(page, ranges);
         if (!isValidNerSpan(ent.category, located.value)) continue;
         const dedupKey = `${ent.category}:${JSON.stringify(located.textRange)}`;
         if (seenSpanKeys.has(dedupKey)) continue;

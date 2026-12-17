@@ -16,6 +16,7 @@ import {
   propagateDocumentWide,
   redactPdf,
 } from '../src/core/index.ts';
+import { sensitiveEnvelope } from '../src/core/textGeometry.ts';
 import type { OnnxNerAdapter, PageData, PageToken } from '../src/core/types.ts';
 
 const pdf = new NodePdfJsAdapter();
@@ -387,4 +388,47 @@ it('uses measured PDF character spacing and falls back when word spacing splits 
   const split = source!.tokens.find(t => t.str === 'BCD')!;
   expect(split.estimatedCharacters).toBe(true);
   expect(split.uncertaintyPt).toBeGreaterThanOrEqual(6);
+});
+
+it('does not pad estimated outer token edges across a word gap into a neighboring protected date', async () => {
+  const ssnToken = {
+    str: 'SSN:000-00-1234', tokenIndex: 0, page: 0, x: 20, y: 40, w: 79.5, h: 10,
+    fontSize: 10, provenance: 'ocr' as const, uncertaintyPt: 5.3,
+  };
+  const dateToken = {
+    str: '12/31/2024', tokenIndex: 1, page: 0, x: 102.5, y: 40, w: 50, h: 10,
+    fontSize: 10, provenance: 'ocr' as const,
+  };
+  const page: PageData = {
+    pageIndex: 0, width: 288, height: 180, isImageOnly: true, ocrUsed: true, rawCharCount: 0,
+    tokens: [ssnToken, dateToken],
+  };
+  const [span] = detectPatternSpans(page, { redactEin: false });
+  expect(span).toBeDefined();
+  const protectedSpans = detectProtectedSpans(page);
+  expect(protectedSpans.some(p => p.tokenIndices.includes(1))).toBe(true);
+  const env = sensitiveEnvelope(span!, new Map([[0, ssnToken], [1, dateToken]]), protectedSpans);
+  // Outer right edge of SSN:000-00-1234 stays at 99.5pt, leaving the 3pt gap to 102.5pt intact.
+  expect(env.x + env.w).toBeLessThanOrEqual(ssnToken.x + ssnToken.w + 1e-6);
+  expect(env.x + env.w).toBeLessThan(dateToken.x);
+});
+
+it('falls back to the unwidened NER range when widening pulls in a glued digit', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Courier);
+  doc.addPage([288, 180]).drawText('Jane Quillfeather1', { x: 20, y: 110, font, size: 10 });
+  const [page] = await pdf.extractPages(await doc.save());
+  const tokenizerJson = JSON.stringify({ model: { vocab: [
+    ['<s>', 0], ['</s>', 0], ['<unk>', 0], ['▁Jane', 0], ['▁Quillfeather', 0], ['1', 0],
+  ] } });
+  const spans = await detectNerSpans(page!, {
+    tokenizerJson,
+    async run({ seqLen, inputIds }) {
+      const logits = new Float32Array(seqLen * 5);
+      inputIds.forEach((id, i) => { logits[i * 5 + (id === 3n ? 1 : id === 4n ? 2 : 0)] = 10; });
+      return { logits, seqLen, numLabels: 5 };
+    },
+  }, new UnigramTokenizer(tokenizerJson));
+  expect(spans).toHaveLength(1);
+  expect(spans[0]!.value).toBe('Jane Quillfeather');
 });
