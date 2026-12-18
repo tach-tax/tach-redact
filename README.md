@@ -24,7 +24,7 @@ Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/S
 
 ## Quick Start (CLI)
 
-Install the native canvas renderer and ONNX Runtime, then run `tach-redact setup` once to download and verify PP-OCRv6 Tiny (6.24 MB). Redaction runs offline.
+Install the native canvas renderer and ONNX Runtime, then run `tach-redact setup` once to download and verify PP-OCRv6 Tiny (6.30 MB). Redaction runs offline.
 
 ```bash
 # 1. Install the CLI and its rendering and OCR dependencies
@@ -59,7 +59,7 @@ Tach Redact reviews a PDF or folder in order. It prints neutral labels, availabl
 
 Verified documents can contribute W-2 boxes 1 and 2, 1099-INT box 1, 1099-DIV boxes 1a and 1b, and 1099-NEC box 1. Each value preserves printed digits and points to a one-based page, page-local token IDs and bounds in top-left PDF points. Missing or ambiguous fields are omitted. Unrecognized pages contribute monetary figures only. Review and blocked entries contain only a label and status, even after approval. Approved batches exit 1 if any file was blocked, 3 if any still need review, otherwise 0.
 
-For local inspection, `--layout-json` writes surviving words, lines and tables. `--text-stdout` prints the surviving lines. Both require verification and exclude runs with `--allow-unverified`. The browser worker includes `auditedFiguresText` and `auditedLayout` on verified `result` messages under the same conditions. Inspect these sensitive outputs before sharing.
+For local inspection, `--layout-json` writes surviving words, lines and tables. `--text-stdout` prints the surviving lines. Both require verification and exclude runs with `--allow-unverified`. Inspect these sensitive outputs before sharing.
 
 Optionally pass `--layout-provider "/absolute/path/to/program --option"` to `prepare` or `--layout-json`. Use only a trusted, isolated local program. It runs with your system permissions. Each invocation receives one JSON line with `pageIndex`, `width`, `height` and `survivingBoxes` (IDs and rectangles only). Return one JSON array of tables on one line, each with `bounds` and `cells` containing `row`, `column` and `bounds`. Rectangles use `{x,y,w,h}`. Tach Redact rebuilds text from verified words and keeps tables out of approved JSON. Invalid responses, responses over 1 MiB and runs exceeding 30 seconds fail closed.
 
@@ -140,6 +140,8 @@ Verified in-process results include an optional `result.audited` handle. Its rea
 ### Copy redacted text in the browser
 
 `formatAuditedText` groups surviving lines and figures under one-based page headings. It accepts only the in-process audited handle. For a shorter figures summary, use the existing preparation helper with a neutral label. Inspect the text before pasting it into a chat.
+
+The browser worker sends this text as `auditedText` on `result` messages only when the run is `verified` and `allowUnverified` is off. It sends no other document text: review and overridden results carry the PDF without `auditedText`, and `blocked` messages carry neither.
 
 ```ts
 import { formatAuditedText, formatAuditedFiguresText, prepareAuditedDocument } from '@tach-tax/redact/browser';

@@ -1,11 +1,12 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
 import { PDFDocument } from 'pdf-lib';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createNodeAdapters, parseCliArgs, runCli, type ManagedNodeAdapters } from '../src/cli/index.ts';
-import { paddleCacheDir, paddleFiles } from '../src/cli/paddleAssets.ts';
+import { paddleCacheDir, paddleDownloadSize, paddleFiles } from '../src/cli/paddleAssets.ts';
+import { PADDLE_MODELS } from '../src/core/assets.ts';
 import { detectorInput, detectLines } from '../src/core/dbNet.ts';
 import { orchestrateRegionOcr } from '../src/core/ocrOrchestrate.ts';
 import { ocrWordToToken } from '../src/core/ocrText.ts';
@@ -72,7 +73,7 @@ it('fails offline with setup guidance on scans, including prepare and output ove
   for (const args of [[input, '--out', out], [input, '--out', out, '--allow-unverified'], ['prepare', input, '--approve']]) {
     io.writeErr.mockClear();
     expect(await runCli([...args, '--no-ner', '--cache-dir', dir], io)).toBe(2);
-    expect(io.writeErr).toHaveBeenCalledWith(expect.stringMatching(/tiny.*tach-redact setup.*6\.24 MB.*--ocr-engine tesseract/));
+    expect(io.writeErr).toHaveBeenCalledWith(expect.stringMatching(/tiny.*tach-redact setup.*6\.30 MB.*--ocr-engine tesseract/));
     expect(existsSync(out)).toBe(false);
   }
   expect(io.writeOut).not.toHaveBeenCalled();
@@ -228,9 +229,25 @@ function scan(lines: string[], angle = 0, degraded = false) {
   return { image: { width, height, stride: width * 4, data }, canvas };
 }
 
+it('states the pinned Tiny download size in setup guidance and the README', () => {
+  expect(paddleDownloadSize('tiny')).toBe('6.30 MB');
+  const empty = join(tmpdir(), 'tach-redact-no-such-cache');
+  expect(() => paddleFiles('tiny', empty).det.read()).toThrow('tach-redact setup (one-time 6.30 MB download');
+  expect(() => paddleFiles('small', empty).det.read()).toThrow('setup --variant small (one-time 31.19 MB download');
+  expect(readFileSync(join(import.meta.dirname, '../README.md'), 'utf8')).toContain(
+    `PP-OCRv6 Tiny (${paddleDownloadSize('tiny')})`,
+  );
+});
+
 for (const variant of ['tiny', 'small'] as const) {
   const files = paddleFiles(variant, paddleCacheDir());
   describe.skipIf(!existsSync(files.det.path))(`PP-OCRv6 ${variant} live ONNX`, () => {
+    it('pins the exact byte total of the four verified files', () => {
+      for (const file of Object.values(files)) file.read();
+      const total = Object.values(files).reduce((sum, file) => sum + statSync(file.path).size, 0);
+      expect(total).toBe(PADDLE_MODELS[variant].downloadBytes);
+    });
+
     let managed: ManagedNodeAdapters;
     beforeAll(async () => {
       managed = await createNodeAdapters({ enableNer: false, ocrEngine: 'paddle', variant, ocrMode: 'always' });

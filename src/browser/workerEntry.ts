@@ -4,7 +4,7 @@
 // Bundle PDF.js worker module inside this dedicated worker so pdfjs runs in-thread with zero fetches.
 import * as pdfjsWorkerModule from 'pdfjs-dist/build/pdf.worker.min.mjs';
 import { redactPdf } from '../core/pipeline.ts';
-import { formatAuditedFiguresText, prepareAuditedDocument } from '../core/prepare.ts';
+import { formatAuditedText } from '../core/layout.ts';
 import {
   EXPECTED_ENG_TRAINEDDATA_SHA256,
   PADDLE_MODELS,
@@ -230,7 +230,7 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
   postProgress(jobId, 'burn', 'Burned redacted pages cleanly...');
   postProgress(jobId, 'audit', `Completed self-audit (${result.report.assurance.level}).`);
 
-  // Fail-closed: withhold output PDF bytes and redacted text when assurance is blocked unless explicitly overridden.
+  // Fail-closed: withhold output PDF bytes when assurance is blocked unless explicitly overridden.
   if (result.report.assurance.level === 'blocked' && req.allowUnverified !== true) {
     const beforePreviewPngs: ArrayBuffer[] = [];
     if (result.report.pageCount > 0) {
@@ -263,18 +263,17 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
     afterPreviewPngs.push(await renderSinglePreview(result.pdfBytes, 0));
   }
   const outPdfBuf = toOwnedArrayBuffer(result.pdfBytes);
-  const prepared = result.audited && result.report.assurance.level === 'verified' && !req.allowUnverified
-    ? await prepareAuditedDocument(result.audited, 'doc-1') : undefined;
+  // Only a verified, unoverridden run's audited survivors may leave the worker as text.
+  const auditedText = result.audited && result.report.assurance.level === 'verified' && !req.allowUnverified
+    ? formatAuditedText(result.audited) : undefined;
 
   const transferables: Transferable[] = [outPdfBuf, ...beforePreviewPngs, ...afterPreviewPngs];
   postWorkerMessage(
     {
       type: 'result',
-      ...(prepared && { auditedFiguresText: formatAuditedFiguresText(prepared), auditedLayout: prepared.layout }),
       jobId,
       pdfBytes: outPdfBuf,
-      redactedText: result.redactedText,
-      pageTexts: result.pageTexts,
+      ...(auditedText !== undefined && { auditedText }),
       report: result.report,
       beforePreviewPngs,
       afterPreviewPngs,

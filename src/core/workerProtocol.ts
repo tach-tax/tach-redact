@@ -1,4 +1,3 @@
-import type { AuditedLayout } from './layout.ts';
 import type { PaddleAssets } from './assets.ts';
 import type { OcrMode, RedactionReport } from './types.ts';
 
@@ -61,12 +60,13 @@ export interface ProgressWorkerResponse {
 
 export interface RedactPdfResponse {
   readonly type: 'result';
-  readonly auditedFiguresText?: string;
-  readonly auditedLayout?: AuditedLayout;
   readonly jobId: string;
   readonly pdfBytes: ArrayBuffer;
-  readonly redactedText: string;
-  readonly pageTexts: readonly string[];
+  /**
+   * `formatAuditedText` of the finalization-issued `AuditedDocument`. Present only for
+   * `verified` runs without `allowUnverified`; no other text leaves the worker.
+   */
+  readonly auditedText?: string;
   readonly report: RedactionReport;
   readonly beforePreviewPngs: readonly ArrayBuffer[];
   readonly afterPreviewPngs: readonly ArrayBuffer[];

@@ -6,7 +6,8 @@ All notable changes to `@tach-tax/redact` are documented in this file.
 
 ### Added
 - `tach-redact prepare` reviews verified W-2 and 1099 figures locally and releases JSON only after batch approval.
-- `--layout-json`, `--text-stdout` and browser worker exports use only verified surviving text. Optional local layout commands supply boxes only.
+- `--layout-json` and `--text-stdout` use only verified surviving text. Optional local layout commands supply boxes only.
+- Browser worker `result` messages carry `auditedText` (`formatAuditedText` of the audited handle) only for `verified` runs without `allowUnverified`.
 - Experimental PP-OCRv6 OCR for Node and browser workers with ink-aligned character boxes, shared local ONNX sessions for OCR and NER, and SHA-256 verification. Tesseract remains the default.
 - `tach-redact setup` provisions Small or Tiny models. `setup --check` verifies the cache offline. Use `--ocr-engine paddle` to opt in independently of `--ocr auto|always|never`.
 
@@ -18,6 +19,7 @@ All notable changes to `@tach-tax/redact` are documented in this file.
 - **Per-page streaming raster memory:** Streams burn rendering and post-burn pixel verification one page at a time, releasing each rendered page surface immediately in `finally` blocks instead of retaining all 300-DPI page rasters in memory across multi-page documents.
 
 ### Breaking / Internal API Notes
+- `RedactPdfResponse` no longer carries `redactedText` or `pageTexts`. Unaudited text never leaves the browser worker; read `auditedText`, or the output PDF's text layer.
 - Removed `BurnOutput.burnedSurfaces` (output pixel verification now streams pages on demand from encoded output PDF bytes).
 - `verifyOutputPixels` now accepts `Iterable<BurnedPageSurface> | AsyncIterable<BurnedPageSurface>` and relies exclusively on per-page opacity-verified `BurnedPageSurface.verifiedBars` rather than a separate unverified bar map parameter.
 

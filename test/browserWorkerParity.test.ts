@@ -100,9 +100,10 @@ async function connectCdp(wsUrl: string): Promise<CdpClient> {
 
 interface WorkerRunResult {
   readonly responseType: 'result' | 'blocked';
-  readonly pdfByteLength: number;
+  readonly pdfBase64: string;
   readonly report: RedactionReport;
-  readonly redactedText: string;
+  readonly auditedText: string | null;
+  readonly messageKeys: readonly string[];
   readonly beforePreviewBase64: string;
   readonly afterPreviewBase64: string;
 }
@@ -207,9 +208,10 @@ const HARNESS_HTML = `<!doctype html>
     worker.postMessage({ type: 'dispose_job', jobId });
     return {
       responseType: msg.type,
-      pdfByteLength: msg.pdfBytes ? msg.pdfBytes.byteLength : 0,
+      pdfBase64: msg.pdfBytes ? bufToB64(msg.pdfBytes) : '',
       report: msg.report,
-      redactedText: msg.redactedText ?? '',
+      auditedText: msg.auditedText ?? null,
+      messageKeys: Object.keys(msg),
       beforePreviewBase64: msg.beforePreviewPngs?.[0] ? bufToB64(msg.beforePreviewPngs[0]) : '',
       afterPreviewBase64: msg.afterPreviewPngs?.[0] ? bufToB64(msg.afterPreviewPngs[0]) : '',
     };
@@ -251,6 +253,12 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
   let nodeCanvas: NodeCanvasAdapter;
   let nodePdf: NodePdfJsAdapter;
   let nodeOcr: NodeTesseractOcrAdapter;
+
+  // The shipped artifact: the worker sends no unaudited text, so read the output PDF's text layer.
+  async function extractText(pdfBytes: Uint8Array): Promise<string> {
+    const pages = await nodePdf.extractPages(pdfBytes);
+    return pages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
+  }
 
   async function evalBrowser<T>(expression: string): Promise<T> {
     if (cdp === null) throw new Error('CDP client not connected.');
@@ -531,12 +539,20 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
         expect(Math.abs(bb.bbox.h - nb.bbox.h), `box[${i}].h drift on ${tc.name}`).toBeLessThanOrEqual(tc.boxTolPt);
       }
 
+      expect(browserRes.messageKeys, `unaudited text on ${tc.name}`).not.toContain('redactedText');
+      expect(browserRes.messageKeys, `unaudited text on ${tc.name}`).not.toContain('pageTexts');
+      expect(browserRes.auditedText !== null, `auditedText gate on ${tc.name}`)
+        .toBe(nodeRes.report.assurance.level === 'verified' && nodeRes.audited !== undefined);
+
       if (tc.name === 'p05_and_hidden_cover') {
-        expect(browserRes.redactedText).not.toContain('SECRET_UNDER_RECT');
-        expect(browserRes.redactedText).not.toContain('HIDDENWAGES');
-        expect(browserRes.redactedText).not.toContain('GRANT');
-        expect(browserRes.redactedText).not.toContain('2024 S MAPLE ST');
-        expect(browserRes.redactedText).toContain('$120,000.00');
+        const outputText = await extractText(Buffer.from(browserRes.pdfBase64, 'base64'));
+        for (const text of [outputText, browserRes.auditedText ?? '']) {
+          expect(text).not.toContain('SECRET_UNDER_RECT');
+          expect(text).not.toContain('HIDDENWAGES');
+          expect(text).not.toContain('GRANT');
+          expect(text).not.toContain('2024 S MAPLE ST');
+        }
+        expect(outputText).toContain('$120,000.00');
       }
     }
   }, 90_000);
@@ -577,8 +593,8 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     );
     expect(blockedRes.responseType).toBe('blocked');
     expect(blockedRes.report.assurance.level).toBe('blocked');
-    expect(blockedRes.pdfByteLength).toBe(0);
-    expect(blockedRes.redactedText).toBe('');
+    expect(blockedRes.pdfBase64).toBe('');
+    expect(blockedRes.auditedText).toBeNull();
     expect(blockedRes.afterPreviewBase64).toBe('');
     expect(blockedRes.beforePreviewBase64.length).toBeGreaterThan(100);
 
@@ -640,8 +656,8 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     expect(jpxBlocked.responseType).toBe('blocked');
     expect(jpxBlocked.report.assurance.level).toBe('blocked');
     expect(jpxBlocked.report.assurance.reasons.some((r) => r.code === 'IMAGE_DECODE_FAILED')).toBe(true);
-    expect(jpxBlocked.pdfByteLength).toBe(0);
-    expect(jpxBlocked.redactedText).toBe('');
+    expect(jpxBlocked.pdfBase64).toBe('');
+    expect(jpxBlocked.auditedText).toBeNull();
   }, 60_000);
 
   it.skipIf(!existsSync(paddleFiles('tiny', paddleCacheDir()).det.path))(
@@ -669,8 +685,10 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
         `window.__runWorkerRedact("tiny", "${scan}", {ocrMode:"always"})`,
       );
       expect(result.report.countsByCategory.SSN).toBe(1);
-      expect(result.redactedText).toContain('$85,000');
-      expect(result.redactedText).not.toContain('1234');
+      const outputText = await extractText(Buffer.from(result.pdfBase64, 'base64'));
+      expect(outputText).toContain('$85,000');
+      expect(outputText).not.toContain('1234');
+      expect(result.auditedText ?? '').not.toContain('1234');
       const bad = await evalBrowser<typeof status>(
         `(window.tiny.paddleAssets.dictText += ' ', window.__initWorkerCustom(window.tiny))`,
       );

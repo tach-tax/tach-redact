@@ -6,7 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as cli from '../src/cli/index.ts';
 import { AuditedDocument } from '../src/core/finalize.ts';
 import {
-  buildAuditedLayout, formatAuditedFiguresText, prepareAuditedDocument, type AuditedPageView,
+  buildAuditedLayout, formatAuditedFiguresText, formatAuditedText, prepareAuditedDocument, type AuditedPageView,
   type LayoutProvider, type PipelineAdapters, type RedactResult, type WorkerResponse,
 } from '../src/core/index.ts';
 import * as pipeline from '../src/core/pipeline.ts';
@@ -309,7 +309,7 @@ describe('CLI release and path checks', () => {
   });
 });
 
-it('adds audited figures and layout only to verified worker results', async () => {
+it('sends audited text only on verified worker results and no other document text', async () => {
   const events = new EventTarget();
   vi.stubGlobal('addEventListener', events.addEventListener.bind(events));
   vi.stubGlobal('pdfjsWorker', undefined);
@@ -335,13 +335,13 @@ it('adds audited figures and layout only to verified worker results', async () =
     const msg = await response;
     expect(msg.type).toBe(result === blocked ? 'blocked' : 'result');
     if (result === w2) {
-      expect(msg).toMatchObject({
-        auditedFiguresText: expect.stringContaining('$185,400.00'),
-        auditedLayout: await buildAuditedLayout(handle),
-      });
+      expect(msg).toMatchObject({ auditedText: formatAuditedText(handle) });
+      expect(formatAuditedText(handle)).toContain('$185,400.00');
     } else {
-      expect(msg).not.toHaveProperty('auditedFiguresText');
-      expect(msg).not.toHaveProperty('auditedLayout');
+      expect(msg).not.toHaveProperty('auditedText');
+    }
+    for (const key of ['redactedText', 'pageTexts', 'auditedFiguresText', 'auditedLayout']) {
+      expect(msg).not.toHaveProperty(key);
     }
   }
 });

@@ -12,13 +12,17 @@ export function paddleCacheDir(): string {
   return join(base, 'tach-redact', 'ppocrv6');
 }
 
+/** Decimal megabytes of the pinned files `setup` downloads, e.g. "6.30 MB". */
+export function paddleDownloadSize(variant: PaddleVariant): string {
+  return `${(PADDLE_MODELS[variant].downloadBytes / 1_000_000).toFixed(2)} MB`;
+}
+
 export class PaddleAssetError extends Error {}
 export class MissingPaddleAssetError extends PaddleAssetError {}
 
 export function paddleFiles(variant: PaddleVariant, dir: string) {
-  const setup = variant === 'tiny'
-    ? 'tach-redact setup (one-time 6.24 MB download for offline use)'
-    : 'tach-redact setup --variant small';
+  const setup = `tach-redact setup${variant === 'tiny' ? '' : ` --variant ${variant}`}`
+    + ` (one-time ${paddleDownloadSize(variant)} download for offline use)`;
   const guidance = `Run ${setup} or pass --ocr-engine tesseract with local eng.traineddata.`;
   const file = (role: 'det' | 'rec', extension: 'onnx' | 'yml') => {
     const model = `PP-OCRv6_${variant}_${role}_onnx`;

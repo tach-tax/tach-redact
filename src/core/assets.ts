@@ -46,6 +46,8 @@ export const PADDLE_MODELS = {
   tiny: {
     classes: 6906,
     boxThreshold: 0.4,
+    /** Total bytes of the four pinned files below (det/rec .onnx + .yml). */
+    downloadBytes: 6_299_683,
     det: {
       onnx: '193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8',
       yml: '3ac018be6f97499a08faa3bbdeb33640968d9307f6736d152902747a9f259593',
@@ -58,6 +60,7 @@ export const PADDLE_MODELS = {
   small: {
     classes: 18710,
     boxThreshold: 0.45,
+    downloadBytes: 31_191_354,
     det: {
       onnx: 'd73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e',
       yml: '193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516',
@@ -69,5 +72,6 @@ export const PADDLE_MODELS = {
   },
 } as const satisfies Record<
   PaddleVariant,
-  { classes: number; boxThreshold: number } & Record<'det' | 'rec', Record<'onnx' | 'yml', string>>
+  { classes: number; boxThreshold: number; downloadBytes: number }
+    & Record<'det' | 'rec', Record<'onnx' | 'yml', string>>
 >;
