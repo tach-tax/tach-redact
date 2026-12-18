@@ -150,8 +150,8 @@ try {
       'digital.redacted.pdf',
       '--text-out',
       'digital.txt',
-      '--ocr',
-      'never',
+      '--cache-dir',
+      'empty-cache',
       '--no-ner',
       '--report-json',
     ],
@@ -185,14 +185,26 @@ try {
       'Alex_Example_W2.pdf',
       '--out',
       'digital.accepted.pdf',
-      '--ocr',
-      'never',
+      '--cache-dir',
+      'empty-cache',
       '--no-ner',
       '--accept-review',
     ],
     0,
     { cwd: tmpDir },
   );
+
+  // This installation has no Paddle models, even when the host has a populated cache.
+  const missing = runExpectStatus(
+    'npx',
+    ['--no-install', 'tach-redact', 'scan.pdf', '--out', 'missing.pdf', '--cache-dir', 'empty-cache', '--no-ner'],
+    2,
+    { cwd: tmpDir },
+  );
+  if (!missing.stderr.includes('tach-redact setup') || !missing.stderr.includes('--ocr-engine tesseract') ||
+      existsSync(join(tmpDir, 'missing.pdf'))) {
+    throw new Error('Missing Tiny models must stop scan processing and explain how to enable OCR.');
+  }
 
   // Scanned smoke WITHOUT --accept-review MUST exit 3 (NER disabled -> review)
   const scanReview = runExpectStatus(
@@ -205,6 +217,8 @@ try {
       'scan.redacted.pdf',
       '--text-out',
       'scan.txt',
+      '--ocr-engine',
+      'tesseract',
       '--no-ner',
       '--report-json',
     ],
@@ -226,7 +240,7 @@ try {
   // Scanned smoke WITH --accept-review MUST exit 0
   runExpectStatus(
     'npx',
-    ['--no-install', 'tach-redact', 'scan.pdf', '--out', 'scan.accepted.pdf', '--no-ner', '--accept-review'],
+    ['--no-install', 'tach-redact', 'scan.pdf', '--out', 'scan.accepted.pdf', '--ocr-engine', 'tesseract', '--no-ner', '--accept-review'],
     0,
     { cwd: tmpDir },
   );

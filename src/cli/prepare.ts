@@ -47,7 +47,8 @@ async function prepareBatch(args: ParsedCliArgs, io: CliIo): Promise<number> {
           enableNer: args.enableNer, ocrMode: args.ocrMode, redactEin: args.redactEin,
           checkInk: true, verifyOutputPixels: args.verifyOutputPixels, allowUnverified: false,
         });
-      } catch {
+      } catch (err) {
+        if (err instanceof PaddleAssetError) throw err;
         documents.push({ status: 'blocked', sourceLabel });
         io.writeErr(`${label} blocked`);
         continue;

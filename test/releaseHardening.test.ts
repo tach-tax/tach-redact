@@ -1295,6 +1295,8 @@ describe('Release hardening regressions (v0.3.0)', () => {
         '--no-ner',
         '--ocr',
         'always',
+        '--ocr-engine',
+        'tesseract',
         '--ocr-data',
         join(dir, 'missing-eng.traineddata'),
         '--no-pixel-verify',

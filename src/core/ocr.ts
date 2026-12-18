@@ -251,6 +251,7 @@ export async function enrichPagesWithOcr(
   pdfAdapter: PdfExtractorAdapter,
   canvasAdapter: CanvasAdapter,
   ocrAdapter: OcrAdapter | OcrEngine | undefined,
+  ocrUnavailableError?: Error,
 ): Promise<{
   readonly pages: PageData[];
   readonly ocrPages: number[];
@@ -344,6 +345,8 @@ export async function enrichPagesWithOcr(
 
     const needsOcrAuto = hasPagePreSignal || unexplainedClusterBoxes.length > 0 || ocrRegions.length > 0;
     const needsOcr = ocrMode === 'always' ? true : ocrMode === 'never' ? false : needsOcrAuto;
+
+    if (needsOcr && !engine && ocrUnavailableError) throw ocrUnavailableError;
 
     // On pages that will not take the 300 DPI OCR render path below, run complementary 288 DPI
     // and 300 DPI structural PDF417 passes whenever raster images, unexplained ink, or barcodes

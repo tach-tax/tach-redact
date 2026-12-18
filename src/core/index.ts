@@ -191,7 +191,7 @@ export {
   isAmbiguousBrandPhrase,
 } from './financialBrands.ts';
 export {
-  buildAuditedLayout,
+  buildAuditedLayout, formatAuditedText,
   type AuditedLayout, type AuditedLayoutPage, type AuditedLine, type AuditedPageView, type AuditedTable,
   type Cell, type LayoutOptions, type LayoutProvider, type TableProposal,
 } from './layout.ts';

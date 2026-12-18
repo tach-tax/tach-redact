@@ -13,7 +13,7 @@ Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/S
    - **Layer 3 (Optional local ONNX NER):** Plugs into Apache-2.0 `Mozilla/smart-pii-redactor-v1-onnx` (`model_q4.onnx`, SHA-256 verified) on non-tabular blocks for `PERSON` and `STREET_ADDRESS`, paired with a verified financial-institution allowlist and legal-entity suffix guard.
 3. **Tax-figure protection:** Dollar amounts, share counts, percentages, non-DOB trade dates, U.S. state codes (in state/address context), IRS form titles and tax years, W-2 Box 12/14 codes, Form 8949 codes, valid CUSIPs/ISINs, and employer/payer names and EINs (by default) are protected from automated removal during detection, output-pixel re-burn, and overlapping-bar merging. Rebuilt text-layer preservation is audited per page alongside a threshold-based visual check flagging the union of painted bars covering `>= 20%` of an expected protected token's area; any protected-token conflict, drop, or flagged occlusion downgrades assurance to `review`.
 4. **Raster burn + rebuilt clean text layer:** Each page is rendered via `pdfjs-dist` (with local `wasmUrl` in Node and preloaded SHA-256-verified WASM decoders in Browser for CCITT G4 / JBIG2 / JPEG2000 scans; missing decoders on JPX/JBIG2 pages fail closed with `IMAGE_DECODE_FAILED`), redacted with solid black masks (categories remain in the report and synthetic text placeholders), and written into a brand-new `pdf-lib` PDF with no original content streams, XMP `/Metadata`, AcroForm fields, annotations, or `CreationDate`/`ModDate` timestamps (`Producer` is set to `tach-redact`). Render-mode-3/7 (`Tr=3`), zero-opacity (`ca=0`), and later opaque image or white-out rectangle occluded tokens are filtered per word token before rebuilding the text layer or `--text-out`.
-5. **Offline local OCR & post-burn pixel verification:** Defaults to `tesseract.js-core` WASM with SHA-256-verified `tessdata_fast` v4.1.0 `eng.traineddata` for scanned/hybrid/vector-outlined pages and for post-burn OCR verification on the re-encoded output PDF bytes.
+5. **Offline local OCR & post-burn pixel verification:** The CLI defaults to PP-OCRv6 Tiny (Paddle) for scanned, hybrid and vector-outlined pages and for checking the pixels of the rebuilt PDF. PP-OCRv6 Small and Tesseract remain available explicitly.
 6. **Fail-closed assurance & output withholding:** Re-reads the rebuilt PDF text layer and Flate-decoded content streams, checks per-page and stacked same-page form identifier floors for standard IRS forms (including Form 1040 taxpayer/spouse/dependent rows), verifies bar opacity on re-encoded pages, and checks for unprotected residual patterns or suspicious digit runs. W-2, 1099-B, 1099-DIV, 1099-INT, 1099-NEC, 1040 and RSU statements require a street address mask in addition to name and TIN masks to qualify as verified. An ambiguous OCR cut between an identifier and an amount or an unresolved Paddle sign or separator check can block release. Blocked jobs withhold output files/bytes unless `--allow-unverified` (or `allowUnverified: true`) is explicitly passed.
 
 ## Honest Scope & Limits
@@ -24,23 +24,21 @@ Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/S
 
 ## Quick Start (CLI)
 
-The Node CLI requires `@napi-rs/canvas` for rendering. The default Tesseract backend requires local OCR data (`eng.traineddata`) to redact scanned PDFs and to run post-burn pixel verification (without OCR data or local NER assets, digital runs complete with assurance level `review` and exit code `3` unless `--accept-review` is passed).
+Install the native canvas renderer and ONNX Runtime, then run `tach-redact setup` once to download and verify PP-OCRv6 Tiny (6.24 MB). Redaction runs offline.
 
 ```bash
-# 1. Install CLI + native canvas renderer (add onnxruntime-node to enable local NER)
-npm install -g @tach-tax/redact @napi-rs/canvas
+# 1. Install the CLI and its rendering and OCR dependencies
+npm install -g @tach-tax/redact @napi-rs/canvas onnxruntime-node
 
-# 2. Download & verify local OCR language data (required for scans and pixel verification)
-mkdir -p ~/.cache/tach-redact
-curl -fsSL https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata \
-  -o ~/.cache/tach-redact/eng.traineddata
-echo "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2  $HOME/.cache/tach-redact/eng.traineddata" | sha256sum -c -
+# 2. Download Tiny once and verify the cache offline
+tach-redact setup
+tach-redact setup --check
 
 # 3. Redact a PDF (deterministic + 2D spatial + OCR; --no-ner produces review -> pass --accept-review for exit 0)
 tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf --no-ner --accept-review
 
 # Or run directly via npx
-npx -p @napi-rs/canvas -p @tach-tax/redact tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf --no-ner --accept-review
+npx -p @napi-rs/canvas -p onnxruntime-node -p @tach-tax/redact tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf --no-ner --accept-review
 
 # Redact a folder of tax PDFs (defaults to privacy-safe names: redacted-1.pdf, redacted-2.pdf, ...)
 tach-redact ~/taxes-raw/ --out ~/taxes-redacted/ --text-out ~/taxes-text/ --no-ner --accept-review
@@ -65,21 +63,24 @@ For local inspection, `--layout-json` writes surviving words, lines and tables. 
 
 Optionally pass `--layout-provider "/absolute/path/to/program --option"` to `prepare` or `--layout-json`. Use only a trusted, isolated local program. It runs with your system permissions. Each invocation receives one JSON line with `pageIndex`, `width`, `height` and `survivingBoxes` (IDs and rectangles only). Return one JSON array of tables on one line, each with `bounds` and `cells` containing `row`, `column` and `bounds`. Rectangles use `{x,y,w,h}`. Tach Redact rebuilds text from verified words and keeps tables out of approved JSON. Invalid responses, responses over 1 MiB and runs exceeding 30 seconds fail closed.
 
-### Experimental PP-OCRv6
+### Choosing an OCR engine
 
-Tesseract remains the default. To try Paddle, install the optional `onnxruntime-node` peer alongside the CLI. Only the explicit setup command downloads model files. It verifies the SHA-256 of each detector, recognizer and configuration before atomically installing it.
+The CLI uses `--ocr-engine paddle --variant tiny` for both redaction and `prepare`. Only `setup` downloads files. It verifies each detector, recognizer and configuration against a pinned SHA-256 digest before installing it. Setup and processing accept the same `--cache-dir <dir>` (default `$XDG_CACHE_HOME/tach-redact/ppocrv6`, normally `~/.cache/tach-redact/ppocrv6`).
+
+If a page needs OCR and the selected Paddle files are missing, the CLI stops with exit code 2. Run `tach-redact setup` or explicitly choose Tesseract with local language data. The CLI never switches engines automatically. Native PDFs that need no input OCR still produce output without a model download. Skipping post-burn pixel verification gives `PIXEL_VERIFY_SKIPPED` and requires review (exit 3, or 0 with `--accept-review`). Input OCR policy and post-burn verification remain independent. Both passes use the selected engine and may share recognition errors.
 
 ```bash
+# Use Small instead of Tiny
 tach-redact setup --variant small
-tach-redact setup --check
-tach-redact input.pdf --out output.pdf --ocr-engine paddle --ocr auto
-```
+tach-redact input.pdf --out output.pdf --variant small
 
-Setup and redaction both accept `--variant small|tiny` (default `small`) and `--cache-dir <dir>` (default `$XDG_CACHE_HOME/tach-redact/ppocrv6`, normally `~/.cache/tach-redact/ppocrv6`). Redaction and `setup --check` are offline. Missing or corrupt Paddle files give exit code 2. The Node API accepts `ocrEngine`, `variant` and `cacheDir`. Input OCR policy and post-burn verification remain independent. Both passes use the selected engine and may share recognition errors.
+# Use Tesseract with local tessdata_fast v4.1.0
+tach-redact input.pdf --out output.pdf --ocr-engine tesseract --ocr-data ./eng.traineddata
+```
 
 For the browser worker, preload `ortWasmBytes` and `paddleAssets: { variant: 'tiny', detBytes, recBytes, dictText }` in the init request. Supply both ONNX files as ArrayBuffers and the full, unmodified recognizer `inference.yml` as UTF-8 text. The worker checks each digest before loading a model. Omit `paddleAssets` to use the existing Tesseract assets. A rejected Paddle group leaves OCR unavailable. Terminate the worker when finished.
 
-### Downloading Optional Local ONNX NER Assets (SHA-256 Verified)
+### Optional NER and Tesseract assets
 
 Redaction never downloads models. Install `onnxruntime-node` and place verified assets in `~/.cache/tach-redact/models/mozilla-smart-pii-v1/` (or set `TACH_REDACT_MODEL_DIR` / `--model-dir`):
 
@@ -88,7 +89,7 @@ Redaction never downloads models. Install `onnxruntime-node` and place verified 
     - SHA-256: `d4d7a4f984bd57032bc9a8d4c642879d5b460b995a317082f22d6e5d964c0357`
   - Tokenizer URL: `https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx/resolve/main/tokenizer.json`
     - SHA-256: `34db0a1703b637fb1be0fd0a16496d73a0ef728fb37f35bbcfa4936a8f331fe1`
-- **OCR (`tessdata_fast` v4.1.0, Apache-2.0):**
+- **Tesseract OCR (`tessdata_fast` v4.1.0, Apache-2.0):**
   - URL: `https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata`
   - SHA-256: `7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2`
   - Default path: `~/.cache/tach-redact/eng.traineddata` (or `TACH_REDACT_OCR_DATA` / `--ocr-data`)
@@ -104,7 +105,10 @@ Redaction never downloads models. Install `onnxruntime-node` and place verified 
 | `--redact-ein` | Also redact employer/payer EINs (kept visible by default so forms stay distinguishable) |
 | `--no-ner` | Disable optional local ONNX NER layer (adds `NER_DISABLED` review reason) |
 | `--model-dir <dir>` | Path to local SHA-256-verified `Mozilla/smart-pii-redactor-v1-onnx` directory (or `TACH_REDACT_MODEL_DIR`) |
-| `--ocr-data <path>` | Path to local SHA-256-verified `eng.traineddata` (or `.gz`) (or `TACH_REDACT_OCR_DATA`) |
+| `--ocr-engine <engine>` | `paddle` (default) or `tesseract` |
+| `--variant <size>` | PP-OCRv6 `tiny` (default) or `small`, including for `setup` |
+| `--cache-dir <dir>` | PP-OCRv6 cache directory for setup and processing |
+| `--ocr-data <path>` | Tesseract only. Path to local SHA-256-verified `eng.traineddata` (or `.gz`) (or `TACH_REDACT_OCR_DATA`) |
 | `--ocr <auto\|always\|never>` | Local input OCR policy for scanned pages (default: `auto`; does not disable post-burn pixel verification) |
 | `--no-pixel-verify` | Skip post-burn output pixel OCR verification (adds `PIXEL_VERIFY_SKIPPED` review reason) |
 | `--accept-review` | Exit `0` (instead of `3`) when assurance level is `review` |
@@ -119,7 +123,7 @@ Redaction never downloads models. Install `onnxruntime-node` and place verified 
 | --- | --- | --- |
 | `0` | `verified` (all checks including NER and post-burn pixel verification passed), or `review` with `--accept-review` | Yes |
 | `1` | `blocked` (audit leak, residual pixel finding, unscanned image-only page, image decode failure, or visual bar failure) or fatal runtime error | No (unless `--allow-unverified`, which still exits `1`) |
-| `2` | Invalid or missing CLI arguments | No |
+| `2` | Invalid arguments, setup failure or missing/corrupt required Paddle assets | No output for the affected file |
 | `3` | `review` required (missing NER, skipped pixel verification, zero redactions, unmet per-page form floor, unread regions, etc.) | Yes |
 
 ## Programmatic Usage
@@ -133,7 +137,22 @@ Redaction never downloads models. Install `onnxruntime-node` and place verified 
 
 Verified in-process results include an optional `result.audited` handle. Its read-only `pages` contain surviving text and OCR tokens in output PDF coordinates. The handle is withheld for review, blocked results, `allowUnverified: true`, or disabled ink checks. It is never sent in worker messages or CLI reports.
 
+### Copy redacted text in the browser
+
+`formatAuditedText` groups surviving lines and figures under one-based page headings. It accepts only the in-process audited handle. For a shorter figures summary, use the existing preparation helper with a neutral label. Inspect the text before pasting it into a chat.
+
+```ts
+import { formatAuditedText, formatAuditedFiguresText, prepareAuditedDocument } from '@tach-tax/redact/browser';
+
+if (result.audited) {
+  const text = formatAuditedText(result.audited);
+  const figures = formatAuditedFiguresText(await prepareAuditedDocument(result.audited, 'doc-1'));
+}
+```
+
 ### Node Example
+
+The direct Node API retains its Tesseract default. Set `ocrEngine: 'paddle'` to use the CLI's Tiny model. The optional `variant` and `cacheDir` select a different Paddle model or cache.
 
 ```ts
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -141,6 +160,7 @@ import { redactPdfBufferNode, runCli } from '@tach-tax/redact/cli';
 
 const inputBytes = new Uint8Array(readFileSync('sample-w2.pdf'));
 const result = await redactPdfBufferNode(inputBytes, {
+  ocrEngine: 'paddle',
   enableNer: false,
   ocrMode: 'auto',
 });

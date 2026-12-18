@@ -28,28 +28,84 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-it('keeps OCR selection independent of policy and fails closed offline on missing or corrupt assets', async () => {
-  expect(parseCliArgs([]).ocrEngine).toBe('tesseract');
-  expect(parseCliArgs(['--ocr-engine', 'paddle', '--ocr', 'never'])).toMatchObject({
-    ocrEngine: 'paddle',
-    ocrMode: 'never',
+it('defaults to Paddle Tiny independently of input OCR policy and accepts explicit alternatives', () => {
+  expect(parseCliArgs([])).toMatchObject({ ocrEngine: 'paddle', variant: 'tiny', ocrMode: 'auto' });
+  expect(parseCliArgs(['prepare', 'input.pdf'])).toMatchObject({ ocrEngine: 'paddle', variant: 'tiny' });
+  expect(parseCliArgs(['--ocr-engine', 'paddle', '--ocr', 'never', '--variant', 'small'])).toMatchObject({
+    ocrEngine: 'paddle', variant: 'small', ocrMode: 'never',
   });
+  expect(parseCliArgs(['--ocr-engine', 'tesseract']).ocrEngine).toBe('tesseract');
   expect(() => parseCliArgs(['--ocr-engine', 'other'])).toThrow();
+  expect(() => parseCliArgs(['--variant', 'other'])).toThrow();
+});
+
+it.each(['tiny', 'small'] as const)('checks and downloads %s only during explicit setup', async variant => {
   const dir = temporary();
-  const input = join(dir, 'input.pdf'),
-    out = join(dir, 'out.pdf');
-  writeFileSync(input, 'unused');
+  const args = ['setup', '--cache-dir', dir, ...(variant === 'small' ? ['--variant', 'small'] : [])];
+  const network = vi.fn().mockResolvedValue(new Response('tampered'));
+  vi.stubGlobal('fetch', network);
+  expect(await runCli([...args, '--check'], io)).toBe(2);
+  expect(io.writeErr).toHaveBeenCalledWith(expect.stringContaining(`PP-OCRv6_${variant}_`));
+  expect(network).not.toHaveBeenCalled();
+  expect(await runCli(args, io)).toBe(2);
+  const { det } = paddleFiles(variant, dir);
+  expect(network).toHaveBeenCalledWith(expect.stringContaining(det.model), expect.anything());
+  expect(io.writeErr).toHaveBeenCalledWith(expect.stringContaining('SHA-256'));
+  expect(existsSync(det.path)).toBe(false);
+});
+
+async function scannedPdf() {
+  const { canvas } = scan(['Summary of earnings', 'SSN: 900-00-1234', 'Wages $85,000.00']);
+  const doc = await PDFDocument.create();
+  const image = await doc.embedPng(canvas.toBuffer('image/png'));
+  doc.addPage([288, 144]).drawImage(image, { width: 288, height: 144 });
+  return doc.save();
+}
+
+it('fails offline with setup guidance on scans, including prepare and output overrides', async () => {
+  const dir = temporary();
+  const input = join(dir, 'input.pdf');
+  const out = join(dir, 'out.pdf');
+  writeFileSync(input, await scannedPdf());
   const network = vi.fn();
   vi.stubGlobal('fetch', network);
-  expect(await runCli(['setup', '--check', '--cache-dir', dir], io)).toBe(2);
-  expect(await runCli([input, '--out', out, '--no-ner', '--ocr-engine', 'paddle', '--cache-dir', dir], io)).toBe(2);
-  expect(io.writeErr).toHaveBeenCalledWith(expect.stringContaining('tach-redact setup'));
+  for (const args of [[input, '--out', out], [input, '--out', out, '--allow-unverified'], ['prepare', input, '--approve']]) {
+    io.writeErr.mockClear();
+    expect(await runCli([...args, '--no-ner', '--cache-dir', dir], io)).toBe(2);
+    expect(io.writeErr).toHaveBeenCalledWith(expect.stringMatching(/tiny.*tach-redact setup.*6\.24 MB.*--ocr-engine tesseract/));
+    expect(existsSync(out)).toBe(false);
+  }
+  expect(io.writeOut).not.toHaveBeenCalled();
   expect(network).not.toHaveBeenCalled();
-  expect(existsSync(out)).toBe(false);
-  network.mockResolvedValue(new Response('tampered'));
-  expect(await runCli(['setup', '--cache-dir', dir], io)).toBe(2);
-  expect(io.writeErr).toHaveBeenCalledWith(expect.stringContaining('SHA-256'));
-  expect(existsSync(paddleFiles('small', dir).det.path)).toBe(false);
+});
+
+it('writes digital PDFs without OCR assets and reports skipped pixel verification honestly', async () => {
+  const dir = temporary();
+  const input = join(dir, 'input.pdf');
+  const out = join(dir, 'out.pdf');
+  const doc = await PDFDocument.create();
+  doc.addPage([288, 144]).drawText('Employee SSN: 900-00-1234', { x: 20, y: 90, size: 11 });
+  writeFileSync(input, await doc.save());
+  const args = [input, '--out', out, '--cache-dir', dir, '--no-ner', '--report-json'];
+  expect(await runCli(args, io)).toBe(3);
+  expect(existsSync(out)).toBe(true);
+  expect(JSON.parse(io.writeOut.mock.calls[0]![0])).toMatchObject({
+    written: true, assuranceLevel: 'review', assuranceReasons: expect.arrayContaining(['PIXEL_VERIFY_SKIPPED']),
+    report: { ocrPages: [], countsByCategory: { SSN: 1 }, selfAudit: { pixelVerificationRun: false } },
+  });
+  expect(io.writeErr).not.toHaveBeenCalled();
+  expect(await runCli([...args, '--force', '--accept-review'], io)).toBe(0);
+});
+
+it('uses explicit Tesseract on a scan without Paddle assets', async () => {
+  const dir = temporary();
+  const input = join(dir, 'input.pdf');
+  writeFileSync(input, await scannedPdf());
+  const args = [input, '--out', join(dir, 'out.pdf'), '--cache-dir', dir, '--no-ner', '--accept-review', '--report-json'];
+  expect(await runCli([...args, '--ocr-engine', 'tesseract'], io)).toBe(0);
+  expect(JSON.parse(io.writeOut.mock.calls[0]![0]).report).toMatchObject({
+    ocrPages: [0], countsByCategory: { SSN: 1 }, selfAudit: { pixelVerificationRun: true },
+  });
 });
 
 it('uses BGR ImageNet normalization, exact stride and independent rounded scales', () => {
@@ -184,6 +240,18 @@ for (const variant of ['tiny', 'small'] as const) {
       await managed?.dispose();
     });
 
+    it('processes a scan via the CLI with the selected variant', async () => {
+      const dir = temporary();
+      const input = join(dir, 'scan.pdf');
+      writeFileSync(input, await scannedPdf());
+      const args = [input, '--out', join(dir, 'out.pdf'), '--no-ner', '--accept-review', '--report-json'];
+      if (variant === 'small') args.push('--variant', 'small');
+      expect(await runCli(args, io)).toBe(0);
+      expect(JSON.parse(io.writeOut.mock.calls[0]![0]).report).toMatchObject({
+        ocrPages: [0], countsByCategory: { SSN: 1 }, selfAudit: { pixelVerificationRun: true },
+      });
+    });
+
     it('recognizes regional crops with all repeated digits intact', async () => {
       const { image } = scan(['11 000 4455']);
       const runs = (await managed.adapters.ocrEngine!.recognize(image, 300, 'region')).runs;
@@ -204,7 +272,8 @@ for (const variant of ['tiny', 'small'] as const) {
       expect(await runCli(['setup', '--variant', variant, '--check'], io)).toBe(0);
       expect(network).not.toHaveBeenCalled();
       const dir = temporary();
-      const args = ['setup', '--variant', variant, '--cache-dir', dir];
+      const args = ['setup', '--cache-dir', dir];
+      if (variant === 'small') args.push('--variant', variant);
       expect(await runCli(args, io)).toBe(0);
       expect(network).toHaveBeenCalledTimes(4);
       const staged = paddleFiles(variant, dir);

@@ -1,5 +1,5 @@
 import type { PaddleVariant } from '../core/assets.ts';
-import { PaddleAssetError } from './paddleAssets.ts';
+import { DEFAULT_PADDLE_VARIANT, PaddleAssetError } from './paddleAssets.ts';
 import { existsSync, statSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { buildSafeOutputFilename } from '../core/assurance.ts';
@@ -38,7 +38,7 @@ export interface ParsedCliArgs {
   readonly ocrDataPath?: string;
   readonly ocrMode: OcrMode;
   readonly ocrEngine: 'tesseract' | 'paddle';
-  readonly variant?: PaddleVariant;
+  readonly variant: PaddleVariant;
   readonly cacheDir?: string;
   readonly verifyOutputPixels: boolean;
   readonly acceptReview: boolean;
@@ -77,10 +77,10 @@ const HELP_TEXT = [
   '  --redact-ein              Also redact employer/payer EINs (kept visible by default)',
   '  --no-ner                  Disable local ONNX NER layer (assurance -> review: NER_DISABLED)',
   '  --model-dir <dir>         Directory containing Mozilla/smart-pii-redactor-v1-onnx assets',
-  '  --ocr-engine <engine>     tesseract (default) or paddle (experimental, requires setup)',
-  '  --variant <small|tiny>    PP-OCRv6 model size (default: small)',
+  '  --ocr-engine <engine>     paddle (default, run tach-redact setup) or tesseract',
+  '  --variant <small|tiny>    PP-OCRv6 model size for setup and OCR (default: tiny)',
   '  --cache-dir <dir>         PP-OCRv6 cache root (same as setup)',
-  '  --ocr-data <path>         Path to local SHA-256-verified eng.traineddata (or .gz) for OCR',
+  '  --ocr-data <path>         Path to SHA-256-verified Tesseract eng.traineddata (or .gz)',
   '  --ocr <auto|always|never> Local input OCR policy for scanned pages (default: auto)',
   '  --no-pixel-verify         Skip post-burn output pixel OCR verification (assurance -> review)',
   '  --accept-review           Exit 0 (instead of 3) when assurance level is review',
@@ -112,8 +112,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let enableNer = true;
   let modelDir: string | undefined;
   let ocrDataPath: string | undefined;
-  let ocrEngine: 'tesseract' | 'paddle' = 'tesseract';
-  let variant: PaddleVariant | undefined;
+  let ocrEngine: 'tesseract' | 'paddle' = 'paddle';
+  let variant: PaddleVariant = DEFAULT_PADDLE_VARIANT;
   let cacheDir: string | undefined;
   let ocrMode: OcrMode = 'auto';
   let verifyOutputPixels = true;
@@ -226,7 +226,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     ...(ocrDataPath !== undefined ? { ocrDataPath } : {}),
     ocrMode,
     ocrEngine,
-    ...(variant && { variant }),
+    variant,
     ...(cacheDir && { cacheDir }),
     verifyOutputPixels,
     acceptReview,
@@ -493,6 +493,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         if (assurance.level === 'blocked') anyBlocked = true;
         if (assurance.level === 'review') anyReview = true;
       } catch (err) {
+        if (err instanceof PaddleAssetError) {
+          io.writeErr(err.message);
+          return 2;
+        }
         if (jobs.length === 1) throw err;
         anyBlocked = true;
         summaries.push({

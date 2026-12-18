@@ -436,5 +436,7 @@ export interface PipelineAdapters {
   readonly ocr?: OcrAdapter;
   /** Caller-owned engine. May be reused across multiple documents. */
   readonly ocrEngine?: OcrEngine;
+  /** Raised only when input OCR is required and the selected engine is unavailable. */
+  readonly ocrUnavailableError?: Error;
   readonly ner?: OnnxNerAdapter;
 }

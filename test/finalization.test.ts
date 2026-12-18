@@ -85,6 +85,16 @@ describe('Final document and raster ownership', () => {
     }
   });
 
+  it('exports only audited lines in page order through the browser entry point', async () => {
+    const result = await core.redactPdf(await fixture(2), { pdf, canvas, ocr, ner }, { ocrMode: 'never' });
+    const { formatAuditedText } = await import('../src/browser/index.ts');
+    const text = formatAuditedText(result.audited!);
+    expect(text.split('\n\n')).toEqual([1, 2].map(n => `Page ${n}\nSummary of earnings\nSSN:\n$1,250.00`));
+    expect(text).not.toMatch(/900-00|INVISIBLE/);
+    // @ts-expect-error Raw results cannot substitute for an audited document.
+    expect(() => formatAuditedText(result)).toThrow(TypeError);
+  });
+
   it('issues a nominal, immutable, allowlisted handle only for verified runs without override', async () => {
     const bytes = await fixture();
     const source: PdfExtractorAdapter = {
@@ -117,6 +127,9 @@ describe('Final document and raster ownership', () => {
     expect(AuditedDocument.is(handle)).toBe(true);
     expect(AuditedDocument.pagesOf(handle)).toBe(handle.pages);
     expect(AuditedDocument.is(forged)).toBe(false);
+    expect(() => core.formatAuditedText(forged)).toThrow(TypeError);
+    expect(() => core.formatAuditedText(copy)).toThrow(TypeError);
+    expect(core.formatAuditedText(handle)).not.toMatch(/900-00|Annotation|Occluded|INVISIBLE|REDACTED/);
     expect(() => AuditedDocument.pagesOf(forged)).toThrow(TypeError);
     expect(Object.isFrozen(AuditedDocument)).toBe(true);
     expect(Object.isFrozen(AuditedDocument.prototype)).toBe(true);

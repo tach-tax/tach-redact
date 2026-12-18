@@ -1,11 +1,11 @@
 import { existsSync } from 'node:fs';
 import type { PaddleVariant } from '../core/assets.ts';
 import { writeFileAtomic } from './fsSafety.ts';
-import { paddleCacheDir, paddleFiles, PaddleAssetError } from './paddleAssets.ts';
+import { DEFAULT_PADDLE_VARIANT, paddleCacheDir, paddleFiles, PaddleAssetError } from './paddleAssets.ts';
 
 /** The only network-capable command. No document paths or content enter setup. */
 export async function setup(argv: readonly string[]): Promise<string> {
-  let variant: PaddleVariant = 'small';
+  let variant: PaddleVariant = DEFAULT_PADDLE_VARIANT;
   let dir = paddleCacheDir();
   let check = false;
   for (let i = 0; i < argv.length; i++) {

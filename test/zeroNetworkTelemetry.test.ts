@@ -140,7 +140,7 @@ describe('Zero-network egress & ONNX telemetry hard wall', () => {
     expect(existsSync(outPdf)).toBe(true);
   }, 45_000);
 
-  it.skipIf(!existsSync(paddleFiles('small', paddleCacheDir()).det.path))(
+  it.skipIf(!existsSync(paddleFiles('tiny', paddleCacheDir()).det.path))(
     'built CLI verifies and uses cached Paddle assets with no outbound connections', async () => {
       const dir = makeTempDir('tach-redact-zero-net-paddle-');
       const input = join(dir, 'scan.pdf');
@@ -152,7 +152,7 @@ describe('Zero-network egress & ONNX telemetry hard wall', () => {
       const trap = writeNetworkTrapPreload(dir);
       const env = { ...process.env };
       delete env['ORT_DISABLE_TELEMETRY'];
-      for (const args of [['setup', '--check'], [input, '--out', output, '--ocr-engine', 'paddle', '--ocr', 'always', '--accept-review']]) {
+      for (const args of [['setup', '--check'], [input, '--out', output, '--ocr', 'always', '--accept-review']]) {
         const res = runWithOptionalStrace(process.execPath, ['--import', trap, DIST_BIN, ...args], env, join(dir, 'paddle.strace'));
         expect(res.stderr).not.toContain('[NET_TRAP]');
         expect(res.externalSyscalls).toEqual([]);

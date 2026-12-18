@@ -205,6 +205,7 @@ export async function redactPdf(
     adapters.pdf,
     adapters.canvas,
     engine,
+    adapters.ocrUnavailableError,
   );
   const pages = ocrOutcome.pages;
   const warnings = [...ocrOutcome.warnings];

@@ -4,6 +4,8 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { PADDLE_MODELS, type PaddleVariant } from '../core/assets.ts';
 
+export const DEFAULT_PADDLE_VARIANT: PaddleVariant = 'tiny';
+
 export function paddleCacheDir(): string {
   const xdg = process.env['XDG_CACHE_HOME']?.trim();
   const base = xdg && isAbsolute(xdg) ? xdg : join(homedir(), '.cache');
@@ -11,8 +13,13 @@ export function paddleCacheDir(): string {
 }
 
 export class PaddleAssetError extends Error {}
+export class MissingPaddleAssetError extends PaddleAssetError {}
 
 export function paddleFiles(variant: PaddleVariant, dir: string) {
+  const setup = variant === 'tiny'
+    ? 'tach-redact setup (one-time 6.24 MB download for offline use)'
+    : 'tach-redact setup --variant small';
+  const guidance = `Run ${setup} or pass --ocr-engine tesseract with local eng.traineddata.`;
   const file = (role: 'det' | 'rec', extension: 'onnx' | 'yml') => {
     const model = `PP-OCRv6_${variant}_${role}_onnx`;
     const name = `inference.${extension}`;
@@ -21,7 +28,7 @@ export function paddleFiles(variant: PaddleVariant, dir: string) {
     function verify(bytes: Uint8Array) {
       if (createHash('sha256').update(bytes).digest('hex') !== digest) {
         throw new PaddleAssetError(
-          `SHA-256 mismatch for ${model}/${name}. Run tach-redact setup --variant ${variant}.`,
+          `SHA-256 mismatch for ${model}/${name}. ${guidance}`,
         );
       }
       return bytes;
@@ -30,10 +37,11 @@ export function paddleFiles(variant: PaddleVariant, dir: string) {
       let bytes: Uint8Array;
       try {
         bytes = readFileSync(path);
-      } catch {
-        throw new PaddleAssetError(
-          `Missing or unreadable ${model}/${name}. Run tach-redact setup --variant ${variant}.`,
-        );
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new MissingPaddleAssetError(`Missing ${model}/${name}. ${guidance}`);
+        }
+        throw new PaddleAssetError(`Unreadable ${model}/${name}. ${guidance}`);
       }
       return verify(bytes);
     }
@@ -47,7 +55,7 @@ export function paddleFiles(variant: PaddleVariant, dir: string) {
   };
 }
 
-export function readPaddleAssets(variant: PaddleVariant = 'small', dir = paddleCacheDir()) {
+export function readPaddleAssets(variant: PaddleVariant = DEFAULT_PADDLE_VARIANT, dir = paddleCacheDir()) {
   const files = paddleFiles(variant, dir);
   files.detConfig.read();
   const det = files.det.read();

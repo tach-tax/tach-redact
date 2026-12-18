@@ -1,6 +1,6 @@
 import './ortEnv.ts';
 import type { PaddleVariant } from '../core/assets.ts';
-import { readPaddleAssets } from './paddleAssets.ts';
+import { MissingPaddleAssetError, readPaddleAssets } from './paddleAssets.ts';
 import { PaddleOcrEngine } from '../core/paddle.ts';
 import { nodeOrtRuntime } from './ortRuntime.ts';
 import { existsSync, readFileSync } from 'node:fs';
@@ -42,13 +42,21 @@ export async function createNodeAdapters(options: NodeRedactOptions & {
   // Separate input OCR policy (`ocrMode`) from post-burn output pixel verification (`verifyOutputPixels`)
   // so Node and Browser behave identically when `ocrMode: 'never'` and OCR assets are available.
   const needsOcrAdapter = options.ocrMode !== 'never' || options.verifyOutputPixels !== false;
-  const paddle =
-    needsOcrAdapter && options.ocrEngine === 'paddle'
-      ? readPaddleAssets(options.variant, options.cacheDir)
-      : undefined;
+  const usePaddle = options.ocrEngine === 'paddle';
+  let paddle: ReturnType<typeof readPaddleAssets> | undefined;
+  let ocrUnavailableError: MissingPaddleAssetError | undefined;
+  if (needsOcrAdapter && usePaddle) {
+    try {
+      paddle = readPaddleAssets(options.variant, options.cacheDir);
+    } catch (err) {
+      // Only absent files can wait for the ink scan. Integrity failures are always fatal.
+      if (!(err instanceof MissingPaddleAssetError) || options.ocrMode === 'always') throw err;
+      ocrUnavailableError = err;
+    }
+  }
   const pdf = new NodePdfJsAdapter();
   const canvas = await NodeCanvasAdapter.create();
-  const ocrDataResolved = needsOcrAdapter && !paddle ? resolveOcrDataPath(options.ocrDataPath) : null;
+  const ocrDataResolved = needsOcrAdapter && !usePaddle ? resolveOcrDataPath(options.ocrDataPath) : null;
   // Parity with browser worker: never construct a throwing OCR adapter when eng.traineddata is absent;
   // let pipeline.ts emit a structured `blocked` result (`OCR_UNAVAILABLE`) for `ocrMode: 'always'`.
   const ocr =
@@ -85,6 +93,7 @@ export async function createNodeAdapters(options: NodeRedactOptions & {
 
   const adapters: PipelineAdapters = {
     ...(ocrEngine ? { ocrEngine } : {}),
+    ...(ocrUnavailableError ? { ocrUnavailableError } : {}),
     pdf,
     canvas,
     ...(ocr !== undefined ? { ocr } : {}),

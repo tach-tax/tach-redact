@@ -121,6 +121,14 @@ function rowsOf(tokens: readonly SurvivingToken[]): SurvivingToken[][] {
   return rows;
 }
 
+/** Plain text for local copy and paste, using only finalization-issued survivors. */
+export function formatAuditedText(doc: AuditedDocument): string {
+  return AuditedDocument.pagesOf(doc).map(page => {
+    const lines = rowsOf(page.tokens).map(row => line(row).text);
+    return [`Page ${page.pageIndex + 1}`, ...lines].join('\n');
+  }).join('\n\n');
+}
+
 // Split at gutters, then cluster aligned column starts across adjacent rows.
 function clusterTables(rows: SurvivingToken[][]): AuditedTable[] {
   const tables: AuditedTable[] = [];
