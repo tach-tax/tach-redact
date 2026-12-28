@@ -742,6 +742,33 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
         { name: 'Opus_R2_P0_4_year_of_birth_1995', base: benignDivBase, extra: [{ text: 'Year of birth 1995', x: 40, y: 540 }] },
         { name: 'Opus_R3_P0_3_employee_number_2021', base: benignDivBase, extra: [{ text: 'Employee number 2021', x: 40, y: 540 }] },
         { name: 'Opus_R3_P0_3_employee_no_1998', base: benignDivBase, extra: [{ text: 'Employee No. 1998', x: 40, y: 540 }] },
+        { name: 'Opus_R4_P0_2_employee_hash_2021', base: benignDivBase, extra: [{ text: 'Employee # 2021', x: 40, y: 540 }] },
+        { name: 'Opus_R4_P0_2_participant_hash_2021', base: benignDivBase, extra: [{ text: 'Participant # 2021', x: 40, y: 540 }] },
+        { name: 'Opus_R4_P0_2_case_hash_1998', base: benignDivBase, extra: [{ text: 'Case # 1998', x: 40, y: 540 }] },
+        {
+          name: 'Opus_R4_P0_1_possessive_estate',
+          base: benignDivBase,
+          extra: [
+            { text: "Taxpayer name: Jordan Rivera's Estate", x: 40, y: 520 },
+            { text: "Rivera's copy", x: 40, y: 540 },
+          ],
+        },
+        {
+          name: 'Opus_R4_P0_1_possessive_trust',
+          base: benignW2Base,
+          extra: [
+            { text: "Recipient name: Jordan Rivera's Trust", x: 40, y: 520 },
+            { text: "Attn: Rivera's executor", x: 40, y: 540 },
+          ],
+        },
+        {
+          name: 'Opus_R4_P0_1_possessive_spouse',
+          base: benignDivBase,
+          extra: [
+            { text: "Spouse's name: Michael Thompson's", x: 40, y: 520 },
+            { text: "Thompson's copy", x: 40, y: 540 },
+          ],
+        },
         {
           name: 'Opus_R3_P0_3_dob_march_1995',
           base: benignDivBase,
@@ -819,6 +846,10 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
         ['MIN NG', 'Dear Mr. Ng'],
         ['DAVID GRANT', 'Attn: Grant'],
         ['DAVID PAGE', 'Attn: Page'],
+        ['DAVID MAY', 'Attn: May'],
+        ['DAVID NET', 'Attn: Net'],
+        ['DAVID CO', 'Attn: Co'],
+        ['DAVID VANCE JR.', 'Attn: Vance'],
       ] as const) {
         const res = await redactPdf(await buildNamedW2(empName, extraLine), managed.adapters, {
           enableNer: true,

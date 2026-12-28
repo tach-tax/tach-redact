@@ -1,9 +1,6 @@
 import {
-  FUZZY_STREET_WORDS,
-  SHORT_NAME_EXCLUSIONS,
-  TAX_BOILERPLATE_WORDS,
-  isTaxFormBoilerplate,
-  normalizeTextDashesAndMasks,
+  FUZZY_STREET_WORDS, NAME_GENERATIONAL_SUFFIXES, SHORT_NAME_EXCLUSIONS,
+  TAX_BOILERPLATE_WORDS, isTaxFormBoilerplate, normalizeTextDashesAndMasks,
 } from './captions.ts';
 import { bboxFromToken, bboxIntersects, bboxOverlapArea } from './geometry.ts';
 import type { OutputDocumentInspection } from './outputAudit.ts';
@@ -281,9 +278,13 @@ export function findFuzzyPixelLeaks(
   const entries = approvedSpans
     .map((s) => {
       const raw = normalizeTextDashesAndMasks(s.value?.trim() ?? '').toLowerCase();
-      const parts = raw.split(/\s+/).map((p) => p.replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '')).filter(Boolean);
+      const parts = raw
+        .split(/\s+/)
+        .map((p) => p.replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, ''))
+        .filter(Boolean)
+        .flatMap((p) => (/['’]s$/.test(p) ? [p, p.replace(/['’]s$/, '')] : [p]));
       const surname = s.category === 'NAME'
-        ? [...parts].reverse().find((p) => p.length >= 2 && /^[a-z]+$/.test(p) && !SHORT_NAME_EXCLUSIONS.has(p)) ?? null
+        ? [...parts].reverse().find((p) => p.length >= 2 && /^[a-z]+$/.test(p) && !NAME_GENERATIONAL_SUFFIXES.has(p)) ?? null
         : null;
       return { category: s.category, raw, parts, surname };
     })
