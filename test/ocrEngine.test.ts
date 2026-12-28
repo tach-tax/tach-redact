@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
 import {
+  auditOutputPixels,
   enrichPagesWithOcr,
   fromLegacyOcrAdapter,
   orchestrateRegionOcr,
@@ -9,7 +10,6 @@ import {
   type OcrScope,
   type PageData,
   type PixelImage,
-  verifyOutputPixels,
 } from '../src/core/index.ts';
 
 const canvas = await NodeCanvasAdapter.create();
@@ -98,8 +98,8 @@ describe('Semantic OCR engine', () => {
         { x: 0, y: 0, w: 80, h: 40 }, { x: 90, y: 0, w: 80, h: 40 },
       ], new Map(), 200);
       expect(results.map(r => r.words[0]?.x0)).toEqual([5, 95]);
-      await verifyOutputPixels([{ pageIndex: 0, surface, pageWidth: 180, pageHeight: 60,
-        scaleX: 1, scaleY: 1, dpi: 200 }], [], false, engine);
+      await auditOutputPixels([{ pageIndex: 0, surface, pageWidth: 180, pageHeight: 60,
+        scaleX: 1, scaleY: 1, dpi: 200 }], engine, { redactEin: false });
       expect(scopes).toEqual(['region', 'region', 'sparse']);
     } finally {
       surface.dispose();
@@ -189,13 +189,13 @@ it('releases the full-page canvas before a legacy adapter reads the PNG', async 
 it('retains the uncertainty margin when turning OCR ranges into box-only findings', async () => {
   const surface = canvas.createSurface(300, 50);
   try {
-    const result = await verifyOutputPixels([{ pageIndex: 0, surface, pageWidth: 300, pageHeight: 50,
-      scaleX: 1, scaleY: 1, dpi: 200 }], [], false, {
+    const result = await auditOutputPixels([{ pageIndex: 0, surface, pageWidth: 300, pageHeight: 50,
+      scaleX: 1, scaleY: 1, dpi: 200 }], {
       async recognize() {
         return { orientation: 0, runs: [{ ...word, text: 'SSN:000-00-1234$85,000', x0: 14, x1: 146 }] };
       },
       async dispose() {},
-    });
+    }, { redactEin: false });
     const finding = result.findings.find(f => f.category === 'SSN')!;
     expect(finding.tokenIndices).toEqual([]);
     expect(finding.textRange).toBeUndefined();

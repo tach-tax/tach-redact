@@ -5,19 +5,14 @@ import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
 import { NodePdfJsAdapter, redactPdfBufferNode } from '../src/cli/index.ts';
 import { NodeTesseractOcrAdapter } from '../src/cli/ocrAdapter.ts';
 import { computeAssurance } from '../src/core/assurance.ts';
-import { runSelfAudit, verifyOutputPixels } from '../src/core/audit.ts';
+import { auditOutputPixels, runOutputAudit } from '../src/core/outputWitness.ts';
 import { asRasterBBox } from '../src/core/geometry.ts';
 import { buildInkMask, componentsStraddling, INK_LUMA_THRESHOLD } from '../src/core/inkMap.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { detectProtectedSpans, enforceZeroCorruption, isValidIsin } from '../src/core/protect.ts';
 import type { OcrAdapter, OcrWordBox, PageData, RedactionSpan } from '../src/core/types.ts';
+import { burnForTestInspection } from './helpers/burnInspect.ts';
 import { createSyntheticThreeUpW2Pdf } from './helpers/syntheticPdfs.ts';
-
-async function extractText(pdfBytes: Uint8Array): Promise<string> {
-  const pdf = new NodePdfJsAdapter();
-  const pages = await pdf.extractPages(pdfBytes);
-  return pages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
-}
 
 describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, and 3-up W-2 hairline borders', () => {
   it('180-degree rotated scan with off-center 2D barcode covers the ACTUAL barcode pixels (no double-unrotation)', async () => {
@@ -64,18 +59,21 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
     const pdf = new NodePdfJsAdapter();
     const ocr = new NodeTesseractOcrAdapter();
     try {
+      const scanBytes = new Uint8Array(await doc.save());
       const res = await redactPdf(
-        new Uint8Array(await doc.save()),
+        scanBytes,
         { pdf, canvas, ocr },
         { enableNer: false, ocrMode: 'auto', verifyOutputPixels: false },
       );
 
+      expect(res.withheld).toBe(true);
       expect(res.report.countsByCategory.BARCODE).toBeGreaterThanOrEqual(1);
       expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
 
       // Render serialized output PDF and verify the ACTUAL barcode location (bottom-left in raster coords: x=72..162, y=692..752 pt)
       // is solidly burned black (>0.78 ink), NOT left unredacted while painting the opposite top-right corner!
-      const outRen = await pdf.renderPageToSurface(res.pdfBytes, 0, 144, 2048, canvas, false);
+      const burned = await burnForTestInspection(scanBytes, { enableNer: false, ocrMode: 'auto', adapters: { pdf, canvas, ocr } });
+      const outRen = await pdf.renderPageToSurface(burned.pdfBytes, 0, 144, 2048, canvas, false);
       const sx = outRen.scaleX ?? outRen.scale;
       const sy = outRen.scaleY ?? outRen.scale;
       const actualBarcodeInk = outRen.surface.sampleInkRatio(76 * sx, 696 * sy, 80 * sx, 50 * sy);
@@ -119,10 +117,11 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
         ocrMode,
         verifyOutputPixels: false,
       });
-      const outText = await extractText(res.pdfBytes);
-      expect(res.redactedText, `ocrMode=${ocrMode} leaked /V export value`).not.toContain('HIDDEN_EXPORT_ACCT_998877');
+      expect(res.withheld).toBe(true);
+      const { extractedText: outText, redactedText } = await burnForTestInspection(bytes, { enableNer: false, ocrMode });
+      expect(redactedText, `ocrMode=${ocrMode} leaked /V export value`).not.toContain('HIDDEN_EXPORT_ACCT_998877');
       expect(outText, `ocrMode=${ocrMode} leaked /V export value into PDF text`).not.toContain('HIDDEN_EXPORT_ACCT_998877');
-      expect(res.redactedText, `ocrMode=${ocrMode} leaked stale /V`).not.toContain('STALE_V_SECRET_554433');
+      expect(redactedText, `ocrMode=${ocrMode} leaked stale /V`).not.toContain('STALE_V_SECRET_554433');
       expect(outText, `ocrMode=${ocrMode} leaked stale /V into PDF text`).not.toContain('STALE_V_SECRET_554433');
       expect(outText).toContain('$102,400.00');
       if (ocrMode === 'auto') {
@@ -143,15 +142,16 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
     // Real ISO 6166 valid Apple ISIN in a holdings table (must survive!)
     page.drawText('ISIN US0378331005  AAPL  125.5000  01/15/2025  $28,450.25', { x: 36, y: 640, size: 10, font });
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const isinBytes = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(isinBytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-
-    const outText = await extractText(res.pdfBytes);
+    expect(res.withheld).toBe(true);
+    const { extractedText: outText, redactedText } = await burnForTestInspection(isinBytes, { enableNer: false, ocrMode: 'never' });
     expect(outText).not.toContain('US1234567890');
-    expect(res.redactedText).not.toContain('US1234567890');
+    expect(redactedText).not.toContain('US1234567890');
     expect(outText).toContain('US0378331005');
     expect(outText).toContain('$28,450.25');
 
@@ -272,7 +272,7 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
     const aFont = await acctDoc.embedFont(StandardFonts.Helvetica);
     ap.drawText('Account Number: 8421-9034-7712', { x: 40, y: 700, size: 11, font: aFont });
     const acctBytes = new Uint8Array(await acctDoc.save({ useObjectStreams: false }));
-    const audit = await runSelfAudit(acctBytes, [], [], false, pdf, {
+    const audit = await runOutputAudit(acctBytes, [], [], false, pdf, {
       visualBarsVerified: true,
       barStraddleClean: true,
       pixelVerificationRun: true,
@@ -281,7 +281,7 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
     expect(audit.verdict).toBe('fail');
     expect(audit.residualPatternCount).toBeGreaterThanOrEqual(1);
 
-    // 3. verifyOutputPixels catches residual ACCOUNT_NUMBER on burned pixels
+    // 3. auditOutputPixels catches residual ACCOUNT_NUMBER on burned pixels
     const rendered = await pdf.renderPageToSurface(acctBytes, 0, 200, 4096, canvas, false);
     const mockAcctOcr: OcrAdapter = {
       recognizePage: async (): Promise<readonly OcrWordBox[]> => [
@@ -290,11 +290,10 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
         { text: '8421-9034-7712', x0: 300, y0: 200, x1: 500, y1: 230, confidence: 95 },
       ],
     };
-    const pxVerify = await verifyOutputPixels(
+    const pxVerify = await auditOutputPixels(
       [{ pageIndex: 0, surface: rendered.surface, pageWidth: rendered.pageWidth, pageHeight: rendered.pageHeight, scaleX: rendered.scale, scaleY: rendered.scale, dpi: 200 }],
-      [],
-      false,
       mockAcctOcr,
+      { redactEin: false },
     );
     expect(pxVerify.findings.some((f) => f.category === 'ACCOUNT_NUMBER')).toBe(true);
   });
@@ -342,13 +341,15 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
       ocrMode: 'auto',
       verifyOutputPixels: true,
     });
+    expect(res.withheld).toBe(true);
     expect(res.report.selfAudit.barStraddleClean).toBe(true);
-    expect(res.report.selfAudit.passed).toBe(true);
+    expect(res.report.selfAudit.leakedValueCount).toBe(0);
+    expect(res.report.selfAudit.residualPatternCount).toBe(0);
     expect(res.report.assurance.level).not.toBe('blocked');
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(3);
     expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(3);
     expect(res.report.countsByCategory.STREET_ADDRESS).toBeGreaterThanOrEqual(3);
-    const outText = await extractText(res.pdfBytes);
+    const { extractedText: outText } = await burnForTestInspection(threeUpBytes, { enableNer: false, ocrMode: 'auto' });
     expect(outText).not.toContain('000-00-1234');
     expect(outText).not.toContain('ALEXANDER');
     expect(outText).not.toContain('EVERGREEN');
@@ -376,12 +377,13 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
       const reburnRes = await redactPdf(
         new Uint8Array(await reburnDoc.save()),
         { pdf, canvas, ocr },
-        { enableNer: false, ocrMode: 'never', verifyOutputPixels: true, allowUnverified: true },
+        { enableNer: false, ocrMode: 'never', verifyOutputPixels: true },
       );
       expect(reburnRes.report.selfAudit.pixelReburnCount).toBe(1);
       expect(reburnRes.report.selfAudit.residualPixelFindings).toBe(0);
       expect(reburnRes.report.countsByCategory.SSN).toBeGreaterThanOrEqual(4);
-      expect(reburnRes.report.assurance.level).not.toBe('verified');
+      expect(reburnRes.verdict).toBe('blocked');
+      expect(reburnRes.withheld).toBe(true);
     } finally {
       await ocr.dispose();
     }

@@ -41,10 +41,11 @@ describe('Adjacent identifiers and amounts', () => {
     page.drawText('SSN:000-00-1234$85,000', { x: 20, y: 110, font, size: 10 });
     const bytes = await doc.save();
     const result = await redactPdf(bytes, { pdf, canvas, ner, ocr }, { ocrMode: 'never' });
-    expect(result.report.assurance.level, JSON.stringify(result.report.assurance)).toBe('verified');
+    expect(result.verdict, JSON.stringify(result.report.assurance)).toBe('verified');
+    if (result.verdict !== 'verified') throw new Error('expected verified');
     expect(result.report.selfAudit.protectedTokensPreserved).toBe(1);
     const extracted = (await pdf.extractPages(result.pdfBytes))[0]!;
-    const tokens = result.audited!.pages[0]!.tokens;
+    const tokens = result.audited.pages[0]!.tokens;
     expect(new Set(tokens.map(t => t.id)).size).toBe(tokens.length);
     for (const text of [result.redactedText, extracted.tokens.map(t => t.str).join(' '), tokens.map(t => t.text).join(' ')]) {
       expect(text).toContain('$85,000');
@@ -238,10 +239,11 @@ it.each([90, 180, 270])('keeps a tight amount and ZIP prefix after a %i degree P
   page.setRotation(degrees(angle));
   const bytes = await doc.save();
   const result = await redactPdf(bytes, { pdf, canvas, ner, ocr }, { ocrMode: 'never' });
-  expect(result.report.assurance.level, JSON.stringify(result.report.selfAudit)).toBe('verified');
+  expect(result.verdict, JSON.stringify(result.report.selfAudit)).toBe('verified');
+  if (result.verdict !== 'verified') throw new Error('expected verified');
   const output = (await pdf.extractPages(result.pdfBytes))[0]!;
   for (const text of [result.redactedText, output.tokens.map(t => t.str).join(' '),
-    result.audited!.pages[0]!.tokens.map(t => t.text).join(' ')]) {
+    result.audited.pages[0]!.tokens.map(t => t.text).join(' ')]) {
     expect(text).toContain('$85,000');
     expect(text).toContain('80301');
     expect(text).not.toMatch(/4455|1234/);
@@ -331,9 +333,11 @@ it('covers a separated edge digit and flags the adjacent protected amount for re
     },
     async dispose() {},
   } }, { ocrMode: 'always' });
-  expect(result.report.assurance.level, JSON.stringify(result.report.assurance)).toBe('review');
+  expect(result.verdict, JSON.stringify(result.report.assurance)).toBe('review');
+  if (result.verdict !== 'review') throw new Error('expected review');
+  expect(result.privacyUncertain).toBe(false);
   expect(result.report.assurance.reasons.map(r => r.code)).toContain('PROTECTED_TOKEN_DROPPED');
-  expect(result.audited).toBeUndefined();
+  expect(result).not.toHaveProperty('audited');
   // At 300 DPI the last digit spans x=433..458. Check the encoded PDF.
   const { surface } = await pdf.renderPageToSurface(result.pdfBytes, 0, 300, 4096, canvas);
   try {
@@ -349,8 +353,10 @@ it('keeps untouched embedded amounts verbatim in PDF, text and audited tokens', 
   page.drawText('Total:$85,000', { x: 20, y: 150, size: 10 });
   page.drawText('SSN:000-00-1234', { x: 20, y: 110, size: 10 });
   const result = await redactPdf(await doc.save(), { pdf, canvas, ner, ocr }, { ocrMode: 'never' });
+  expect(result.verdict, JSON.stringify(result.report.assurance)).toBe('verified');
+  if (result.verdict !== 'verified') throw new Error('expected verified');
   expect(result.redactedText).toContain('Total:$85,000');
-  expect(result.audited!.pages[0]!.tokens.map(t => t.text)).toContain('Total:$85,000');
+  expect(result.audited.pages[0]!.tokens.map(t => t.text)).toContain('Total:$85,000');
   expect((await pdf.extractPages(result.pdfBytes))[0]!.tokens.map(t => t.str)).toContain('Total:$85,000');
   expect(result.report.selfAudit.protectedTokensPreserved).toBe(1);
 });

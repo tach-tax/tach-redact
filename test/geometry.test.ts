@@ -16,12 +16,7 @@ import { redactPdf } from '../src/core/pipeline.ts';
 import { detectSpatialSpans } from '../src/core/spatial.ts';
 import { scoreOcrWords } from '../src/core/tesseractTsv.ts';
 import type { OcrWordBox, PageData, PageToken } from '../src/core/types.ts';
-
-async function extractText(pdfBytes: Uint8Array): Promise<string> {
-  const pdf = new NodePdfJsAdapter();
-  const pages = await pdf.extractPages(pdfBytes);
-  return pages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
-}
+import { burnForTestInspection } from './helpers/burnInspect.ts';
 
 function makePageFromLines(lines: readonly string[], ocrUsed = false): PageData {
   const tokens: PageToken[] = [];
@@ -63,8 +58,9 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
 
     const canvas = await NodeCanvasAdapter.create();
     const pdf = new NodePdfJsAdapter();
+    const pdfBytes = new Uint8Array(await doc.save());
     const res = await redactPdf(
-      new Uint8Array(await doc.save()),
+      pdfBytes,
       { pdf, canvas },
       { enableNer: false, ocrMode: 'never', verifyOutputPixels: false },
     );
@@ -73,7 +69,8 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
     expect(res.report.selfAudit.leakedValueCount).toBe(0);
     expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(2);
-    const outText = await extractText(res.pdfBytes);
+    const burned = await burnForTestInspection(pdfBytes, { ocrMode: 'never', adapters: { pdf, canvas } });
+    const outText = burned.extractedText;
     expect(outText).not.toContain('REBECCA');
     expect(outText).not.toContain('TURNER');
     expect(outText).not.toContain('000-00-1234');
@@ -81,7 +78,7 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
     expect(outText).toContain('$104,500.00');
 
     // Verify true rotated glyph rectangles (both 90 and 270 deg) on output raster are dark (covered by bars)
-    const outRen = await pdf.renderPageToSurface(res.pdfBytes, 0, 144, 2048, canvas, false);
+    const outRen = await pdf.renderPageToSurface(burned.pdfBytes, 0, 144, 2048, canvas, false);
     const sx = outRen.scaleX ?? outRen.scale;
     const sy = outRen.scaleY ?? outRen.scale;
     const ssnBoxes = res.report.boxes.filter((b) => b.category === 'SSN');
@@ -114,7 +111,8 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
       expect(res.report.selfAudit.verdict).toBe('unverified');
       expect(res.report.selfAudit.leakedValueCount).toBe(0);
       expect(res.report.selfAudit.barStraddleClean).toBe(true);
-      const outText = await extractText(res.pdfBytes);
+      const burned = await burnForTestInspection(pdfBytes, { ocrMode: 'never', adapters: { pdf, canvas } });
+      const outText = burned.extractedText;
       expect(outText).not.toContain('MARGARET');
       expect(outText).not.toContain('WILLIAMSON');
       expect(outText).toContain('$185,400.00');
@@ -122,7 +120,7 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
       // Confirm 1pt strip immediately outside the drawn redaction bar holds zero glyph ink
       const nameBox = res.report.boxes.find((b) => b.category === 'NAME');
       expect(nameBox).toBeDefined();
-      const outRen = await pdf.renderPageToSurface(res.pdfBytes, 0, 144, 2048, canvas, false);
+      const outRen = await pdf.renderPageToSurface(burned.pdfBytes, 0, 144, 2048, canvas, false);
       const sx = outRen.scaleX ?? outRen.scale;
       const sy = outRen.scaleY ?? outRen.scale;
       let barRightPt = nameBox!.bbox.x + nameBox!.bbox.w;
@@ -196,14 +194,16 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
     const pdf = new NodePdfJsAdapter();
     const ocr = new NodeTesseractOcrAdapter();
     try {
-      const res = await redactPdf(new Uint8Array(await doc.save()), { pdf, canvas, ocr }, { enableNer: false, ocrMode: 'auto' });
+      const scanBytes = new Uint8Array(await doc.save());
+      const res = await redactPdf(scanBytes, { pdf, canvas, ocr }, { enableNer: false, ocrMode: 'auto' });
       expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
       expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
       expect(res.report.countsByCategory.STREET_ADDRESS).toBeGreaterThanOrEqual(1);
-      expect(res.redactedText).not.toContain('000-00-6789');
-      expect(res.redactedText).not.toContain('ANTHONY');
-      expect(res.redactedText).not.toContain('RIDGEWAY');
-      expect(res.redactedText).toContain('92,300.00');
+      const burned = await burnForTestInspection(scanBytes, { ocrMode: 'auto', adapters: { pdf, canvas, ocr } });
+      expect(burned.redactedText).not.toContain('000-00-6789');
+      expect(burned.redactedText).not.toContain('ANTHONY');
+      expect(burned.redactedText).not.toContain('RIDGEWAY');
+      expect(burned.redactedText).toContain('92,300.00');
     } finally {
       await ocr.dispose();
     }

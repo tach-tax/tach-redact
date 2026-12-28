@@ -1,11 +1,13 @@
 import { asOcrEngine } from './tesseractEngine.ts';
 import type { OcrEngine } from './ocrEngine.ts';
+import { burnAndRebuildPdf, isOpaqueRedactionBar, type BurnOutput } from './burn.ts';
 import { finalizeRedaction } from './finalize.ts';
-import { runSelfAudit, verifyOutputPixels } from './audit.ts';
-import { burnAndRebuildPdf, isOpaqueRedactionBar, type BurnedPageSurface, type BurnOutput } from './burn.ts';
+import { detectFormTypes, detectPageFormInstances, evaluateFormMinimums } from './forms.ts';
 import { asRasterBBox, bboxIou, normalizeBBox, rotateBBoxToUpright, rotateRasterBox } from './geometry.ts';
+import { collectBurnedTokenKeys, freezePreservationObligations, reconcileLedger } from './ledger.ts';
 import { detectNerSpans } from './ner.ts';
 import { enrichPagesWithOcr } from './ocr.ts';
+import { auditOutputPixels, runOutputAudit, type WitnessPageSurface } from './outputWitness.ts';
 import { detectPatternSpans } from './patterns.ts';
 import {
   detectRepeatedHeaderFooterSpans,
@@ -15,15 +17,11 @@ import {
   recoverStreetAddressesBelowNames,
 } from './propagate.ts';
 import { detectProtectedSpans, enforceZeroCorruption } from './protect.ts';
-import {
-  collectIssuerOwnedTokenIndices,
-  detectFormTypes,
-  detectPageFormInstances,
-  inspectSpatialFields,
-} from './spatial.ts';
+import { collectIssuerOwnedTokenIndices, inspectSpatialFields } from './spatial.ts';
 import { UnigramTokenizer } from './tokenizer.ts';
 import {
   REDACTION_CATEGORIES,
+  type OnnxNerAdapter,
   type PageCoverage,
   type PageData,
   type PageToken,
@@ -56,24 +54,29 @@ function deduplicateSpans(spans: readonly RedactionSpan[]): RedactionSpan[] {
     return b.confidence - a.confidence;
   });
 
-  // Shared tokens and similar bounding boxes need not cover the same glyphs.
   const contains = (outer: RedactionSpan, inner: RedactionSpan): boolean => {
     if (outer.page !== inner.page) return false;
     const ranges = outer.textRange;
     if (ranges && inner.textRange) {
-      return inner.textRange.every(r => ranges.some(o =>
-        o.tokenIndex === r.tokenIndex && o.start <= r.start && o.end >= r.end));
+      return inner.textRange.every((r) =>
+        ranges.some((o) => o.tokenIndex === r.tokenIndex && o.start <= r.start && o.end >= r.end),
+      );
     }
     if (!outer.tokenIndices.length || !inner.tokenIndices.length) {
-      return !outer.tokenIndices.length && !inner.tokenIndices.length &&
-        outer.category === inner.category && bboxIou(outer.bbox, inner.bbox) >= 0.7;
+      return (
+        !outer.tokenIndices.length &&
+        !inner.tokenIndices.length &&
+        outer.category === inner.category &&
+        bboxIou(outer.bbox, inner.bbox) >= 0.7
+      );
     }
-    return !ranges && inner.tokenIndices.every(idx => outer.tokenIndices.includes(idx));
+    return !ranges && inner.tokenIndices.every((idx) => outer.tokenIndices.includes(idx));
   };
+
   const kept: RedactionSpan[] = [];
   for (const cand of sorted) {
-    if (kept.some(existing => contains(existing, cand))) continue;
-    for (let i = kept.length - 1; i >= 0; i--) {
+    if (kept.some((existing) => contains(existing, cand))) continue;
+    for (let i = kept.length - 1; i >= 0; i -= 1) {
       const existing = kept[i]!;
       if (existing.category === cand.category && contains(cand, existing)) kept.splice(i, 1);
     }
@@ -85,16 +88,8 @@ function deduplicateSpans(spans: readonly RedactionSpan[]): RedactionSpan[] {
 
 function emptyCountsByCategory(): Record<RedactionCategory, number> {
   return {
-    SSN: 0,
-    ITIN: 0,
-    NAME: 0,
-    STREET_ADDRESS: 0,
-    DOB: 0,
-    ACCOUNT_NUMBER: 0,
-    EIN: 0,
-    EMAIL: 0,
-    PHONE: 0,
-    BARCODE: 0,
+    SSN: 0, ITIN: 0, NAME: 0, STREET_ADDRESS: 0, DOB: 0,
+    ACCOUNT_NUMBER: 0, EIN: 0, EMAIL: 0, PHONE: 0, BARCODE: 0,
   };
 }
 
@@ -103,9 +98,7 @@ function toPublicBoxes(spans: readonly RedactionSpan[], pages: readonly PageData
   for (const p of pages) pageDims.set(p.pageIndex, { w: p.width, h: p.height });
   return spans.map((s) => {
     const dims = pageDims.get(s.page);
-    if (dims === undefined) {
-      throw new Error(`Internal error: missing page dimensions for page index ${s.page}.`);
-    }
+    if (dims === undefined) throw new Error(`Internal error: missing page dimensions for page index ${s.page}.`);
     return {
       id: s.id,
       page: s.page,
@@ -125,9 +118,10 @@ async function verifyCandidate(
   pages: readonly PageData[],
   spans: readonly RedactionSpan[],
   redactEin: boolean,
+  outputNer?: { readonly adapter: OnnxNerAdapter; readonly tokenizer: UnigramTokenizer },
 ) {
   let barsVerified = candidate.visualBarsVerified;
-  async function* encodedPages(): AsyncGenerator<BurnedPageSurface> {
+  async function* encodedPages(): AsyncGenerator<WitnessPageSurface> {
     const dpi = 200;
     for (const { pageIndex } of pages) {
       const rendered = await adapters.pdf.renderPageToSurface(
@@ -140,23 +134,23 @@ async function verifyCandidate(
         const angle = candidate.burnedSkewByPage.get(pageIndex) ?? 0;
         const bars = candidate.burnedBarsByPage.get(pageIndex) ?? [];
         const luma = bars.length ? surface.readLuma?.() : undefined;
-        const ok = bars.every((b) => isOpaqueRedactionBar(
-          surface, b.x * scaleX, b.y * scaleY, b.w * scaleX, b.h * scaleY, angle, luma, true,
-        ));
+        const ok = bars.every((b) =>
+          isOpaqueRedactionBar(surface, b.x * scaleX, b.y * scaleY, b.w * scaleX, b.h * scaleY, angle, luma, true),
+        );
         if (!ok || rendered.imageDecodeFailed) barsVerified = false;
-        // OCR word edges are integral pixels. Only use a rounded boundary for
-        // containment if every pixel of that rectangle also passed inspection.
-        const verifiedBars = barsVerified && angle === 0 ? bars.map((bar) => {
-          const sx = surface.width / pageWidth;
-          const sy = surface.height / pageHeight;
-          const x = Math.round(bar.x * sx);
-          const y = Math.round(bar.y * sy);
-          const w = Math.round((bar.x + bar.w) * sx) - x;
-          const h = Math.round((bar.y + bar.h) * sy) - y;
-          return isOpaqueRedactionBar(surface, x, y, w, h, 0, luma, true)
-            ? asRasterBBox({ x: x / sx, y: y / sy, w: w / sx, h: h / sy })
-            : bar;
-        }) : [];
+        const verifiedBars = barsVerified && angle === 0
+          ? bars.map((bar) => {
+              const sx = surface.width / pageWidth;
+              const sy = surface.height / pageHeight;
+              const x = Math.round(bar.x * sx);
+              const y = Math.round(bar.y * sy);
+              const w = Math.round((bar.x + bar.w) * sx) - x;
+              const h = Math.round((bar.y + bar.h) * sy) - y;
+              return isOpaqueRedactionBar(surface, x, y, w, h, 0, luma, true)
+                ? asRasterBBox({ x: x / sx, y: y / sy, w: w / sx, h: h / sy })
+                : bar;
+            })
+          : [];
         yield { pageIndex, surface, pageWidth, pageHeight, scaleX, scaleY, dpi, verifiedBars };
       } finally {
         surface.dispose?.();
@@ -164,25 +158,36 @@ async function verifyCandidate(
     }
   }
 
-  const closure = await verifyOutputPixels(encodedPages(), spans, redactEin, ocr);
-  // Verification reports output coordinates. Protection and re-burn both use
-  // the original upright detection frame, including on rotated scans.
-  const findings = closure.findings.map((finding) => {
+  const redactedValues = spans.map((s) => s.value?.trim() ?? '').filter((v) => v.length >= 5);
+  const closure = await auditOutputPixels(encodedPages(), ocr, {
+    redactEin,
+    expectedPageCount: pages.length,
+    redactedValues,
+    ...(outputNer !== undefined ? { ner: outputNer } : {}),
+  });
+
+  const toUprightFinding = (finding: RedactionSpan): RedactionSpan => {
     const page = candidate.survivingPages[finding.page]!;
     const skew = candidate.burnedSkewByPage.get(finding.page) ?? 0;
     const raster = rotateRasterBox(asRasterBBox(finding.bbox), page.width, page.height, -skew);
     const rotation = pages[finding.page]?.ocrRotationDeg ?? 0;
     return { ...finding, bbox: rotateBBoxToUpright(raster, page.width, page.height, rotation) };
-  });
-  return { ...closure, findings, barsVerified };
+  };
+
+  return {
+    ...closure,
+    findings: closure.findings.map(toUprightFinding),
+    nerFindings: closure.nerFindings.map(toUprightFinding),
+    barsVerified,
+  };
 }
 
 /**
  * Full runtime-neutral redaction pipeline:
- *  extract -> pixel-first inkMap + OCR -> protect -> Layer 1 patterns + Layer 2 spatial + Layer 3 optional ONNX NER
- *  -> 2D barcode spans -> street-anchored name recovery -> header/footer repeat + doc-wide propagation
- *  -> Two-tier Zero-Corruption filter -> Hybrid Option A+ burn (with ink-gap snap + straddle check)
- *  -> Output-pixel OCR closure (with 1 automatic re-burn) -> self-audit -> single-owner assurance verdict.
+ *  extract -> inkMap + OCR -> immutable token classification & frozen preservation obligations
+ *  -> mask proposals (patterns, spatial, optional NER, barcodes, propagation)
+ *  -> protection filter -> raster burn -> independent output witness (OCR + NER + shape classifier)
+ *  -> ledger reconciliation -> coordinate-free assurance -> sealed 3-way discriminated union.
  */
 export async function redactPdf(
   sourcePdfBytes: Uint8Array,
@@ -194,7 +199,6 @@ export async function redactPdf(
   const enableNer = options.enableNer ?? true;
   const checkInk = options.checkInk ?? true;
   const shouldVerifyPixels = options.verifyOutputPixels ?? true;
-  const allowUnverified = options.allowUnverified === true;
 
   const engine = adapters.ocrEngine ?? (adapters.ocr && asOcrEngine(adapters.ocr));
   const rawPages = await adapters.pdf.extractPages(sourcePdfBytes);
@@ -212,10 +216,14 @@ export async function redactPdf(
   const formsByPage = detectPageFormInstances(pages);
   const formTypesDetected = detectFormTypes(pages);
   const imageDecodeErrorPages = pages.filter((p) => p.hasImageDecodeError === true).map((p) => p.pageIndex);
+  const documentInspectFailed = pages.some((p) => p.hasDocumentInspectError === true);
   const hasXfa = pages.some((p) => p.hasXfa === true);
   if (hasXfa) {
     warnings.push('PDF contains an XFA form layer; pdf.js renders an XFA placeholder. Verify output visually.');
   }
+
+  // Freeze immutable preservation obligations BEFORE any detector or burner runs.
+  const obligations = freezePreservationObligations(pages, { redactEin });
 
   const allProtected: ProtectedSpan[] = [];
   const pageTokensByPage = new Map<number, readonly PageToken[]>();
@@ -234,10 +242,9 @@ export async function redactPdf(
     const spatial = inspectSpatialFields(page, { redactEin });
     rawCandidates.push(...spatial.spans);
     if (spatial.ambiguous) ambiguousPages.add(page.pageIndex);
-    // Redact detected 2D barcodes (QR / PDF417) by default
     for (const bb of page.barcodeBoxes ?? []) {
       rawCandidates.push({
-        id: `bc_p${page.pageIndex}_${barcodeCounter}`,
+        id: `bc_p${page.pageIndex}_${barcodeCounter++}`,
         page: page.pageIndex,
         category: 'BARCODE',
         bbox: bb,
@@ -245,14 +252,15 @@ export async function redactPdf(
         source: 'barcode',
         tokenIndices: [],
       });
-      barcodeCounter += 1;
     }
   }
 
   let nerUsed = false;
+  let outputNer: { readonly adapter: OnnxNerAdapter; readonly tokenizer: UnigramTokenizer } | undefined;
   if (enableNer && adapters.ner !== undefined) {
     const tokenizer = new UnigramTokenizer(adapters.ner.tokenizerJson, 256, 32);
     nerUsed = true;
+    outputNer = { adapter: adapters.ner, tokenizer };
     for (const page of pages) {
       const issuerTokens = issuerTokensByPage.get(page.pageIndex);
       const nerSpans = await detectNerSpans(page, adapters.ner, tokenizer, issuerTokens);
@@ -268,19 +276,25 @@ export async function redactPdf(
     for (const s of recoverNamesAboveStreetAddresses(page, rawCandidates, issuerTokens)) rawCandidates.push(s);
     for (const s of recoverStreetAddressesBelowNames(page, rawCandidates, issuerTokens)) rawCandidates.push(s);
   }
-
   for (const s of detectRepeatedHeaderFooterSpans(pages)) rawCandidates.push(s);
 
   const prePropClean = enforceZeroCorruption(rawCandidates, allProtected, pageTokensByPage);
   const propagated = propagateDocumentWide(pages, prePropClean.accepted);
-  const postPropClean = enforceZeroCorruption([...propagated, ...(options.manualBoxes ?? [])], allProtected, pageTokensByPage);
+  const postPropClean = enforceZeroCorruption(
+    [...propagated, ...(options.manualBoxes ?? [])],
+    allProtected,
+    pageTokensByPage,
+  );
 
-  // Conservation across both protection passes: found === burned + rejected + unverified
   const acc1 = prePropClean.accounting;
   const acc2 = postPropClean.accounting;
-  if (acc1.found + acc2.found !== acc1.burned + acc2.burned + acc1.rejected + acc2.rejected + acc1.unverified + acc2.unverified) {
+  if (
+    acc1.found + acc2.found !==
+    acc1.burned + acc2.burned + acc1.rejected + acc2.rejected + acc1.unverified + acc2.unverified
+  ) {
     throw new Error('Redaction candidate conservation violated across protection passes.');
   }
+
   let rejectedProtectedCount = prePropClean.rejectedCount + postPropClean.rejectedCount;
   let finalSpans = deduplicateSpans([...prePropClean.accepted, ...postPropClean.accepted]);
 
@@ -288,51 +302,71 @@ export async function redactPdf(
   let burned: BurnOutput | undefined;
   let pixelReburnCount = 0;
   let residualPixelFindings = 0;
+  let ambiguousOutputTokenCount = 0;
+  let outputNerFindings = 0;
   let pixelIssues: readonly string[] = [];
   let unverifiedPixelPages: readonly number[] = [];
+  let ambiguousOcrPages: readonly number[] = [];
+  let inspectedPixelPages: readonly number[] | undefined;
   let postEncodeBarsVerified = false;
   let rejectedFindings: RedactionSpan[] = [];
 
-  for (let attempt = 0; attempt <= 1; attempt++) {
+  for (let attempt = 0; attempt <= 1; attempt += 1) {
     burned = await burnAndRebuildPdf(
-      sourcePdfBytes, pages, finalSpans, allProtected, adapters.pdf, adapters.canvas, checkInk,
+      sourcePdfBytes,
+      pages,
+      finalSpans,
+      allProtected,
+      adapters.pdf,
+      adapters.canvas,
+      checkInk,
+      obligations.frozenValueKeys,
     );
     postEncodeBarsVerified = burned.visualBarsVerified;
     if (!ocr) break;
 
-    const closure = await verifyCandidate(burned, adapters, ocr, pages, finalSpans, redactEin);
+    const closure = await verifyCandidate(burned, adapters, ocr, pages, finalSpans, redactEin, outputNer);
     postEncodeBarsVerified = closure.barsVerified;
     pixelIssues = closure.issues;
     unverifiedPixelPages = closure.unverifiedPages;
+    ambiguousOcrPages = closure.ambiguousOcrPages;
+    inspectedPixelPages = closure.inspectedPages;
+    ambiguousOutputTokenCount = closure.ambiguousOutputTokenCount;
+    outputNerFindings = closure.nerFindings.length;
+
     const { findings } = closure;
-    // A veto remains unresolved even if another finding triggered a retry and
-    // the second OCR pass missed the vetoed value. Count repeated hits once.
-    const unresolved = rejectedFindings.filter((prior) =>
-      !findings.some((f) => prior.page === f.page && prior.category === f.category && bboxIou(prior.bbox, f.bbox) >= 0.7)
+    const unresolved = rejectedFindings.filter(
+      (prior) =>
+        !findings.some(
+          (f) => prior.page === f.page && prior.category === f.category && bboxIou(prior.bbox, f.bbox) >= 0.7,
+        ),
     );
     residualPixelFindings = findings.length + unresolved.length;
     if (unresolved.length > 0) {
-      pixelIssues = [...pixelIssues, ...unresolved.map((f) =>
-        `Protection prevented re-burning a pixel finding on page ${f.page + 1}.`)];
+      pixelIssues = [
+        ...pixelIssues,
+        ...unresolved.map((f) => `Protection prevented re-burning a pixel finding on page ${f.page + 1}.`),
+      ];
     }
     if (attempt === 1 || findings.length === 0) break;
 
     const filtered = enforceZeroCorruption(findings, allProtected, pageTokensByPage);
     rejectedProtectedCount += filtered.rejectedCount;
     if (filtered.accepted.length === 0) break;
-    // A re-burn cannot resolve an ambiguous source field. Keep the first
-    // verification findings for audit when the PDF must be withheld.
-    // Any requested output (including the override) still gets repaired.
-    if (!allowUnverified && (ambiguousPages.size > 0 || pages.some(p => p.coverage?.ambiguousFields))) break;
+    if (ambiguousPages.size > 0 || pages.some((p) => p.coverage?.ambiguousFields)) break;
+
     const acceptedIds = new Set(filtered.accepted.map((s) => s.id));
     rejectedFindings = findings.filter((f) => !acceptedIds.has(f.id));
     finalSpans = deduplicateSpans([...finalSpans, ...filtered.accepted]);
-    pixelReburnCount++;
-    burned = undefined; // Release the previous PDF before rendering its replacement.
+    pixelReburnCount += 1;
+    burned = undefined;
   }
   if (!burned) throw new Error('Missing burn result.');
 
-  const selfAudit = await runSelfAudit(
+  const burnedKeys = collectBurnedTokenKeys(pages, finalSpans, burned.visuallyOccludedProtectedTokens);
+  const ledger = reconcileLedger(obligations, burnedKeys);
+
+  const selfAudit = await runOutputAudit(
     burned.pdfBytes,
     finalSpans,
     burned.visibleInputProtectedTokens,
@@ -344,19 +378,21 @@ export async function redactPdf(
       barStraddleClean: burned.barStraddleClean,
       unscannedPageCount: ocrOutcome.imageOnlyUnscannedPages.length,
       residualPixelFindings,
+      ambiguousOutputTokenCount,
+      outputNerFindings,
       pixelVerificationRun: ocr !== undefined,
       pixelReburnCount,
       pixelIssues,
       unverifiedPixelPages,
+      ambiguousOcrPages,
+      ...(inspectedPixelPages !== undefined ? { inspectedPixelPages } : {}),
       expectedPreservedProtectedTokens: burned.expectedPreservedProtectedTokens,
       visuallyOccludedProtectedTokens: burned.visuallyOccludedProtectedTokens,
     },
   );
 
   const counts = emptyCountsByCategory();
-  for (const s of finalSpans) {
-    counts[s.category] += 1;
-  }
+  for (const s of finalSpans) counts[s.category] += 1;
   const totalRedactions = REDACTION_CATEGORIES.reduce((acc, cat) => acc + counts[cat], 0);
   const nerStatus: 'loaded' | 'disabled' | 'unavailable' = !enableNer ? 'disabled' : nerUsed ? 'loaded' : 'unavailable';
 
@@ -372,14 +408,15 @@ export async function redactPdf(
         ocrMeanConf: p.ocrMeanConfidence ?? null,
       },
   );
-
   for (const [index, c] of coverage.entries()) {
     if (ambiguousPages.has(c.pageIndex)) coverage[index] = { ...c, ambiguousFields: true };
   }
 
   const publicBoxes = toPublicBoxes(finalSpans, pages);
-
-  const mergedDecodeErrorPages = [...new Set([...imageDecodeErrorPages, ...burned.imageDecodeFailedPages])].sort((a, b) => a - b);
+  const formFloorMisses = evaluateFormMinimums(formsByPage, publicBoxes, formTypesDetected, counts);
+  const mergedDecodeErrorPages = [...new Set([...imageDecodeErrorPages, ...burned.imageDecodeFailedPages])].sort(
+    (a, b) => a - b,
+  );
 
   const report: Omit<RedactionReport, 'assurance'> = {
     pageCount: pages.length,
@@ -390,12 +427,14 @@ export async function redactPdf(
     redactEin,
     formTypesDetected,
     formsByPage,
+    formFloorMisses,
     countsByCategory: counts,
     totalRedactions,
     boxes: publicBoxes,
     protectedTokenCount: allProtected.length,
     rejectedProtectedCount,
     droppedHiddenTokenCount: burned.droppedHiddenTokenCount,
+    ledger,
     coverage,
     selfAudit,
     warnings,
@@ -403,8 +442,8 @@ export async function redactPdf(
 
   return finalizeRedaction(burned, report, {
     imageDecodeErrorPages: mergedDecodeErrorPages,
+    documentInspectFailed,
     hasXfa,
-    allowUnverified,
     checkInk,
   });
 }

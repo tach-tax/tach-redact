@@ -3,11 +3,11 @@ import type { PaddleVariant } from '../core/assets.ts';
 import { MissingPaddleAssetError, readPaddleAssets } from './paddleAssets.ts';
 import { PaddleOcrEngine } from '../core/paddle.ts';
 import { nodeOrtRuntime } from './ortRuntime.ts';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { redactPdf } from '../core/pipeline.ts';
 import type { OcrMode, PipelineAdapters, RedactResult } from '../core/types.ts';
 import { NodeCanvasAdapter } from './canvasAdapter.ts';
-import { isSameRealPathOrInode, writeFileAtomic } from './fsSafety.ts';
+import { isSameRealPathOrInode, publishFileAtomic, validateOutputDestination } from './fsSafety.ts';
 import { NodeTesseractOcrAdapter, resolveOcrDataPath } from './ocrAdapter.ts';
 import { NodeOnnxNerAdapter, resolveModelPaths } from './onnxAdapter.ts';
 import { canSafelyLoadOrtInCurrentThread } from './ortEnv.ts';
@@ -24,7 +24,6 @@ export interface NodeRedactOptions {
   readonly ocrDataPath?: string;
   readonly checkInk?: boolean;
   readonly verifyOutputPixels?: boolean;
-  readonly allowUnverified?: boolean;
 }
 
 export interface ManagedNodeAdapters {
@@ -39,8 +38,6 @@ export async function createNodeAdapters(options: NodeRedactOptions & {
   readonly enableNer: boolean;
   readonly ocrMode: OcrMode;
 }): Promise<ManagedNodeAdapters> {
-  // Separate input OCR policy (`ocrMode`) from post-burn output pixel verification (`verifyOutputPixels`)
-  // so Node and Browser behave identically when `ocrMode: 'never'` and OCR assets are available.
   const needsOcrAdapter = options.ocrMode !== 'never' || options.verifyOutputPixels !== false;
   const usePaddle = options.ocrEngine === 'paddle';
   let paddle: ReturnType<typeof readPaddleAssets> | undefined;
@@ -49,7 +46,6 @@ export async function createNodeAdapters(options: NodeRedactOptions & {
     try {
       paddle = readPaddleAssets(options.variant, options.cacheDir);
     } catch (err) {
-      // Only absent files can wait for the ink scan. Integrity failures are always fatal.
       if (!(err instanceof MissingPaddleAssetError) || options.ocrMode === 'always') throw err;
       ocrUnavailableError = err;
     }
@@ -57,8 +53,6 @@ export async function createNodeAdapters(options: NodeRedactOptions & {
   const pdf = new NodePdfJsAdapter();
   const canvas = await NodeCanvasAdapter.create();
   const ocrDataResolved = needsOcrAdapter && !usePaddle ? resolveOcrDataPath(options.ocrDataPath) : null;
-  // Parity with browser worker: never construct a throwing OCR adapter when eng.traineddata is absent;
-  // let pipeline.ts emit a structured `blocked` result (`OCR_UNAVAILABLE`) for `ocrMode: 'always'`.
   const ocr =
     needsOcrAdapter && ocrDataResolved !== null
       ? new NodeTesseractOcrAdapter(options.ocrDataPath)
@@ -126,34 +120,37 @@ export async function redactPdfBufferNode(
       enableNer,
       checkInk: options.checkInk ?? true,
       verifyOutputPixels,
-      allowUnverified: options.allowUnverified ?? false,
     });
   } finally {
     await managed.dispose();
   }
 }
 
+export interface RedactPdfFileOutcome {
+  readonly result: RedactResult;
+  readonly written: boolean;
+  readonly writtenFiles: readonly string[];
+}
+
+/**
+ * Redacts a single PDF file and publishes outputs atomically according to the sealed 3-way contract:
+ *  - `verified`: publishes optional `--text-out` (`auditedText`) first, then PDF LAST as commit marker.
+ *  - `review` (`privacyUncertain: true`): withholds ALL output files (`written: false`, `writtenFiles: []`).
+ *  - `review` (`privacyUncertain: false`): publishes local non-verified preview PDF only (never audited text).
+ *  - `blocked`: withholds ALL output files (`written: false`, `writtenFiles: []`).
+ */
 export async function redactPdfFile(
   inputPath: string,
   outputPath: string,
   options: NodeRedactOptions & { readonly textOutPath?: string; readonly force?: boolean } = {},
   sharedAdapters?: PipelineAdapters,
-): Promise<{ readonly result: RedactResult; readonly written: boolean }> {
-  if (isSameRealPathOrInode(inputPath, outputPath)) {
-    throw new Error('Refusing to overwrite input PDF: output path must differ from input path.');
-  }
-  if (
-    options.textOutPath !== undefined &&
-    (isSameRealPathOrInode(inputPath, options.textOutPath) || isSameRealPathOrInode(outputPath, options.textOutPath))
-  ) {
-    throw new Error('Refusing to write colliding paths: text output path must differ from input and output PDF paths.');
-  }
-  if (options.force !== true) {
-    if (existsSync(outputPath)) {
-      throw new Error('Refusing to overwrite existing output PDF without --force.');
-    }
-    if (options.textOutPath !== undefined && existsSync(options.textOutPath)) {
-      throw new Error('Refusing to overwrite existing text output without --force.');
+): Promise<RedactPdfFileOutcome> {
+  const force = options.force === true;
+  validateOutputDestination(outputPath, inputPath, force, 'output PDF');
+  if (options.textOutPath !== undefined) {
+    validateOutputDestination(options.textOutPath, inputPath, force, 'text output');
+    if (isSameRealPathOrInode(outputPath, options.textOutPath)) {
+      throw new Error('Refusing to write colliding paths: text output path must differ from output PDF path.');
     }
   }
 
@@ -168,22 +165,32 @@ export async function redactPdfFile(
       enableNer: options.enableNer ?? true,
       checkInk: options.checkInk ?? true,
       verifyOutputPixels: options.verifyOutputPixels ?? true,
-      allowUnverified: options.allowUnverified ?? false,
     });
   } else {
     result = await redactPdfBufferNode(inputBytes, options);
   }
 
-  const blocked = result.report.assurance.level === 'blocked';
-  if (blocked && options.allowUnverified !== true) {
-    return { result, written: false };
+  // Sealed release gate: NEVER publish shareable PDF or text on `blocked` or `privacyUncertain: true` review!
+  if (result.verdict === 'blocked' || (result.verdict === 'review' && result.privacyUncertain)) {
+    return { result, written: false, writtenFiles: [] };
   }
 
-  writeFileAtomic(outputPath, result.pdfBytes);
-  if (options.textOutPath !== undefined) {
-    writeFileAtomic(options.textOutPath, result.redactedText, 'utf8');
+  const writtenFiles: string[] = [];
+  if (result.verdict === 'verified') {
+    // Publish companion text first, then publish PDF LAST as the commit marker.
+    if (options.textOutPath !== undefined) {
+      publishFileAtomic(options.textOutPath, result.auditedText, { encoding: 'utf8', force, label: 'text output' });
+      writtenFiles.push(options.textOutPath);
+    }
+    publishFileAtomic(outputPath, result.pdf, { force, label: 'output PDF' });
+    writtenFiles.push(outputPath);
+    return { result, written: true, writtenFiles };
   }
-  return { result, written: true };
+
+  // Fidelity-only review (`privacyUncertain: false`): local non-verified preview PDF ONLY (no audited text!).
+  publishFileAtomic(outputPath, result.previewPdf, { force, label: 'output PDF' });
+  writtenFiles.push(outputPath);
+  return { result, written: true, writtenFiles };
 }
 
 export { NodeCanvasAdapter, NodeCanvasSurface } from './canvasAdapter.ts';

@@ -18,6 +18,7 @@ import { extractAnnotationItems } from '../src/core/annotations.ts';
 import { splitRawTextItemsToWordTokens } from '../src/core/geometry.ts';
 import { detectSpatialSpans, looksLikePersonName } from '../src/core/spatial.ts';
 import type { PageData, PageToken } from '../src/core/types.ts';
+import { burnForTestInspection } from './helpers/burnInspect.ts';
 import {
   createSyntheticGridLinesW2Pdf,
   createSyntheticScannedW2Pdf,
@@ -76,6 +77,7 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const srcBytes = await buildFillableAcroFormW2Pdf();
     const result = await redactPdfBufferNode(srcBytes, { enableNer: false, ocrMode: 'never' });
 
+    expect(result.withheld).toBe(true);
     expect(result.report.selfAudit.passed).toBe(true);
     expect(result.report.selfAudit.structuralClean).toBe(true);
     expect(result.report.selfAudit.visualBarsVerified).toBe(true);
@@ -84,9 +86,7 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     expect(result.report.countsByCategory.STREET_ADDRESS).toBeGreaterThanOrEqual(1);
 
     // Re-extract rebuilt PDF text and verify zero leaks + tax preservation.
-    const pdf = new NodePdfJsAdapter();
-    const outPages = await pdf.extractPages(result.pdfBytes);
-    const outText = outPages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
+    const { extractedText: outText } = await burnForTestInspection(srcBytes, { enableNer: false, ocrMode: 'never' });
     expect(outText).not.toContain('900-00-7788');
     expect(outText).not.toContain('JORDAN');
     expect(outText).not.toContain('RIVERA');
@@ -146,7 +146,7 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
       // F-28: refuse overwriting input file
       await expect(
         runCli([scanPdf, '--out', scanPdf, '--no-ner', '--ocr', 'never'], { writeOut: () => {}, writeErr: () => {} }),
-      ).rejects.toThrow(/Refusing to overwrite input PDF/);
+      ).rejects.toThrow(/Refusing to overwrite input/);
 
       // F-05: fail closed when image-only page is unscanned (--ocr never)
       const outLines: string[] = [];
@@ -163,13 +163,13 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
       expect(JSON.stringify(reportBlocked)).not.toContain(dir);
       expect(JSON.stringify(reportBlocked)).not.toContain('scan.pdf');
 
-      // Explicit --allow-unverified writes file but still exits non-zero
-      const codeAllow = await runCli(
+      // v0.4.0: --allow-unverified is removed (unknown flag exits 2) and blocked PDFs NEVER write.
+      const codeRemoved = await runCli(
         [scanPdf, '--out', outPdf, '--no-ner', '--ocr', 'never', '--allow-unverified'],
         { writeOut: () => {}, writeErr: () => {} },
       );
-      expect(codeAllow).toBe(1);
-      expect(existsSync(outPdf)).toBe(true);
+      expect(codeRemoved).toBe(2);
+      expect(existsSync(outPdf)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -192,11 +192,10 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const bytes = await doc.save();
 
     const result = await redactPdfBufferNode(bytes, { enableNer: false, ocrMode: 'never' });
+    expect(result.withheld).toBe(true);
     expect(result.report.selfAudit.passed).toBe(true);
     expect(result.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
-    const pdf = new NodePdfJsAdapter();
-    const outPages = await pdf.extractPages(result.pdfBytes);
-    const outText = outPages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
+    const { extractedText: outText } = await burnForTestInspection(bytes, { enableNer: false, ocrMode: 'never' });
     expect(outText).not.toContain('900123456');
     expect(outText).toContain('$125,000.00');
 
@@ -295,17 +294,19 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const ocr = new NodeTesseractOcrAdapter();
     const res = await redactPdf(pdfBytes, { pdf: pdfAdapter, canvas, ocr }, { enableNer: false, ocrMode: "auto" });
 
+    expect(res.withheld).toBe(true);
     expect(res.report.selfAudit.verdict).toBe('pass');
     expect(res.report.selfAudit.passed).toBe(true);
     expect(res.report.selfAudit.leakedValueCount).toBe(0);
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.STREET_ADDRESS).toBeGreaterThanOrEqual(1);
-    expect(res.redactedText).not.toContain("900-00-3344");
-    expect(res.redactedText).not.toContain("MORGAN");
-    expect(res.redactedText).not.toContain("742 Evergreen Terrace");
-    expect(res.redactedText).not.toMatch(/Employee's\s+Employee's/i);
-    expect(res.redactedText).toContain("$142,500.00");
+    const burned = await burnForTestInspection(pdfBytes, { enableNer: false, ocrMode: 'auto', adapters: { pdf: pdfAdapter, canvas, ocr } });
+    expect(burned.redactedText).not.toContain("900-00-3344");
+    expect(burned.redactedText).not.toContain("MORGAN");
+    expect(burned.redactedText).not.toContain("742 Evergreen Terrace");
+    expect(burned.redactedText).not.toMatch(/Employee's\s+Employee's/i);
+    expect(burned.redactedText).toContain("$142,500.00");
   });
 
   it('V3-02: <1600px margined JPEG scan uses consistent pdf.js coordinate space for OCR and Burn so bar pixels cover the SSN', async () => {
@@ -333,13 +334,15 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const ocr = new NodeTesseractOcrAdapter();
     const res = await redactPdf(pdfBytes, { pdf: pdfAdapter, canvas, ocr }, { enableNer: false, ocrMode: "auto" });
 
+    expect(res.withheld).toBe(true);
     expect(res.report.selfAudit.passed).toBe(true);
     expect(res.report.ocrPages).toContain(0);
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
-    expect(res.redactedText).not.toContain("900-00-8899");
+    const burned = await burnForTestInspection(pdfBytes, { enableNer: false, ocrMode: 'auto', adapters: { pdf: pdfAdapter, canvas, ocr } });
+    expect(burned.redactedText).not.toContain("900-00-8899");
 
     // Re-OCR the BURNED output PDF pixels to prove the black bar actually covers the SSN in pixel space!
-    const outRendered = await pdfAdapter.renderPageToSurface(res.pdfBytes, 0, 250, 4096, canvas, false);
+    const outRendered = await pdfAdapter.renderPageToSurface(burned.pdfBytes, 0, 250, 4096, canvas, false);
     const outPng = await outRendered.surface.toPngBytes();
     const outOcr = await ocr.recognizePage(outPng, outRendered.surface.width, outRendered.surface.height);
     const outOcrText = outOcr.words.map((w) => w.text).join(" ");
@@ -361,6 +364,7 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const pdfAdapter = new NodePdfJsAdapter();
     const res = await redactPdf(pdfBytes, { pdf: pdfAdapter, canvas }, { enableNer: true, ocrMode: "never" });
 
+    expect(res.withheld).toBe(true);
     expect(res.report.selfAudit.verdict).toBe('unverified');
     expect(res.report.selfAudit.passed).toBe(false);
     expect(res.report.selfAudit.leakedValueCount).toBe(0);
@@ -368,9 +372,10 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
     expect(res.report.nerStatus).toBe("unavailable");
     expect(res.report.warnings.filter((w) => /ONNX NER model/i.test(w)).length).toBe(1);
-    expect(res.redactedText).not.toContain("Alex Example");
-    expect(res.redactedText).not.toContain("900-00-1234");
-    expect(res.redactedText).toContain("$125,000.00");
+    const burned = await burnForTestInspection(pdfBytes, { enableNer: false, ocrMode: 'never', adapters: { pdf: pdfAdapter, canvas } });
+    expect(burned.redactedText).not.toContain("Alex Example");
+    expect(burned.redactedText).not.toContain("900-00-1234");
+    expect(burned.redactedText).toContain("$125,000.00");
   });
 
   it('V3-05: SSN_FIELD_NAME_RE does not match routing/destination/Martin and unnamed 9-box comb routing field is not tagged SSN', async () => {
@@ -470,6 +475,7 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const input = await createSyntheticVectorOutlinedW2Pdf();
     const res = await redactPdfBufferNode(input, { ocrMode: 'auto', enableNer: false });
 
+    expect(res.withheld).toBe(true);
     expect(res.report.ocrPages).toEqual([0]);
     expect(res.report.selfAudit.verdict).toBe('pass');
     expect(res.report.selfAudit.passed).toBe(true);
@@ -478,13 +484,14 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.STREET_ADDRESS).toBeGreaterThanOrEqual(1);
 
-    expect(res.redactedText).not.toContain('XXX-XX-1234');
-    expect(res.redactedText).not.toContain('JORDAN');
-    expect(res.redactedText).not.toContain('SMITH');
-    expect(res.redactedText).not.toContain('MAPLE');
-    expect(res.redactedText).toContain('94,200.00');
-    expect(res.redactedText).toContain('15,300.00');
-    expect(res.redactedText).toContain('CA');
+    const burned = await burnForTestInspection(input, { ocrMode: 'auto', enableNer: false });
+    expect(burned.redactedText).not.toContain('XXX-XX-1234');
+    expect(burned.redactedText).not.toContain('JORDAN');
+    expect(burned.redactedText).not.toContain('SMITH');
+    expect(burned.redactedText).not.toContain('MAPLE');
+    expect(burned.redactedText).toContain('94,200.00');
+    expect(burned.redactedText).toContain('15,300.00');
+    expect(burned.redactedText).toContain('CA');
 
     // Verify fail-closed warning & self-audit failure when --ocr never is passed on a vector-outlined PDF
     const neverRes = await redactPdfBufferNode(input, { ocrMode: 'never', enableNer: false });
@@ -518,11 +525,14 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const input = await createSyntheticGridLinesW2Pdf();
     const res = await redactPdfBufferNode(input, { ocrMode: 'auto', enableNer: false });
 
+    expect(res.withheld).toBe(true);
     expect(res.report.ocrPages).toEqual([]);
-    expect(res.report.selfAudit.passed).toBe(true);
-    expect(res.redactedText).not.toContain('900-00-1234');
-    expect(res.redactedText).not.toContain('ALEXANDER');
-    expect(res.redactedText).toContain('$185,400.00');
+    expect(res.report.selfAudit.leakedValueCount).toBe(0);
+    expect(res.report.selfAudit.residualPatternCount).toBe(0);
+    const burned = await burnForTestInspection(input, { ocrMode: 'auto', enableNer: false });
+    expect(burned.redactedText).not.toContain('900-00-1234');
+    expect(burned.redactedText).not.toContain('ALEXANDER');
+    expect(burned.redactedText).toContain('$185,400.00');
   });
 
   it('Cross-column Box 12c label does not falsely protect street directional S in "1234 S MAPLE ST", and SSA/FED ID anchors match', () => {

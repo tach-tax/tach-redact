@@ -1,14 +1,9 @@
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
-import { NodePdfJsAdapter, redactPdfBufferNode } from '../src/cli/index.ts';
+import { redactPdfBufferNode } from '../src/cli/index.ts';
 import { detectProtectedSpans, enforceZeroCorruption } from '../src/core/protect.ts';
 import type { PageData, PageToken, RedactionSpan } from '../src/core/types.ts';
-
-async function extractText(pdfBytes: Uint8Array): Promise<string> {
-  const pdf = new NodePdfJsAdapter();
-  const pages = await pdf.extractPages(pdfBytes);
-  return pages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
-}
+import { burnForTestInspection } from './helpers/burnInspect.ts';
 
 async function createP05W2Pdf(employeeName: string, streetLine: string, cityStateZip = 'SAN FRANCISCO, CA 94105'): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
@@ -81,12 +76,13 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
         verifyOutputPixels: false,
       });
 
+      expect(res.withheld).toBe(true);
       expect(res.report.selfAudit.verdict, `audit failed for ${name}`).toBe('unverified');
       expect(res.report.selfAudit.leakedValueCount, `leak for ${name}`).toBe(0);
       expect(res.report.countsByCategory.NAME, `NAME not redacted for ${name}`).toBeGreaterThanOrEqual(1);
       expect(res.report.countsByCategory.SSN, `SSN not redacted for ${name}`).toBeGreaterThanOrEqual(1);
 
-      const outText = await extractText(res.pdfBytes);
+      const { extractedText: outText } = await burnForTestInspection(pdfBytes, { enableNer: false, ocrMode: 'never' });
       expect(outText, `full name leaked for ${name}`).not.toContain(name);
       // Every word of the victim name must be gone from the output (except "ROTH" which also appears in Box 14).
       for (const word of name.split(/\s+/)) {
@@ -134,11 +130,12 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
         verifyOutputPixels: false,
       });
 
+      expect(res.withheld).toBe(true);
       expect(res.report.selfAudit.verdict, `audit failed for ${addr}`).toBe('unverified');
       expect(res.report.selfAudit.leakedValueCount, `leak for ${addr}`).toBe(0);
       expect(res.report.countsByCategory.STREET_ADDRESS, `STREET not redacted for ${addr}`).toBeGreaterThanOrEqual(1);
 
-      const outText = await extractText(res.pdfBytes);
+      const { extractedText: outText } = await burnForTestInspection(pdfBytes, { enableNer: false, ocrMode: 'never' });
       expect(outText, `address leaked for ${addr}`).not.toContain(addr);
       const houseNum = addr.match(/^\d{3,5}\b/)?.[0];
       if (houseNum !== undefined) {
@@ -166,14 +163,16 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
     draw('META    30303M102   02/12/2024  09/18/2025  $22,500.00   $15,100.00', 40, 206);
     draw('Form 1040 Reference Year 2025', 40, 240);
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const srcBytes = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(srcBytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
+    expect(res.withheld).toBe(true);
     expect(res.report.selfAudit.verdict).toBe('unverified');
     expect(res.report.selfAudit.leakedValueCount).toBe(0);
-    const outText = await extractText(res.pdfBytes);
+    const { extractedText: outText } = await burnForTestInspection(srcBytes, { enableNer: false, ocrMode: 'never' });
 
     expect(outText).not.toContain('000-00-1234');
     expect(outText).not.toContain('ALEX BROWN');
@@ -245,14 +244,16 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
     draw('5 Med wages: $125,000.00   6 Med tax: $1,812.50', 40, 372);
     draw('SEATTLE, WA 98101', 330, 372);
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const fourUpBytes = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(fourUpBytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
+    expect(res.withheld).toBe(true);
     expect(res.report.selfAudit.verdict).toBe('unverified');
     expect(res.report.selfAudit.leakedValueCount).toBe(0);
-    const outText = await extractText(res.pdfBytes);
+    const { extractedText: outText } = await burnForTestInspection(fourUpBytes, { enableNer: false, ocrMode: 'never' });
     expect(outText).not.toContain('2024 S MAPLE ST');
     expect(outText).not.toContain('12345 S MAPLE ST');
     expect(outText).not.toContain('12345');
@@ -275,14 +276,16 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
     p1040.drawText('000-00-1234', { x: 420, y: 690, size: 10, font: font1040 });
     p1040.drawText('1a Total amount from Form(s) W-2, box 1: $110,000.00', { x: 40, y: 640, size: 10, font: font1040 });
 
-    const res1040 = await redactPdfBufferNode(new Uint8Array(await doc1040.save()), {
+    const bytes1040 = new Uint8Array(await doc1040.save());
+    const res1040 = await redactPdfBufferNode(bytes1040, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
+    expect(res1040.withheld).toBe(true);
     expect(res1040.report.selfAudit.verdict).toBe('unverified');
     expect(res1040.report.selfAudit.leakedValueCount).toBe(0);
-    const out1040 = await extractText(res1040.pdfBytes);
+    const { extractedText: out1040 } = await burnForTestInspection(bytes1040, { enableNer: false, ocrMode: 'never' });
     expect(out1040).not.toContain('ROBERT');
     expect(out1040).not.toContain('DOBSON');
     expect(out1040).not.toContain('000-00-1234');
@@ -295,9 +298,10 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
+    expect(resW2.withheld).toBe(true);
     expect(resW2.report.selfAudit.verdict).toBe('unverified');
     expect(resW2.report.selfAudit.leakedValueCount).toBe(0);
-    const outW2 = await extractText(resW2.pdfBytes);
+    const { extractedText: outW2 } = await burnForTestInspection(w2Bytes, { enableNer: false, ocrMode: 'never' });
     expect(outW2).not.toContain('ROBERT');
     expect(outW2).not.toContain('DOBSON');
     expect(outW2).not.toContain('1234');
@@ -314,14 +318,16 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
     p1099.drawText('MESA, AZ 85202', { x: 40, y: 648, size: 10, font: font1099 });
     p1099.drawText('1a Total ordinary dividends: $4,250.00', { x: 40, y: 600, size: 10, font: font1099 });
 
-    const res1099 = await redactPdfBufferNode(new Uint8Array(await doc1099.save()), {
+    const bytes1099 = new Uint8Array(await doc1099.save());
+    const res1099 = await redactPdfBufferNode(bytes1099, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
+    expect(res1099.withheld).toBe(true);
     expect(res1099.report.selfAudit.verdict).toBe('unverified');
     expect(res1099.report.selfAudit.leakedValueCount).toBe(0);
-    const out1099 = await extractText(res1099.pdfBytes);
+    const { extractedText: out1099 } = await burnForTestInspection(bytes1099, { enableNer: false, ocrMode: 'never' });
     expect(out1099).not.toContain('SANDRA');
     expect(out1099).not.toContain('DOBBS');
     expect(out1099).not.toContain('DOBSON');

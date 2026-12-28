@@ -1,5 +1,5 @@
 import { intersectRanges, selection, type TextRange } from './textGeometry.ts';
-import { groupTokensIntoLines } from './geometry.ts';
+import { groupTokensIntoLines, readingGapBetweenTokens } from './geometry.ts';
 import { hasLegalEntitySuffix, isFinancialInstitutionText, isTaxFormBoilerplate } from './protect.ts';
 import { isCorporateEntityText, splitLinesIntoSegments, type LineSegment } from './spatial.ts';
 import { UnigramTokenizer } from './tokenizer.ts';
@@ -251,12 +251,44 @@ function isValidNerSpan(category: 'NAME' | 'STREET_ADDRESS', rawValue: string): 
  * Runs strictly on non-tabular, non-issuer 2D segments, emits ONLY NAME and STREET_ADDRESS,
  * and enforces the financial-brand allowlist, corporate-entity filter, and IRS boilerplate denylist.
  */
+/** Splits NER entity ranges across row changes or wide horizontal gaps so spans stay tight. */
+function splitNerRangesAtRowOrGap(
+  ranges: readonly TextRange[],
+  tokenMap: ReadonlyMap<number, PageToken>,
+): TextRange[][] {
+  if (ranges.length <= 1) return ranges.length === 1 ? [[ranges[0]!]] : [];
+  const groups: TextRange[][] = [];
+  let cur: TextRange[] = [ranges[0]!];
+  for (let i = 1; i < ranges.length; i += 1) {
+    const prev = tokenMap.get(ranges[i - 1]!.tokenIndex);
+    const next = tokenMap.get(ranges[i]!.tokenIndex);
+    const rowChanged =
+      prev !== undefined &&
+      next !== undefined &&
+      Math.abs(next.y - prev.y) > Math.max(prev.h, next.h) * 0.7;
+    const wideGap =
+      prev !== undefined &&
+      next !== undefined &&
+      !rowChanged &&
+      readingGapBetweenTokens(prev, next) > Math.max(prev.fontSize * 2.5, 22);
+    if (rowChanged || wideGap) {
+      groups.push(cur);
+      cur = [ranges[i]!];
+    } else {
+      cur.push(ranges[i]!);
+    }
+  }
+  groups.push(cur);
+  return groups;
+}
+
 export async function detectNerSpans(
   page: PageData,
   adapter: OnnxNerAdapter,
   tokenizer: UnigramTokenizer,
   issuerTokenIndices?: ReadonlySet<number>,
 ): Promise<RedactionSpan[]> {
+  const tokenMap = new Map(page.tokens.map(t => [t.tokenIndex, t]));
   const tokens = new Map(page.tokens.map(t => [t.tokenIndex, t.str]));
   const lines = groupTokensIntoLines(page.tokens);
   const segments = splitLinesIntoSegments(lines, page.width);
@@ -277,41 +309,39 @@ export async function detectNerSpans(
       const entities = decodeWindowEntities(result.logits, result.seqLen, result.numLabels, win.offsets);
 
       for (const ent of entities) {
-        const ranges = intersectRanges(block.tokenRanges, ent.start, ent.end);
-        if (!ranges.length) continue;
-        // A window or BIO tag can end mid-word. Expand only runs touched by
-        // the entity, so adjacent labels and amounts stay outside the range;
-        // if widening pulls in a glued digit that fails validation (e.g. "Quillfeather1"),
-        // fall back to the unwidened entity range rather than dropping the name.
-        const widened = selection(page, ranges.map(r => {
-          let { start, end } = r;
-          for (const word of tokens.get(r.tokenIndex)!.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
-            const limit = word.index + word[0].length;
-            if (word.index < r.end && limit > r.start) {
-              start = Math.min(start, word.index);
-              end = Math.max(end, limit);
+        const rawRanges = intersectRanges(block.tokenRanges, ent.start, ent.end);
+        if (!rawRanges.length) continue;
+        for (const ranges of splitNerRangesAtRowOrGap(rawRanges, tokenMap)) {
+          const widened = selection(page, ranges.map(r => {
+            let { start, end } = r;
+            for (const word of tokens.get(r.tokenIndex)!.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+              const limit = word.index + word[0].length;
+              if (word.index < r.end && limit > r.start) {
+                start = Math.min(start, word.index);
+                end = Math.max(end, limit);
+              }
             }
-          }
-          return { ...r, start, end };
-        }));
-        const located = isValidNerSpan(ent.category, widened.value)
-          ? widened
-          : selection(page, ranges);
-        if (!isValidNerSpan(ent.category, located.value)) continue;
-        const dedupKey = `${ent.category}:${JSON.stringify(located.textRange)}`;
-        if (seenSpanKeys.has(dedupKey)) continue;
-        seenSpanKeys.add(dedupKey);
+            return { ...r, start, end };
+          }));
+          const located = isValidNerSpan(ent.category, widened.value)
+            ? widened
+            : selection(page, ranges);
+          if (!isValidNerSpan(ent.category, located.value)) continue;
+          const dedupKey = `${ent.category}:${JSON.stringify(located.textRange)}`;
+          if (seenSpanKeys.has(dedupKey)) continue;
+          seenSpanKeys.add(dedupKey);
 
-        const category: RedactionCategory = ent.category;
-        out.push({
-          id: `ner_p${page.pageIndex}_${counter}`,
-          page: page.pageIndex,
-          category,
-          ...located,
-          confidence: ent.confidence,
-          source: 'ner',
-        });
-        counter += 1;
+          const category: RedactionCategory = ent.category;
+          out.push({
+            id: `ner_p${page.pageIndex}_${counter}`,
+            page: page.pageIndex,
+            category,
+            ...located,
+            confidence: ent.confidence,
+            source: 'ner',
+          });
+          counter += 1;
+        }
       }
     }
   }

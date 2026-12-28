@@ -182,17 +182,29 @@ interface WasmCodecRequirement {
   readonly jbig2: boolean;
 }
 
+interface PdfDocumentCompletenessInfo {
+  readonly codecReqs: readonly WasmCodecRequirement[];
+  readonly hasXfa: boolean;
+  readonly pageCount: number | null;
+  readonly inspectFailed: boolean;
+}
+
 /**
- * Inspects each page's XObject resources via pdf-lib to detect JPXDecode (JPEG2000) and JBIG2Decode
- * image streams (including nested Form XObjects), so missing WASM decoders fail closed instead of
- * silently dropping scanned images on mixed text+image pages.
+ * Inspects PDF structure via pdf-lib independent of pdf.js rendering state:
+ *  - Per-page JPXDecode / JBIG2Decode XObject usage (including inherited /Resources & Form XObjects)
+ *  - Direct `/AcroForm /XFA` presence
+ *  - Cross-parser page count agreement
+ *  - Explicit `inspectFailed` flag instead of swallowing parse failures
  */
-export async function detectWasmCodecPages(pdfBytes: Uint8Array): Promise<readonly WasmCodecRequirement[]> {
+async function inspectPdfDocumentCompleteness(pdfBytes: Uint8Array): Promise<PdfDocumentCompletenessInfo> {
   try {
     const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true, updateMetadata: false });
     const pages = doc.getPages();
     const out: WasmCodecRequirement[] = [];
     const ctx = doc.context;
+
+    const acroForm = ctx.lookupMaybe(doc.catalog.get(PDFName.of('AcroForm')), PDFDict);
+    const hasXfa = acroForm !== undefined && acroForm.get(PDFName.of('XFA')) !== undefined;
 
     const inspectDict = (
       resDict: PDFDict | undefined,
@@ -234,7 +246,6 @@ export async function detectWasmCodecPages(pdfBytes: Uint8Array): Promise<readon
     for (const p of pages) {
       const acc = { jpx: false, jbig2: false };
       const seen = new Set<unknown>();
-      // Walk both the page's own /Resources AND inherited /Parent /Resources up the Pages tree.
       let node: PDFDict | undefined = p.node;
       let depth = 0;
       while (node !== undefined && depth < 16) {
@@ -245,10 +256,14 @@ export async function detectWasmCodecPages(pdfBytes: Uint8Array): Promise<readon
       }
       out.push(acc);
     }
-    return out;
+    return { codecReqs: out, hasXfa, pageCount: pages.length, inspectFailed: false };
   } catch {
-    return [];
+    return { codecReqs: [], hasXfa: false, pageCount: null, inspectFailed: true };
   }
+}
+
+export async function detectWasmCodecPages(pdfBytes: Uint8Array): Promise<readonly WasmCodecRequirement[]> {
+  return (await inspectPdfDocumentCompleteness(pdfBytes)).codecReqs;
 }
 
 export interface PdfJsExtractExtraOptions {
@@ -267,7 +282,8 @@ export async function extractPagesWithPdfjs(
   docOptions: Record<string, unknown> = {},
   extra: PdfJsExtractExtraOptions = {},
 ): Promise<readonly PageData[]> {
-  const codecReqs = await detectWasmCodecPages(pdfBytes);
+  const docInspect = await inspectPdfDocumentCompleteness(pdfBytes);
+  const codecReqs = docInspect.codecReqs;
   const hasWasmUrl = typeof docOptions['wasmUrl'] === 'string' && docOptions['wasmUrl'].length > 0;
   const dataCopy = new Uint8Array(pdfBytes);
   const loadingTask = pdfjs.getDocument({
@@ -278,7 +294,9 @@ export async function extractPagesWithPdfjs(
 
   try {
     const pdf = await loadingTask.promise;
-    const hasXfa = pdf.isPureXfa === true;
+    const hasXfa = pdf.isPureXfa === true || docInspect.hasXfa;
+    const pageCountMismatch = docInspect.pageCount !== null && docInspect.pageCount !== pdf.numPages;
+    const hasDocumentInspectError = docInspect.inspectFailed || pageCountMismatch;
     const pages: PageData[] = [];
 
     for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
@@ -482,6 +500,7 @@ export async function extractPagesWithPdfjs(
         hasUnparseableOps: vectorInfo.hasUnparseableOps,
         ...(hasImageDecodeError ? { hasImageDecodeError: true } : {}),
         ...(hasXfa ? { hasXfa: true } : {}),
+        ...(hasDocumentInspectError ? { hasDocumentInspectError: true } : {}),
         ...(annotExtracted.appearanceRects.length > 0 ? { appearanceRects: annotExtracted.appearanceRects } : {}),
         ...(annotExtracted.emptyAppearanceRects.length > 0 ? { emptyAppearanceRects: annotExtracted.emptyAppearanceRects } : {}),
         ...(annotExtracted.textWidgetRects.length > 0 ? { textWidgetRects: annotExtracted.textWidgetRects } : {}),

@@ -4,21 +4,38 @@ export { locateRange, type LocatedRange, type TextRange } from './textGeometry.t
 export type { CharacterSpan } from './types.ts';
 export type { AuditedDocument, SurvivingPage, SurvivingToken } from './document.ts';
 export {
-  FORM_FLOORS,
   LOW_OCR_CONFIDENCE_THRESHOLD,
   buildSafeOutputFilename,
   computeAssurance,
   type AssuranceInput,
-  type FormIdentifierFloor,
 } from './assurance.ts';
 export {
+  FORM_FLOORS,
+  detectFormTypes,
+  detectFormTypesForPage,
+  detectPageFormInstances,
+  evaluateFormMinimums,
+  type FormIdentifierFloor,
+} from './forms.ts';
+export {
+  auditOutputPixels,
   boundedLevenshtein,
   fuzzyMatchesRedactedValue,
-  runSelfAudit,
-  verifyOutputPixels,
+  runOutputAudit,
+  type OutputAuditOptions,
+  type OutputPixelAuditOptions,
   type OutputPixelVerificationResult,
-  type SelfAuditOptions,
-} from './audit.ts';
+  type WitnessPageSurface,
+} from './outputWitness.ts';
+export { inspectPdfStructure, type PdfStructureInspection } from './pdfStructure.ts';
+export { classifyPageTokens } from './tokenClass.ts';
+export {
+  collectBurnedTokenKeys,
+  freezePreservationObligations,
+  reconcileLedger,
+  tokenKey,
+  type FrozenPreservationObligations,
+} from './ledger.ts';
 export {
   burnAndRebuildPdf,
   safePaddedBar,
@@ -130,9 +147,6 @@ export {
 } from './protect.ts';
 export {
   collectIssuerOwnedTokenIndices,
-  detectFormTypes,
-  detectFormTypesForPage,
-  detectPageFormInstances,
   detectSpatialSpans,
   isCorporateEntityText,
   isNumericOrTabularSegment,
@@ -150,8 +164,13 @@ export {
   type AssuranceVerdict,
   type AuditVerdict,
   type BBox,
+  type BlockedRedactResult,
   type CanvasAdapter,
   type CanvasSurface,
+  type ClassifiedToken,
+  type FidelityReviewResult,
+  type FormFloorMiss,
+  type LedgerSummary,
   type LumaImage,
   type OcrAdapter,
   type OcrMode,
@@ -166,6 +185,7 @@ export {
   type PageToken,
   type PdfExtractorAdapter,
   type PipelineAdapters,
+  type PrivacyUncertainReviewResult,
   type ProtectedKind,
   type ProtectedSpan,
   type ProtectionTier,
@@ -177,9 +197,14 @@ export {
   type RedactionSource,
   type RedactionSpan,
   type RenderedPageImage,
+  type ReviewItem,
   type RotationDegrees,
   type SelfAuditResult,
+  type TokenClass,
+  type TokenDisposition,
   type TokenProvenance,
+  type ValueTokenKind,
+  type VerifiedRedactResult,
 } from './types.ts';
 export * from './workerProtocol.ts';
 export {

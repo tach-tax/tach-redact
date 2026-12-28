@@ -3,6 +3,8 @@ import {
   bboxFromToken,
   bboxIntersects,
   bboxOverlapArea,
+  bboxUnion,
+  groupTokensIntoLines,
   rotateBBoxToUpright,
   type RasterBBox,
 } from './geometry.ts';
@@ -724,20 +726,173 @@ export async function enrichPagesWithOcr(
       return wordsInside.length === 0;
     });
 
-    const unreadClusters = ocrFailedOrBlank
+    // When rotation discards native `trustedTextTokens`, audit EVERY discarded text line
+    // individually with strict 1-to-1 vertical OCR-word assignment and per-token digit coverage
+    // so rotated text lines missed by OCR are always flagged as unexplained.
+    const discardedByRotation = rotDeg !== 0 && !majorityUntrusted && trustedTextTokens.length > 0;
+    const discardedLineEntries = discardedByRotation
+      ? groupTokensIntoLines(trustedTextTokens).map((line) => {
+          const tokenBoxes: { readonly box: BBox; readonly minCov: number; readonly minDigits: number; readonly isEmbedded: boolean }[] = [];
+          for (const tk of line.tokens) {
+            if (!/[A-Za-z0-9]{2,}|\d/.test(tk.str)) continue;
+            const fullBox = rotateBBoxToUpright(
+              asRasterBBox(bboxFromToken(tk)),
+              rendered.pageWidth,
+              rendered.pageHeight,
+              rotDeg,
+            );
+            const tokDigits = (tk.str.match(/\d/g) ?? []).length;
+            tokenBoxes.push({ box: fullBox, minCov: tokDigits > 0 ? 0.8 : 0.6, minDigits: tokDigits, isEmbedded: false });
+            for (const dm of tk.str.matchAll(/\d{2,}/g)) {
+              const dStart = dm.index ?? 0;
+              const dEnd = dStart + dm[0].length;
+              if (dStart === 0 && dEnd === tk.str.length) continue;
+              let rawDigitBox: BBox | undefined;
+              if (tk.characters !== undefined && tk.characters.length > 0) {
+                const charBoxes = tk.characters.filter((ch) => ch.end > dStart && ch.start < dEnd).map((ch) => ch.bbox);
+                if (charBoxes.length > 0) rawDigitBox = bboxUnion(charBoxes);
+              }
+              if (rawDigitBox === undefined && tk.str.length > 0) {
+                rawDigitBox = {
+                  x: tk.x + tk.w * (dStart / tk.str.length),
+                  y: tk.y,
+                  w: Math.max(1, tk.w * ((dEnd - dStart) / tk.str.length)),
+                  h: tk.h,
+                };
+              }
+              if (rawDigitBox !== undefined) {
+                tokenBoxes.push({
+                  box: rotateBBoxToUpright(asRasterBBox(rawDigitBox), rendered.pageWidth, rendered.pageHeight, rotDeg),
+                  minCov: 0.8,
+                  minDigits: dm[0].length,
+                  isEmbedded: true,
+                });
+              }
+            }
+          }
+          return {
+            lineBox: rotateBBoxToUpright(asRasterBBox(bboxUnion(line.tokens.map(bboxFromToken))), rendered.pageWidth, rendered.pageHeight, rotDeg),
+            tokenBoxes,
+          };
+        })
+      : [];
+
+    const unreadUprightClusters = ocrFailedOrBlank
       ? uprightClusters
       : uprightClusters.filter((uc) => !clusterHasOcrWord(uc, converted.tokens));
+    let unreadDiscardedLines: readonly BBox[] = [];
+    if (discardedLineEntries.length > 0) {
+      if (ocrFailedOrBlank) {
+        unreadDiscardedLines = discardedLineEntries.map((e) => e.lineBox);
+      } else {
+        const assignedByLine = discardedLineEntries.map(() => [] as { readonly box: BBox; readonly digitCenters: readonly number[] }[]);
+        for (const ot of converted.tokens) {
+          if (!/[A-Za-z0-9]/.test(ot.str)) continue;
+          const ob = bboxFromToken(ot);
+          const obMidY = ob.y + ob.h * 0.5;
+          let bestIdx = -1;
+          let bestScore = 0;
+          for (let li = 0; li < discardedLineEntries.length; li += 1) {
+            const lb = discardedLineEntries[li]!.lineBox;
+            if (Math.min(ob.x + ob.w, lb.x + lb.w) - Math.max(ob.x, lb.x) <= 0) continue;
+            const vertOv = Math.min(ob.y + ob.h, lb.y + lb.h) - Math.max(ob.y, lb.y);
+            if (vertOv <= 0) continue;
+            const minH = Math.max(1, Math.min(ob.h, lb.h));
+            const midInside = obMidY >= lb.y && obMidY <= lb.y + lb.h;
+            if (!midInside && vertOv / minH < 0.4) continue;
+            const score = vertOv / minH;
+            if (score > bestScore) { bestScore = score; bestIdx = li; }
+          }
+          if (bestIdx >= 0) {
+            const digitCenters: number[] = [];
+            if (ot.characters !== undefined && ot.characters.length > 0) {
+              for (const ch of ot.characters) {
+                if (/\d/.test(ot.str.slice(ch.start, ch.end))) digitCenters.push(ch.bbox.x + ch.bbox.w * 0.5);
+              }
+            } else if (ot.str.length > 0) {
+              const charW = ob.w / ot.str.length;
+              for (let ci = 0; ci < ot.str.length; ci += 1) {
+                if (/\d/.test(ot.str[ci]!)) digitCenters.push(ob.x + (ci + 0.5) * charW);
+              }
+            }
+            assignedByLine[bestIdx]!.push({ box: ob, digitCenters });
+          }
+        }
+        const missed: BBox[] = [];
+        for (let li = 0; li < discardedLineEntries.length; li += 1) {
+          const entry = discardedLineEntries[li]!;
+          const ocrItems = assignedByLine[li]!;
+          const reqTokens = entry.tokenBoxes.length > 0
+            ? entry.tokenBoxes
+            : [{ box: entry.lineBox, minCov: 0.6, minDigits: 0, isEmbedded: false }];
+          const digitPool = ocrItems.flatMap((oi) => oi.digitCenters.map((cx) => ({ cx, used: false }))).sort((a, b) => a.cx - b.cx);
+          const checkCov = (tb: BBox, minCov: number, requireDigits: boolean): boolean => {
+            if (tb.w <= 0) return true;
+            const spans = ocrItems
+              .filter((oi) => (!requireDigits || oi.digitCenters.length > 0) && Math.min(tb.x + tb.w, oi.box.x + oi.box.w) - Math.max(tb.x, oi.box.x) > 0)
+              .map((oi) => ({ x0: Math.max(tb.x, oi.box.x), x1: Math.min(tb.x + tb.w, oi.box.x + oi.box.w) }))
+              .sort((a, b) => a.x0 - b.x0);
+            let cov = 0;
+            let curEnd = -Infinity;
+            for (const s of spans) {
+              const start = Math.max(s.x0, curEnd);
+              if (s.x1 > start) { cov += s.x1 - start; curEnd = s.x1; }
+            }
+            return cov / tb.w >= minCov;
+          };
+          let lineOk = true;
+          for (const { box: tb, minCov, minDigits } of reqTokens.filter((r) => !r.isEmbedded).sort((a, b) => a.box.x - b.box.x)) {
+            if (!checkCov(tb, minCov, minDigits > 0)) { lineOk = false; break; }
+            if (minDigits > 0) {
+              let consumed = 0;
+              for (const slot of digitPool) {
+                if (!slot.used && slot.cx >= tb.x - 0.5 && slot.cx <= tb.x + tb.w + 0.5) {
+                  slot.used = true;
+                  consumed += 1;
+                  if (consumed >= minDigits) break;
+                }
+              }
+              if (consumed < minDigits) { lineOk = false; break; }
+            }
+          }
+          if (lineOk) {
+            for (const { box: tb, minCov, minDigits } of reqTokens.filter((r) => r.isEmbedded)) {
+              if (!checkCov(tb, minCov, minDigits > 0)) { lineOk = false; break; }
+              if (minDigits > 0 && digitPool.filter((s) => s.cx >= tb.x - 1 && s.cx <= tb.x + tb.w + 1).length < minDigits) {
+                lineOk = false;
+                break;
+              }
+            }
+          }
+          if (!lineOk) missed.push(entry.lineBox);
+        }
+        unreadDiscardedLines = missed;
+      }
+    }
+
+    const ocrAuditClusters =
+      discardedLineEntries.length > 0
+        ? [...uprightClusters, ...discardedLineEntries.map((e) => e.lineBox)]
+        : uprightClusters;
+    const unreadClusters = [...unreadUprightClusters, ...unreadDiscardedLines];
+    const effectiveExplainedByText = rotDeg === 0 && !majorityUntrusted ? explainedByText : 0;
     const explainedByOcr = ocrFailedOrBlank
       ? 0
-      : Math.max(uprightClusters.length - unreadClusters.length, converted.tokens.length > 0 ? 1 : 0);
+      : ocrAuditClusters.length > 0
+        ? ocrAuditClusters.length - unreadClusters.length
+        : converted.tokens.length > 0
+          ? 1
+          : 0;
     const coverage: PageCoverage = {
       pageIndex: page.pageIndex,
-      basis: trustedTextTokens.length > 0 && !majorityUntrusted ? 'text+ocr' : 'ocr',
-      glyphClusters: Math.max(inkGlyphClusters, explainedByText + explainedByOcr),
-      explainedByText: majorityUntrusted ? 0 : explainedByText,
+      basis: trustedTextTokens.length > 0 && !majorityUntrusted && rotDeg === 0 ? 'text+ocr' : 'ocr',
+      glyphClusters: discardedByRotation
+        ? Math.max(ocrAuditClusters.length, explainedByOcr)
+        : Math.max(inkGlyphClusters, effectiveExplainedByText + explainedByOcr),
+      explainedByText: effectiveExplainedByText,
       explainedByOcr,
       unexplained:
-        (ocrFailedOrBlank ? Math.max(1, uprightClusters.length) : unreadClusters.length) +
+        (ocrFailedOrBlank ? Math.max(1, ocrAuditClusters.length) : unreadClusters.length) +
         unreadHandwriting.length +
         suppressedBarcodeCount,
       ...(result.ambiguousFields && { ambiguousFields: true }),

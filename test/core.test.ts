@@ -65,13 +65,18 @@ describe('protect.ts Zero-Corruption guard', () => {
 
     const page = makePageFromLines([
       { text: 'Charles Schwab Form 1099-B', x: 40, y: 40 },
-      { text: 'AAPL 037833100 125.5000 01/15/2025 $28,450.25 14.5% CA NY RSU CASDI', x: 40, y: 80 },
+      { text: 'AAPL 67066G104 125.5000 01/15/2025 $28,450.25 14.5% CA NY RSU CASDI', x: 40, y: 80 },
     ]);
     const prot = detectProtectedSpans(page);
     const kinds = new Set(prot.map((p) => p.kind));
     expect(kinds.has('FINANCIAL_INSTITUTION')).toBe(true);
     expect(kinds.has('IRS_FORM_LABEL')).toBe(true);
     expect(kinds.has('CUSIP')).toBe(true);
+    // Global all-digit check-digit CUSIP exemption is deleted in v0.4.0 (~10% bare SSN collision)
+    const allDigitPage = makePageFromLines([
+      { text: 'AAPL 037833100 125.5000 $28,450.25', x: 40, y: 80 },
+    ]);
+    expect(detectProtectedSpans(allDigitPage).some((p) => p.kind === 'CUSIP')).toBe(false);
     expect(kinds.has('SHARE_COUNT')).toBe(true);
     expect(kinds.has('TRADE_DATE')).toBe(true);
     expect(kinds.has('DOLLAR')).toBe(true);
@@ -264,10 +269,12 @@ describe('tokenizer.ts and ner.ts with Mozilla/smart-pii-redactor-v1-onnx', () =
     expect(tc.length).toBe(raw.length);
   });
 
-  it.skipIf(resolveModelPaths() === null)(
+  it(
     'runs live ONNX q4 NER on ALL-CAPS names/addresses while protecting brokerages & 1099-B rows',
     async () => {
-      const paths = resolveModelPaths()!;
+      const paths = resolveModelPaths();
+      expect(paths, 'Real Mozilla NER model must be provisioned (no conditional skip)').not.toBeNull();
+      if (paths === null) throw new Error('missing NER model');
 
     const adapter = await NodeOnnxNerAdapter.load(paths.modelPath, paths.tokenizerPath);
     try {

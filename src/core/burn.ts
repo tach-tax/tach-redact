@@ -395,7 +395,12 @@ function drawCleanInvisibleTextLayer(
   }
 
   for (const bar of markers) {
-    const size = Math.max(4, Math.min(bar.h * 0.72, 12));
+    let size = Math.max(4, Math.min(bar.h * 0.72, 12));
+    const maxW = Math.max(4, bar.w);
+    const measured = helvetica.widthOfTextAtSize(bar.str, size);
+    if (measured > maxW) {
+      size = Math.max(2.5, size * (maxW / measured));
+    }
     const xPos = Math.max(0, Math.min(pageWidth - 4, bar.x));
     const pdfY = Math.max(1, Math.min(pageHeight - 4, pageHeight - (bar.y + bar.h * 0.8)));
     outPage.drawText(bar.str, { x: xPos, y: pdfY, size, font: helvetica });
@@ -478,6 +483,7 @@ export async function burnAndRebuildPdf(
   pdfAdapter: PdfExtractorAdapter,
   canvasAdapter: CanvasAdapter,
   checkInk: boolean,
+  frozenValueTokenKeys?: ReadonlySet<string>,
 ): Promise<BurnOutput> {
   const digitalDpi = selectAdaptiveDpi(pages.length);
   const outDoc = await PDFDocument.create({ updateMetadata: false });
@@ -661,12 +667,15 @@ export async function burnAndRebuildPdf(
       const overridden = new Set<PageToken>();
       const masked = new Set<PageToken>();
       for (const { token: tok, range } of fragments) {
-        const protectedFragment = pageProtected.some(p => targets(p, range));
+        const isFrozenValue = frozenValueTokenKeys?.has(`${page.pageIndex}:${tok.tokenIndex}`) === true;
+        const protectedFragment = isFrozenValue || pageProtected.some(p => targets(p, range));
         const hits = pageRedactions.filter(s => targets(s, range));
         if (hits.length) masked.add(tok);
         if (protectedFragment) {
           protectedFragments.add(tok);
-          if (hits.some(span => span.category === 'DOB' || span.category === 'NAME' ||
+          // Frozen preservation obligations (`value` tokens from `ledger.ts`) are IMMUTABLE:
+          // neither detection nor burning can remove them from `expectedPreservedProtectedTokens`.
+          if (!isFrozenValue && hits.some(span => span.category === 'DOB' || span.category === 'NAME' ||
               span.category === 'ACCOUNT_NUMBER' || span.category === 'STREET_ADDRESS' ||
               span.anchorLabel === 'anchored_ssn')) overridden.add(tok);
         }

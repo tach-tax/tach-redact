@@ -45,7 +45,7 @@ async function prepareBatch(args: ParsedCliArgs, io: CliIo): Promise<number> {
       try {
         result = await redactPdf(readFileSync(path), managed.adapters, {
           enableNer: args.enableNer, ocrMode: args.ocrMode, redactEin: args.redactEin,
-          checkInk: true, verifyOutputPixels: args.verifyOutputPixels, allowUnverified: false,
+          checkInk: true, verifyOutputPixels: args.verifyOutputPixels,
         });
       } catch (err) {
         if (err instanceof PaddleAssetError) throw err;
@@ -53,9 +53,8 @@ async function prepareBatch(args: ParsedCliArgs, io: CliIo): Promise<number> {
         io.writeErr(`${label} blocked`);
         continue;
       }
-      const status = result.report.assurance.level;
-      if (status !== 'verified' || !result.audited) {
-        const withheld = status === 'review' ? 'review' : 'blocked';
+      if (result.verdict !== 'verified') {
+        const withheld = result.verdict === 'review' ? 'review' : 'blocked';
         documents.push({ status: withheld, sourceLabel });
         io.writeErr(`${label} ${withheld}`);
         continue;
@@ -65,7 +64,7 @@ async function prepareBatch(args: ParsedCliArgs, io: CliIo): Promise<number> {
       io.writeErr(formatAuditedFiguresText(prepared).replace(label, `${label} verified`));
       const { formTypes, taxYear, fields, figureLines } = prepared;
       documents.push({
-        status, sourceLabel, formTypes, ...(taxYear && { taxYear }), figureLines,
+        status: 'verified', sourceLabel, formTypes, ...(taxYear && { taxYear }), figureLines,
         fields: fields.map(field => ({ ...field, sourceLabel })),
       });
     }

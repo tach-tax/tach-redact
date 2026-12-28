@@ -86,7 +86,9 @@ export async function measure(fixture: Fixture, adapters: PipelineAdapters) {
       withheld: !!result.withheld,
       output: result.pdfBytes,
       text: result.redactedText,
-      audited: result.audited?.pages.map((p) => p.tokens.map((t) => t.text).join(' ')),
+      audited: result.verdict === 'verified'
+        ? result.audited.pages.map((p) => p.tokens.map((t) => t.text).join(' '))
+        : undefined,
     };
   } finally {
     clearInterval(timer);

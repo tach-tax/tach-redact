@@ -71,6 +71,59 @@ export type ProtectedKind =
   | 'IRS_FORM_LABEL'
   | 'FINANCIAL_INSTITUTION';
 
+/** Four-way same-row token class; defaults to `ambiguous`. */
+export type TokenClass = 'value' | 'identifier' | 'structural' | 'ambiguous';
+
+export type ValueTokenKind =
+  | 'dollar'
+  | 'percentage'
+  | 'share_count'
+  | 'trade_date'
+  | 'isin'
+  | 'alnum_cusip';
+
+export interface ClassifiedToken {
+  readonly page: number;
+  readonly tokenIndex: number;
+  readonly text: string;
+  readonly tokenClass: TokenClass;
+  readonly reason: string;
+  readonly valueKind?: ValueTokenKind;
+  readonly identifierKind?: RedactionCategory;
+}
+
+export type TokenDisposition = 'kept' | 'burned';
+
+/** Zero-PII review item surfaced in reports (never carries raw token text). */
+export interface ReviewItem {
+  readonly page: number;
+  readonly tokenIndex: number;
+  readonly tokenClass: TokenClass;
+  readonly disposition: TokenDisposition;
+  readonly reason: string;
+}
+
+export interface LedgerSummary {
+  readonly totalVisibleTokens: number;
+  readonly valueCount: number;
+  readonly valueKept: number;
+  readonly valueBurned: number;
+  readonly identifierCount: number;
+  readonly identifierBurned: number;
+  readonly identifierKept: number;
+  readonly structuralCount: number;
+  readonly ambiguousCount: number;
+  readonly ambiguousKept: number;
+  readonly ambiguousBurned: number;
+  readonly reviewItems: readonly ReviewItem[];
+}
+
+export interface FormFloorMiss {
+  readonly formType: string;
+  readonly pageIndex: number;
+  readonly missing: readonly string[];
+}
+
 export interface BBox {
   readonly x: number;
   readonly y: number;
@@ -156,6 +209,7 @@ export interface PageData {
   readonly hasVectorOutlinedText?: boolean;
   readonly hasUnparseableOps?: boolean;
   readonly hasImageDecodeError?: boolean;
+  readonly hasDocumentInspectError?: boolean;
   readonly hasXfa?: boolean;
   readonly appearanceRects?: readonly BBox[];
   readonly emptyAppearanceRects?: readonly BBox[];
@@ -214,6 +268,11 @@ export type AssuranceReasonCode =
   | 'UNSCANNED_PAGE'
   | 'VISUAL_BAR_FAILED'
   | 'IMAGE_DECODE_FAILED'
+  | 'DOCUMENT_INSPECT_FAILED'
+  | 'AMBIGUOUS_TOKEN_KEPT'
+  | 'AMBIGUOUS_TOKEN_BURNED'
+  | 'AMBIGUOUS_OUTPUT_TOKEN'
+  | 'OUTPUT_NER_FINDING'
   | 'ZERO_REDACTIONS'
   | 'EXPECTED_IDENTIFIER_MISSING'
   | 'NER_UNAVAILABLE'
@@ -230,12 +289,16 @@ export type AssuranceReasonCode =
 export interface AssuranceReason {
   readonly code: AssuranceReasonCode;
   readonly severity: 'blocked' | 'review';
+  /** Present on `review` reasons: true when privacy is uncertain, false for fidelity-only review. */
+  readonly privacyUncertain?: boolean;
   readonly message: string;
   readonly pages?: readonly number[];
 }
 
 export interface AssuranceVerdict {
   readonly level: AssuranceLevel;
+  /** Present when `level === 'review'`: true withholds shareable PDF/text; false allows local non-verified preview. */
+  readonly privacyUncertain?: boolean;
   readonly reasons: readonly AssuranceReason[];
 }
 
@@ -255,6 +318,8 @@ export interface PageFormInstance {
   readonly isContinuation?: boolean;
   readonly yMin?: number;
   readonly yMax?: number;
+  readonly xMin?: number;
+  readonly xMax?: number;
   readonly minTins?: number;
   readonly minNames?: number;
   readonly expectedPersonRows?: readonly ExpectedPersonRow[];
@@ -268,7 +333,11 @@ export interface SelfAuditResult {
   readonly residualPatternCount: number;
   readonly residualSuspiciousCount?: number;
   readonly residualPixelFindings?: number;
+  readonly ambiguousOutputTokenCount?: number;
+  readonly outputNerFindings?: number;
   readonly unverifiedPixelPages?: readonly number[];
+  readonly ambiguousOcrPages?: readonly number[];
+  readonly inspectedPixelPages?: readonly number[];
   readonly pixelVerificationRun?: boolean;
   readonly pixelReburnCount?: number;
   readonly barStraddleClean?: boolean;
@@ -290,12 +359,14 @@ export interface RedactionReport {
   readonly redactEin: boolean;
   readonly formTypesDetected: readonly string[];
   readonly formsByPage?: readonly PageFormInstance[];
+  readonly formFloorMisses?: readonly FormFloorMiss[];
   readonly countsByCategory: Readonly<Record<RedactionCategory, number>>;
   readonly totalRedactions: number;
   readonly boxes: readonly PublicRedactionBox[];
   readonly protectedTokenCount: number;
   readonly rejectedProtectedCount?: number;
   readonly droppedHiddenTokenCount: number;
+  readonly ledger?: LedgerSummary;
   readonly coverage: readonly PageCoverage[];
   readonly selfAudit: SelfAuditResult;
   readonly assurance: AssuranceVerdict;
@@ -308,19 +379,60 @@ export interface RedactOptions {
   readonly enableNer?: boolean;
   readonly checkInk?: boolean;
   readonly verifyOutputPixels?: boolean;
-  readonly allowUnverified?: boolean;
   readonly manualBoxes?: readonly RedactionSpan[];
 }
 
-export interface RedactResult {
-  /** In-process only. Requires verified assurance, ink checks and no unverified override. */
-  readonly audited?: AuditedDocument;
+/** Sealed 3-way discriminated union result across core, worker, and CLI. */
+export interface VerifiedRedactResult {
+  readonly verdict: 'verified';
+  readonly pdf: Uint8Array;
+  readonly auditedText: string;
+  readonly audited: AuditedDocument;
   readonly pdfBytes: Uint8Array;
   readonly redactedText: string;
   readonly pageTexts: readonly string[];
   readonly report: RedactionReport;
-  readonly withheld?: boolean;
+  readonly withheld: false;
 }
+
+export interface PrivacyUncertainReviewResult {
+  readonly verdict: 'review';
+  readonly privacyUncertain: true;
+  readonly reasons: readonly AssuranceReason[];
+  readonly pdfBytes: Uint8Array;
+  readonly redactedText: '';
+  readonly pageTexts: readonly [];
+  readonly report: RedactionReport;
+  readonly withheld: true;
+}
+
+export interface FidelityReviewResult {
+  readonly verdict: 'review';
+  readonly privacyUncertain: false;
+  readonly reasons: readonly AssuranceReason[];
+  readonly previewPdf: Uint8Array;
+  readonly pdfBytes: Uint8Array;
+  readonly redactedText: string;
+  readonly pageTexts: readonly string[];
+  readonly report: RedactionReport;
+  readonly withheld: false;
+}
+
+export interface BlockedRedactResult {
+  readonly verdict: 'blocked';
+  readonly reasons: readonly AssuranceReason[];
+  readonly pdfBytes: Uint8Array;
+  readonly redactedText: '';
+  readonly pageTexts: readonly [];
+  readonly report: RedactionReport;
+  readonly withheld: true;
+}
+
+export type RedactResult =
+  | VerifiedRedactResult
+  | PrivacyUncertainReviewResult
+  | FidelityReviewResult
+  | BlockedRedactResult;
 
 export interface RenderedPageImage {
   readonly width: number;
