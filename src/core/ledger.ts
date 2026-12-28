@@ -6,15 +6,8 @@ import { bboxFromToken, bboxIntersects, bboxOverlapArea } from './geometry.ts';
 import type { OutputDocumentInspection } from './outputAudit.ts';
 import { classifyPageTokens } from './tokenClass.ts';
 import type {
-  AuditVerdict,
-  ClassifiedToken,
-  LedgerSummary,
-  PageData,
-  PageToken,
-  RedactionSpan,
-  ReviewItem,
-  SelfAuditResult,
-  TokenDisposition,
+  AuditVerdict, ClassifiedToken, LedgerSummary, PageData, PageToken,
+  RedactionSpan, ReviewItem, SelfAuditResult, TokenDisposition,
 } from './types.ts';
 
 /**
@@ -283,10 +276,10 @@ export function findFuzzyPixelLeaks(
         .map((p) => p.replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, ''))
         .filter(Boolean)
         .flatMap((p) => (/['’]s$/.test(p) ? [p, p.replace(/['’]s$/, '')] : [p]));
-      const surname = s.category === 'NAME'
-        ? [...parts].reverse().find((p) => p.length >= 2 && /^[a-z]+$/.test(p) && !NAME_GENERATIONAL_SUFFIXES.has(p)) ?? null
-        : null;
-      return { category: s.category, raw, parts, surname };
+      const surnames = s.category === 'NAME'
+        ? [NAME_GENERATIONAL_SUFFIXES, SHORT_NAME_EXCLUSIONS].map((ex) => [...parts].reverse().find((p) => p.length >= 2 && /^[a-z]+$/.test(p) && !ex.has(p))).filter((p): p is string => p !== undefined)
+        : [];
+      return { category: s.category, raw, parts, surnames };
     })
     .filter((e) => e.raw.length >= 3);
   if (entries.length === 0) return { findings: [], issues: [] };
@@ -306,8 +299,8 @@ export function findFuzzyPixelLeaks(
       const candDigits = digitsOnly(cand);
       const boilerplate = isTaxFormBoilerplate(cand);
       let matched = false;
-      for (const { category, raw: rv, parts, surname } of entries) {
-        if (surname !== null && startsCap && cand === surname) { matched = true; break; }
+      for (const { category, raw: rv, parts, surnames } of entries) {
+        if (startsCap && surnames.includes(cand)) { matched = true; break; }
         if (cand.length >= 5 && rv.length >= 5) {
           const rvDigits = digitsOnly(rv);
           if (rvDigits.length >= 7 && candDigits.length >= 7 && boundedLevenshtein(candDigits, rvDigits, 1) <= 1) { matched = true; break; }

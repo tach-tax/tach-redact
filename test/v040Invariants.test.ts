@@ -850,6 +850,11 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
         ['DAVID NET', 'Attn: Net'],
         ['DAVID CO', 'Attn: Co'],
         ['DAVID VANCE JR.', 'Attn: Vance'],
+        ['WEI LI JR.', 'Attn: Li'],
+        ['WEI LI AND', 'Attn: Li'],
+        ['MIN NG AND', 'Dear Mr. Ng'],
+        ['DAVID GRANT DR', 'Attn: Grant'],
+        ['DAVID PAGE MRS', 'Attn: Page'],
       ] as const) {
         const res = await redactPdf(await buildNamedW2(empName, extraLine), managed.adapters, {
           enableNer: true,
@@ -871,7 +876,7 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
     } finally {
       await managed.dispose();
     }
-  }, 90_000);
+  }, 180_000);
 });
 
 describe('5. Sealed 3-way union & per-file atomic CLI publishing safety (~8 focused tests)', () => {
