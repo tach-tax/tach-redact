@@ -723,11 +723,12 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
         { name: 'Opus_R2_P0_1_hospital_rd', base: benignW2Base, extra: [{ text: 'Mail to: Jordan Rivera, 77 Hospital Road, Austin, TX 78701', x: 40, y: 540 }] },
         { name: 'Opus_R2_P0_1_department_of_sales', base: benignW2Base, extra: [{ text: 'Jordan Rivera, Department of Sales', x: 40, y: 540 }] },
         { name: 'Opus_R2_P0_1_co_acme_services_llc', base: benignW2Base, extra: [{ text: 'JORDAN RIVERA C/O ACME SERVICES LLC', x: 40, y: 540 }] },
-        // Opus R2 P0-3: 5-letter redacted name parts must NEVER survive and verify
+        // Opus R2 P0-3: 5-letter redacted name parts & possessive forms must NEVER survive and verify
         { name: 'Opus_R2_P0_3_attn_vance', base: benignW2Base, extra: [{ text: 'Attn: Vance', x: 40, y: 540 }] },
         { name: 'Opus_R2_P0_3_dear_mr_vance', base: benignW2Base, extra: [{ text: 'Dear Mr. Vance', x: 40, y: 540 }] },
+        { name: 'Opus_R2_P0_3_vances_copy', base: benignW2Base, extra: [{ text: "Vance's copy", x: 40, y: 540 }] },
         { name: 'Opus_R2_P0_3_hello_maria', base: benignDivBase, extra: [{ text: 'Hello Maria', x: 40, y: 540 }] },
-        // Opus R2 P0-4: Year/form exemptions must NOT override explicit identifier or birth cues
+        // Opus R2 P0-4 + R3 P0-3: Year/form exemptions must NOT override explicit identifier or birth cues
         { name: 'Opus_R2_P0_4_ssn_ending_1098', base: benignDivBase, extra: [{ text: 'SSN ending 1098', x: 40, y: 540 }] },
         { name: 'Opus_R2_P0_4_acct_ending_2021', base: benignDivBase, extra: [{ text: 'Account ending in 2021', x: 40, y: 540 }] },
         {
@@ -739,6 +740,32 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
           ],
         },
         { name: 'Opus_R2_P0_4_year_of_birth_1995', base: benignDivBase, extra: [{ text: 'Year of birth 1995', x: 40, y: 540 }] },
+        { name: 'Opus_R3_P0_3_employee_number_2021', base: benignDivBase, extra: [{ text: 'Employee number 2021', x: 40, y: 540 }] },
+        { name: 'Opus_R3_P0_3_employee_no_1998', base: benignDivBase, extra: [{ text: 'Employee No. 1998', x: 40, y: 540 }] },
+        {
+          name: 'Opus_R3_P0_3_dob_march_1995',
+          base: benignDivBase,
+          extra: [
+            { text: 'Date of birth', x: 40, y: 520 },
+            { text: 'March 1995', x: 40, y: 540 },
+          ],
+        },
+        {
+          name: 'Opus_R3_P0_3_year_of_birth_below_1995',
+          base: benignDivBase,
+          extra: [
+            { text: 'Year of birth', x: 40, y: 520 },
+            { text: '1995', x: 40, y: 540 },
+          ],
+        },
+        // Opus R3 P0-1: Standalone short names caught by per-word summed person probability
+        { name: 'Opus_R3_P0_1_wei_zhang', base: benignW2Base, extra: [{ text: 'Wei Zhang', x: 40, y: 540 }] },
+        { name: 'Opus_R3_P0_1_john_smith', base: benignW2Base, extra: [{ text: 'John Smith', x: 40, y: 540 }] },
+        { name: 'Opus_R3_P0_1_robert_brown', base: benignW2Base, extra: [{ text: 'Robert Brown', x: 40, y: 540 }] },
+        { name: 'Opus_R3_P0_1_anil_gupta', base: benignW2Base, extra: [{ text: 'Anil Gupta', x: 40, y: 540 }] },
+        // Astra R3 P0-1: Inline name cues ("Dependent: Jordan", "Prepared for Jordan Rivera by Acme Services LLC")
+        { name: 'Astra_R3_P0_1_dependent_jordan', base: benignW2Base, extra: [{ text: 'Dependent: Jordan', x: 40, y: 540 }] },
+        { name: 'Astra_R3_P0_1_prepared_for_jordan', base: benignW2Base, extra: [{ text: 'Prepared for Jordan Rivera by Acme Services LLC', x: 40, y: 540 }] },
       ];
 
       for (const tc of fullBackgroundCases) {
@@ -748,55 +775,58 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
           ocrMode: 'never',
           verifyOutputPixels: true,
         });
-        if (tc.name.startsWith('Opus_R2_P0_3_')) {
-          // 5-letter surname leak MUST either be re-burned out of auditedText OR withheld as review!
-          if (res.verdict === 'verified') {
-            expect(res.auditedText.toLowerCase(), `${tc.name} must not leak name in verified output`).not.toMatch(/\b(?:vance|maria)\b/);
-          }
-        } else {
-          expect(res.verdict, `${tc.name} MUST NOT return verified`).not.toBe('verified');
-          expect(res.withheld, `${tc.name} MUST withhold export`).toBe(true);
-          expect(
-            res.report.assurance.reasons.some((r) => r.code !== 'EXPECTED_IDENTIFIER_MISSING'),
-            `${tc.name} must downgrade on its own ambiguity/NER reason, not missing floor`,
-          ).toBe(true);
-        }
+        expect(res.verdict, `${tc.name} MUST NOT return verified`).not.toBe('verified');
+        expect(res.withheld, `${tc.name} MUST withhold export`).toBe(true);
+        expect(
+          res.report.assurance.reasons.some((r) => r.code !== 'EXPECTED_IDENTIFIER_MISSING'),
+          `${tc.name} must downgrade on its own ambiguity/NER/leak reason, not missing floor`,
+        ).toBe(true);
       }
 
-      // Opus R2 P0-3 short (3-letter) redacted surname "Lee" must also never leak into verified output
-      const leeDoc = await PDFDocument.create();
-      const lp = leeDoc.addPage([612, 792]);
-      const lf = await leeDoc.embedFont(StandardFonts.Helvetica);
-      const lb = await leeDoc.embedFont(StandardFonts.HelveticaBold);
-      const ld = (t: string, x: number, y: number, sz = 10, bold = false): void => {
-        lp.drawText(t, { x, y: 792 - y, size: sz, font: bold ? lb : lf, color: rgb(0, 0, 0) });
+      // Opus R2 P0-3 + R3 P0-2: 2-letter, 3-letter, and boilerplate-word redacted surnames must NEVER survive and verify
+      const buildNamedW2 = async (empName: string, extraLine: string): Promise<Uint8Array> => {
+        const doc = await PDFDocument.create();
+        const lp = doc.addPage([612, 792]);
+        const lf = await doc.embedFont(StandardFonts.Helvetica);
+        const lb = await doc.embedFont(StandardFonts.HelveticaBold);
+        const ld = (t: string, x: number, y: number, sz = 10, bold = false): void => {
+          lp.drawText(t, { x, y: 792 - y, size: sz, font: bold ? lb : lf, color: rgb(0, 0, 0) });
+        };
+        ld('Form W-2 Wage and Tax Statement 2025', 40, 42, 13, true);
+        ld('OMB No. 1545-0008', 460, 42, 8);
+        ld("a Employee's social security number", 40, 74, 8);
+        ld('900-00-1234', 40, 90, 11, true);
+        ld('1 Wages, tips, other compensation', 260, 74, 8);
+        ld('$120,000.00', 260, 90, 11, true);
+        ld('b Employer identification number (EIN)', 40, 128, 8);
+        ld('12-3456789', 40, 144, 11);
+        ld('2 Federal income tax withheld', 260, 128, 8);
+        ld('$22,000.00', 260, 144, 11, true);
+        ld("c Employer's name, address, and ZIP code", 40, 180, 8);
+        ld('ACME TECHNOLOGIES INC.', 40, 196, 10, true);
+        ld('100 MARKET STREET', 40, 212, 10);
+        ld('SAN FRANCISCO, CA 94105', 40, 228, 10);
+        ld("e Employee's first name and initial   Last name", 40, 265, 8);
+        ld(empName, 40, 282, 11, true);
+        ld('742 EVERGREEN TERRACE', 40, 298, 10);
+        ld('SAN FRANCISCO, CA 94105', 40, 314, 10);
+        ld(extraLine, 40, 540, 10);
+        return new Uint8Array(await doc.save());
       };
-      ld('Form W-2 Wage and Tax Statement 2025', 40, 42, 13, true);
-      ld('OMB No. 1545-0008', 460, 42, 8);
-      ld("a Employee's social security number", 40, 74, 8);
-      ld('900-00-1234', 40, 90, 11, true);
-      ld('1 Wages, tips, other compensation', 260, 74, 8);
-      ld('$120,000.00', 260, 90, 11, true);
-      ld('b Employer identification number (EIN)', 40, 128, 8);
-      ld('12-3456789', 40, 144, 11);
-      ld('2 Federal income tax withheld', 260, 128, 8);
-      ld('$22,000.00', 260, 144, 11, true);
-      ld("c Employer's name, address, and ZIP code", 40, 180, 8);
-      ld('ACME TECHNOLOGIES INC.', 40, 196, 10, true);
-      ld('100 MARKET STREET', 40, 212, 10);
-      ld('SAN FRANCISCO, CA 94105', 40, 228, 10);
-      ld("e Employee's first name and initial   Last name", 40, 265, 8);
-      ld('DAVID LEE', 40, 282, 11, true);
-      ld('742 EVERGREEN TERRACE', 40, 298, 10);
-      ld('SAN FRANCISCO, CA 94105', 40, 314, 10);
-      ld('Attn: Lee', 40, 540, 10);
-      const leeRes = await redactPdf(new Uint8Array(await leeDoc.save()), managed.adapters, {
-        enableNer: true,
-        ocrMode: 'never',
-        verifyOutputPixels: true,
-      });
-      if (leeRes.verdict === 'verified') {
-        expect(leeRes.auditedText.toLowerCase()).not.toMatch(/\blee\b/);
+      for (const [empName, extraLine] of [
+        ['DAVID LEE', 'Attn: Lee'],
+        ['WEI LI', 'Attn: Li'],
+        ['MIN NG', 'Dear Mr. Ng'],
+        ['DAVID GRANT', 'Attn: Grant'],
+        ['DAVID PAGE', 'Attn: Page'],
+      ] as const) {
+        const res = await redactPdf(await buildNamedW2(empName, extraLine), managed.adapters, {
+          enableNer: true,
+          ocrMode: 'never',
+          verifyOutputPixels: true,
+        });
+        expect(res.verdict, `${empName} / ${extraLine} MUST NOT return verified`).not.toBe('verified');
+        expect(res.withheld, `${empName} / ${extraLine} MUST withhold export`).toBe(true);
       }
 
       // White-on-white invisible divider pixel equivalence: identical pixels -> identical verdict & ledger
@@ -1005,7 +1035,53 @@ describe('5. Sealed 3-way union & per-file atomic CLI publishing safety (~8 focu
       const wf = batch ? parsedJs.files?.[0]?.writtenFiles : parsedJs.writtenFiles;
       expect(wf).toEqual(['output-1.txt']);
     }
-  }, 120_000);
+
+    // Astra R3 P0-2: --text-stdout emits sanitized stderr receipts for successful jobs too (single & mixed-batch)
+    const okDir = makeTempDir('fs-text-stdout-ok-');
+    const okIn = join(okDir, 'w2.pdf');
+    const okOut = join(okDir, 'out.pdf');
+    const okTxt = join(okDir, 'out.txt');
+    writeFileSync(okIn, await createSyntheticW2Pdf());
+    const okStdout: string[] = [];
+    const okStderr: string[] = [];
+    const okCode = await runCli(
+      [okIn, '--out', okOut, '--text-out', okTxt, '--ocr-engine', 'tesseract', '--text-stdout'],
+      { writeOut: (l) => okStdout.push(l), writeErr: (l) => okStderr.push(l) },
+    );
+    expect(okCode).toBe(0);
+    expect(okStdout.join('\n')).toContain('$185,400.00');
+    expect(okStderr.join('\n')).toContain('VERIFIED output-1.pdf | written=[output-1.txt,output-1.pdf]');
+
+    // Mixed batch in --text-stdout: job 1 succeeds (writes TXT1 + PDF1), job 2 fails on read-only subdir PDF2 (writes TXT2 only)
+    const mixDir = makeTempDir('fs-text-stdout-mix-');
+    const mixIn = join(mixDir, 'in');
+    const mixOut = join(mixDir, 'out');
+    const mixTxt = join(mixDir, 'txt');
+    mkdirSync(join(mixIn, 'ok'), { recursive: true });
+    mkdirSync(join(mixIn, 'ro'), { recursive: true });
+    mkdirSync(join(mixOut, 'ok'), { recursive: true });
+    mkdirSync(join(mixOut, 'ro'), { recursive: true });
+    mkdirSync(join(mixTxt, 'ok'), { recursive: true });
+    mkdirSync(join(mixTxt, 'ro'), { recursive: true });
+    writeFileSync(join(mixIn, 'ok', 'a.pdf'), await createSyntheticW2Pdf());
+    writeFileSync(join(mixIn, 'ro', 'b.pdf'), await createSyntheticW2Pdf());
+    chmodSync(join(mixOut, 'ro'), 0o500);
+    const mixStdout: string[] = [];
+    const mixStderr: string[] = [];
+    try {
+      const mixCode = await runCli(
+        [mixIn, '--out', mixOut, '--text-out', mixTxt, '--keep-filenames', '--ocr-engine', 'tesseract', '--text-stdout'],
+        { writeOut: (l) => mixStdout.push(l), writeErr: (l) => mixStderr.push(l) },
+      );
+      expect(mixCode).toBe(1);
+      expect(mixStdout.join('\n')).toContain('$185,400.00');
+      const errStr = mixStderr.join('\n');
+      expect(errStr).toContain('VERIFIED output-1.pdf | written=[output-1.txt,output-1.pdf]');
+      expect(errStr).toContain('BLOCKED output-2.pdf | error=PublishPartialError | written=[output-2.txt]');
+    } finally {
+      chmodSync(join(mixOut, 'ro'), 0o700);
+    }
+  }, 150_000);
 
   it('8. buildRedactWorkerResponse enforces sealed 3-way union identically to core & CLI (zero previews on withheld outcomes)', async () => {
     const bytes = await createSyntheticW2Pdf();

@@ -99,11 +99,50 @@ async function runIndependentOutputNer(
     chunks.push({ text: titleCaseAllCapsLinePreserveLength(built), ranges: lineRanges });
   }
 
+  const PERSON_LABEL_IDS = [1, 2, 21, 22] as const;
   const out: RedactionSpan[] = [];
   const seen = new Set<string>();
   let counter = 0;
 
+  const emitSpan = (
+    cat: 'NAME' | 'STREET_ADDRESS',
+    hitRanges: readonly TextRange[],
+    confidence: number,
+  ): void => {
+    if (hitRanges.length === 0) return;
+    const loc = selection(page, hitRanges);
+    const val = loc.value.trim();
+    const alphaCount = (val.match(/\p{L}/gu) ?? []).length;
+    const digitCount = (val.match(/\d/g) ?? []).length;
+    const valid =
+      val.length >= 3 &&
+      alphaCount >= 3 &&
+      digitCount <= alphaCount * 1.5 &&
+      !isRedactedMarker(val) &&
+      !isTaxFormBoilerplate(val) &&
+      (cat === 'STREET_ADDRESS' ||
+        (digitCount === 0 &&
+          !hasLegalEntitySuffixSimple(val) &&
+          val.split(/\s+/).filter((w) => /\p{L}/u.test(w)).length >= 2));
+
+    if (!valid) return;
+    const key = `${cat}:${Math.round(loc.bbox.x / 4)}:${Math.round(loc.bbox.y / 4)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      id: `outner_p${page.pageIndex}_${counter++}`,
+      page: page.pageIndex,
+      category: cat,
+      bbox: loc.bbox,
+      confidence,
+      source: 'output_closure',
+      tokenIndices: [],
+      value: val,
+    });
+  };
+
   for (const chunk of chunks) {
+    const wordPersonProbs = new Float64Array(chunk.ranges.length);
     for (const win of tokenizer.encodeWindows(chunk.text)) {
       const res = await adapter.run({
         inputIds: win.inputIds,
@@ -124,40 +163,7 @@ async function runIndependentOutputNer(
 
       const emit = (): void => {
         if (activeCat !== null && activeEnd > activeStart && probCount > 0 && probSum / probCount >= 0.6) {
-          const hitRanges = intersectRanges(chunk.ranges, activeStart, activeEnd);
-          if (hitRanges.length > 0) {
-            const loc = selection(page, hitRanges);
-            const val = loc.value.trim();
-            const alphaCount = (val.match(/\p{L}/gu) ?? []).length;
-            const digitCount = (val.match(/\d/g) ?? []).length;
-            const valid =
-              val.length >= 3 &&
-              alphaCount >= 3 &&
-              digitCount <= alphaCount * 1.5 &&
-              !isRedactedMarker(val) &&
-              !isTaxFormBoilerplate(val) &&
-              (activeCat === 'STREET_ADDRESS' ||
-                (digitCount === 0 &&
-                  !hasLegalEntitySuffixSimple(val) &&
-                  val.split(/\s+/).filter((w) => /\p{L}/u.test(w)).length >= 2));
-
-            if (valid) {
-              const key = `${activeCat}:${Math.round(loc.bbox.x / 4)}:${Math.round(loc.bbox.y / 4)}`;
-              if (!seen.has(key)) {
-                seen.add(key);
-                out.push({
-                  id: `outner_p${page.pageIndex}_${counter++}`,
-                  page: page.pageIndex,
-                  category: activeCat,
-                  bbox: loc.bbox,
-                  confidence: probSum / probCount,
-                  source: 'output_closure',
-                  tokenIndices: [],
-                  value: val,
-                });
-              }
-            }
-          }
+          emitSpan(activeCat, intersectRanges(chunk.ranges, activeStart, activeEnd), probSum / probCount);
         }
         activeCat = null;
         activeStart = -1;
@@ -180,6 +186,20 @@ async function runIndependentOutputNer(
           sumExp += Math.exp((res.logits[t * res.numLabels + c] ?? -Infinity) - maxVal);
         }
         const prob = sumExp > 0 ? 1 / sumExp : 0;
+        if (sumExp > 0) {
+          let personProb = 0;
+          for (const c of PERSON_LABEL_IDS) {
+            if (c < res.numLabels) {
+              personProb += Math.exp((res.logits[t * res.numLabels + c] ?? -Infinity) - maxVal) / sumExp;
+            }
+          }
+          for (let r = 0; r < chunk.ranges.length; r += 1) {
+            const rng = chunk.ranges[r]!;
+            if (rng.end > off.start && rng.start < off.end && personProb > wordPersonProbs[r]!) {
+              wordPersonProbs[r] = personProb;
+            }
+          }
+        }
 
         if (labelId === 1 || labelId === 3) {
           const cat: 'NAME' | 'STREET_ADDRESS' = labelId === 1 ? 'NAME' : 'STREET_ADDRESS';
@@ -205,6 +225,33 @@ async function runIndependentOutputNer(
       }
       emit();
     }
+
+    // Summed per-word person probability pass: catches standalone short names (e.g. "Wei Zhang",
+    // "John Smith", "Robert Brown", "Anil Gupta") whose per-label argmax falls below 0.6.
+    let runRanges: TextRange[] = [];
+    let runProbSum = 0;
+    const flushWordRun = (): void => {
+      if (runRanges.length >= 2) {
+        const start = runRanges[0]!.start;
+        const end = runRanges[runRanges.length - 1]!.end;
+        emitSpan('NAME', intersectRanges(chunk.ranges, start, end), runProbSum / runRanges.length);
+      }
+      runRanges = [];
+      runProbSum = 0;
+    };
+    for (let r = 0; r < chunk.ranges.length; r += 1) {
+      const rng = chunk.ranges[r]!;
+      const wordText = chunk.text.slice(rng.start, rng.end).trim();
+      const isAlphaWord = /\p{L}/u.test(wordText) && !/\d/.test(wordText);
+      const p = wordPersonProbs[r] ?? 0;
+      if (isAlphaWord && p >= 0.3) {
+        runRanges.push(rng);
+        runProbSum += p;
+      } else {
+        flushWordRun();
+      }
+    }
+    flushWordRun();
   }
   return out;
 }

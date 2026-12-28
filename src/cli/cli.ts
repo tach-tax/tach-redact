@@ -546,6 +546,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         io.writeErr(
           `BLOCKED ${s.outputFile} | error=${s.error ?? 'ProcessingError'} | written=[${s.writtenFiles.join(',')}]`,
         );
+      } else if (s.writtenFiles.length > 0) {
+        io.writeErr(`${s.assuranceLevel.toUpperCase()} ${s.outputFile} | written=[${s.writtenFiles.join(',')}]`);
       }
     }
   } else {

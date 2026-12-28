@@ -82,7 +82,7 @@ export const BIRTH_CUE_RE = /\b(?:birth\w*|d\.?o\.?b\.?|born)\b/i;
 export const OMB_LINE_RE = /\bomb\b/i;
 export const EMPLOYER_STATE_ID_LINE_RE = /\bemployer(?:'s|s)?\s+state\s+id\b|\bbox\s*15\b/i;
 export const SEGMENT_IDENTIFIER_CUE_RE =
-  /\b(?:ssn|tin|itin|social\s+security|account|acct\.?|a\/c|id|identifier|badge|pin|routing|aba|loan|policy|member|client|customer|control|passport|licen[cs]e|ending|last\s+4|last\s+four)\b/i;
+  /\b(?:ssn|tin|itin|social\s+security|account|acct\.?|a\/c|id|identifier|badge|pin|routing|aba|loan|policy|member|client|customer|control|passport|licen[cs]e|ending|last\s+4|last\s+four|clock|(?:employee|participant|student|case|reference|ref\.?|file|claim|serial|tracking|confirmation)\s*(?:number|no\.?|#))\b/i;
 
 export const FUZZY_STREET_WORDS: ReadonlySet<string> = new Set([
   'street', 'avenue', 'boulevard', 'drive', 'terrace', 'court', 'place', 'circle',
@@ -105,7 +105,9 @@ export const INLINE_ACCOUNT_RE =
 export const INLINE_PHONE_RE =
   /\b(?:phone|tel|telephone|fax|mobile|cell|ph\.?)(?:\s*(?:no\.?|num(?:ber)?|#))?\s*[:#]?\s*((?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4})\b/gi;
 export const INLINE_NAME_RE =
-  /\b(?:employee(?:'s|s)?\s+name|recipient(?:'s|s)?\s+name|taxpayer(?:'s|s)?\s+name|spouse(?:'s|s)?\s+name|dependent(?:'s|s)?\s+name|preparer(?:'s|s)?\s+name)\s*[:#]\s*(.+)$/i;
+  /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer)(?:'s|s)?\s+name|dependent)\s*[:#]\s*(.+)$/i;
+export const INLINE_PREPARED_FOR_RE =
+  /\b(?:Prepared|PREPARED|prepared)\s+(?:for|FOR)\s+([A-Z][a-zA-Z'-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z'-]+)(?=\s+(?:by|BY|for|FOR|on|ON|at|AT|—|-|,)|$)/;
 
 export const NON_INLINE_ACCOUNT_WORDS: ReadonlySet<string> = new Set([
   'number', 'account', 'balance', 'summary', 'statement', 'total', 'type', 'see',

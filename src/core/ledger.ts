@@ -273,13 +273,20 @@ export function boundedLevenshtein(a: string, b: string, maxDist: number): numbe
   return prev[b.length]!;
 }
 
-/** Matches output OCR tokens against detector-redacted values (>=5 fuzzy or exact 3..4-letter NAME parts). */
+/** Matches output OCR tokens against detector-redacted values (>=5 fuzzy, 3..4 NAME parts, or >=2 capitalized surname). */
 export function findFuzzyPixelLeaks(
   outputTokensByPage: ReadonlyMap<number, readonly PageToken[]>,
   approvedSpans: readonly RedactionSpan[],
 ): { readonly findings: readonly RedactionSpan[]; readonly issues: readonly string[] } {
   const entries = approvedSpans
-    .map((s) => ({ category: s.category, raw: normalizeTextDashesAndMasks(s.value?.trim() ?? '').toLowerCase() }))
+    .map((s) => {
+      const raw = normalizeTextDashesAndMasks(s.value?.trim() ?? '').toLowerCase();
+      const parts = raw.split(/\s+/).map((p) => p.replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '')).filter(Boolean);
+      const surname = s.category === 'NAME'
+        ? [...parts].reverse().find((p) => p.length >= 2 && /^[a-z]+$/.test(p) && !SHORT_NAME_EXCLUSIONS.has(p)) ?? null
+        : null;
+      return { category: s.category, raw, parts, surname };
+    })
     .filter((e) => e.raw.length >= 3);
   if (entries.length === 0) return { findings: [], issues: [] };
 
@@ -289,20 +296,24 @@ export function findFuzzyPixelLeaks(
   for (const [pageIndex, tokens] of outputTokensByPage) {
     const seen = new Set<string>();
     for (const tok of tokens) {
-      const cand = normalizeTextDashesAndMasks(tok.str.trim()).replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '').toLowerCase();
-      if (cand.length < 3 || CURRENCY_OR_NUMERIC_RE.test(cand) || BARE_ZIP_OR_SHORT_NUM_RE.test(cand)) continue;
+      const rawCand = normalizeTextDashesAndMasks(tok.str.trim())
+        .replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '')
+        .replace(/['’]s$/i, '');
+      const cand = rawCand.toLowerCase();
+      if (cand.length < 2 || CURRENCY_OR_NUMERIC_RE.test(cand) || BARE_ZIP_OR_SHORT_NUM_RE.test(cand)) continue;
+      const startsCap = /^[A-Z]/.test(rawCand);
       const candDigits = digitsOnly(cand);
       const boilerplate = isTaxFormBoilerplate(cand);
       let matched = false;
-      for (const { category, raw: rv } of entries) {
+      for (const { category, raw: rv, parts, surname } of entries) {
+        if (surname !== null && startsCap && cand === surname) { matched = true; break; }
         if (cand.length >= 5 && rv.length >= 5) {
           const rvDigits = digitsOnly(rv);
           if (rvDigits.length >= 7 && candDigits.length >= 7 && boundedLevenshtein(candDigits, rvDigits, 1) <= 1) { matched = true; break; }
           if (boundedLevenshtein(cand, rv, 1) <= 1) { matched = true; break; }
         }
         if (boilerplate) continue;
-        for (const rawPart of rv.split(/\s+/)) {
-          const part = rawPart.replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '');
+        for (const part of parts) {
           if (part.length >= 5 && cand.length >= 5 && !CURRENCY_OR_NUMERIC_RE.test(part) && !FUZZY_STREET_WORDS.has(part)) {
             if (boundedLevenshtein(cand, part, 1) <= 1) { matched = true; break; }
           } else if (category === 'NAME' && part.length >= 3 && part.length <= 4 && /^[a-z]+$/.test(part) && !SHORT_NAME_EXCLUSIONS.has(part) && !TAX_BOILERPLATE_WORDS.has(part) && cand === part) {

@@ -1,48 +1,15 @@
 import {
-  BIRTH_CUE_RE,
-  EMPLOYER_STATE_ID_LINE_RE,
-  FINANCIAL_DATE_ROW_RE,
-  INLINE_ACCOUNT_RE,
-  INLINE_DOB_RE,
-  INLINE_NAME_RE,
-  INLINE_PHONE_RE,
-  INLINE_SSN_RE,
-  IRS_FORM_TOKEN_RE,
-  MASKED_ALL_X_RE,
-  MONTH_NAME_RE,
-  NON_ACCOUNT_CODE_PREFIX_RE,
-  NON_INLINE_ACCOUNT_WORDS,
-  NUMERIC_IRS_FORM_RE,
-  OMB_LINE_RE,
-  PLAIN_PROSE_WORD_RE,
-  PO_OR_UNIT_PREFIX_RE,
-  PUNCT_ONLY_RE,
-  RAW_MASK_GLYPH_RE,
-  SEGMENT_IDENTIFIER_CUE_RE,
-  STREET_DIRECTIONAL_RE,
-  STREET_ORDINAL_RE,
-  STREET_SUFFIX_WORD_RE,
-  TAX_BOILERPLATE_WORDS,
-  TAX_YEAR_RE,
-  US_STATE_CODES,
-  US_STATE_NAMES,
-  isRedactedMarker,
-  isTaxFormBoilerplate,
-  isValidAbaRouting,
-  isValidCusip,
-  isValidIban,
-  isValidIsin,
-  normalizeTextDashesAndMasks,
+  BIRTH_CUE_RE, EMPLOYER_STATE_ID_LINE_RE, FINANCIAL_DATE_ROW_RE, INLINE_ACCOUNT_RE, INLINE_DOB_RE,
+  INLINE_NAME_RE, INLINE_PHONE_RE, INLINE_PREPARED_FOR_RE, INLINE_SSN_RE, IRS_FORM_TOKEN_RE,
+  MASKED_ALL_X_RE, MONTH_NAME_RE, NON_ACCOUNT_CODE_PREFIX_RE, NON_INLINE_ACCOUNT_WORDS,
+  NUMERIC_IRS_FORM_RE, OMB_LINE_RE, PLAIN_PROSE_WORD_RE, PO_OR_UNIT_PREFIX_RE, PUNCT_ONLY_RE,
+  RAW_MASK_GLYPH_RE, SEGMENT_IDENTIFIER_CUE_RE, STREET_DIRECTIONAL_RE, STREET_ORDINAL_RE,
+  STREET_SUFFIX_WORD_RE, TAX_BOILERPLATE_WORDS, TAX_YEAR_RE, US_STATE_CODES, US_STATE_NAMES,
+  hasLegalEntitySuffixSimple, isRedactedMarker, isTaxFormBoilerplate, isValidAbaRouting,
+  isValidCusip, isValidIban, isValidIsin, normalizeTextDashesAndMasks,
 } from './captions.ts';
 import { groupTokensIntoLines, readingGapBetweenTokens, type TextLine } from './geometry.ts';
-import type {
-  ClassifiedToken,
-  PageData,
-  PageToken,
-  RedactionCategory,
-  TokenClass,
-  ValueTokenKind,
-} from './types.ts';
+import type { ClassifiedToken, PageData, PageToken, RedactionCategory, TokenClass, ValueTokenKind } from './types.ts';
 
 /**
  * Pure default-`ambiguous` shape and same-row token classifier.
@@ -226,20 +193,21 @@ function markInlineIdentifiersOnLine(
     }
   }
 
-  // Explicit inline name field (e.g. "Employee Name: John Smith") left unredacted on the same row
+  // Explicit inline name field (e.g. "Employee Name: John Smith", "Dependent: Jordan") or "Prepared for <Name> by ..."
   const nameMatch = INLINE_NAME_RE.exec(line.text);
-  if (nameMatch !== null && nameMatch[1] !== undefined) {
+  if (nameMatch?.[1] !== undefined) {
     const rhs = nameMatch[1].trim();
-    if (
-      rhs.length >= 2 &&
-      !isRedactedMarker(rhs) &&
-      !DOLLAR_RE.test(rhs) &&
-      !/^(?:n\/a|none|see\s+instructions|optional|required|box\b|line\b|and\s+(?:address|middle|initial|zip)|address\b)/i.test(rhs) &&
-      !isTaxFormBoilerplate(rhs)
-    ) {
+    if (rhs.length >= 2 && !isRedactedMarker(rhs) && !DOLLAR_RE.test(rhs) && !/^\d+$/.test(rhs) &&
+        !/^(?:n\/a|none|see\s+instructions|optional|required|box\b|line\b|and\s+(?:address|middle|initial|zip)|address\b)/i.test(rhs) &&
+        !isTaxFormBoilerplate(rhs)) {
       const start = (nameMatch.index ?? 0) + nameMatch[0].lastIndexOf(nameMatch[1]);
       tagRange(start, start + nameMatch[1].length, 'NAME', 'inline_name');
     }
+  }
+  const prepMatch = INLINE_PREPARED_FOR_RE.exec(line.text);
+  if (prepMatch?.[1] !== undefined && !isTaxFormBoilerplate(prepMatch[1]) && !hasLegalEntitySuffixSimple(prepMatch[1])) {
+    const start = (prepMatch.index ?? 0) + prepMatch[0].lastIndexOf(prepMatch[1]);
+    tagRange(start, start + prepMatch[1].length, 'NAME', 'inline_name');
   }
 }
 
@@ -297,8 +265,10 @@ function markAmbiguousDigitRunsOnLine(line: TextLine, out: Map<number, string>, 
     const hasMonth = line.tokens.some((t) => MONTH_NAME_RE.test(stripEdgePunct(t.str)));
     const dayToks = line.tokens.filter((t) => /^(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?$/i.test(stripEdgePunct(t.str)));
     const yearToks = line.tokens.filter((t) => /^(?:19|20)\d{2}$/.test(stripEdgePunct(t.str)));
-    if (hasMonth && dayToks.length > 0 && yearToks.length > 0) {
+    if (hasMonth && yearToks.length > 0) {
       for (const t of [...dayToks, ...yearToks]) out.set(t.tokenIndex, 'textual_date_component');
+    } else if (line.tokens.length === 1 && yearToks.length === 1) {
+      out.set(yearToks[0]!.tokenIndex, 'year_near_birth_cue');
     }
   }
 }
