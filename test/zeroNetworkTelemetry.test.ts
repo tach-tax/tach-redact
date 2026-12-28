@@ -261,8 +261,10 @@ w.on('error', (err) => { console.error(err); process.exit(1); });
     expect(parsed.nerStatus).toBe('unavailable');
     expect(parsed.level).toBe('review');
 
-    // 2. Parent WITH ORT_DISABLE_TELEMETRY=1: worker loads & runs ONNX NER with 0 network attempts (when local model cached)
-    if (model !== null) {
+    // 2. Parent WITH ORT_DISABLE_TELEMETRY=1: worker loads & runs ONNX NER unconditionally with 0 network attempts
+    expect(model, 'Real Mozilla NER model must be provisioned (no conditional skip)').not.toBeNull();
+    if (model === null) throw new Error('missing NER model');
+    {
       const allowScript = join(dir, 'wt-allow.mjs');
       writeFileSync(
         allowScript,

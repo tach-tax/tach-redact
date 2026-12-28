@@ -7,14 +7,11 @@ import { AuditedDocument } from '../src/core/finalize.ts';
 import * as core from '../src/core/index.ts';
 import type { OcrAdapter, OnnxNerAdapter, PageData, PageToken, PdfExtractorAdapter, RedactionSpan } from '../src/core/types.ts';
 
+import { createCanaryPassMockNer } from './helpers/mockNer.ts';
+
 const pdf = new NodePdfJsAdapter();
 const canvas = await NodeCanvasAdapter.create();
-const ner: OnnxNerAdapter = {
-  tokenizerJson: JSON.stringify({ model: { vocab: [] } }),
-  async run({ seqLen }) {
-    return { seqLen, numLabels: 1, logits: new Float32Array(seqLen) };
-  },
-};
+const ner: OnnxNerAdapter = createCanaryPassMockNer();
 const word = (text: string, x: number, y: number) => ({
   text, confidence: 99, x0: x * 200 / 72, y0: y * 200 / 72,
   x1: (x + 62) * 200 / 72, y1: (y + 10) * 200 / 72,
@@ -232,8 +229,9 @@ describe('Final document and raster ownership', () => {
     const burned = await burnAndRebuildPdf(
       bytes, await pdf.extractPages(bytes), [mask(15, 55, 120, 18)], [], pdf, canvas, true,
     );
-    const audit = await core.runOutputAudit(
-      burned.pdfBytes, [{ ...mask(10, 10, 30, 12), value: '東京太郎' }], [], false, pdf,
+    const insp = await core.inspectOutputDocument(burned.pdfBytes, false, pdf);
+    const audit = core.reconcileOutputAudit(
+      insp, [{ ...mask(10, 10, 30, 12), value: '東京太郎' }], [],
       { redactedText: '東京太郎', pixelVerificationRun: true, visualBarsVerified: true, barStraddleClean: true },
     );
     expect(audit.residualPatternCount).toBe(0);

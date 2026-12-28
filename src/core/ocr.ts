@@ -272,10 +272,14 @@ export async function enrichPagesWithOcr(
         `Page ${page.pageIndex + 1} contains an image that pdf.js could not decode (ensure wasmUrl/decoders are configured and image streams are valid).`,
       );
     }
-    const trustedTextTokens = page.tokens.filter(
-      (t) => (t.provenance ?? 'text') === 'text' && !isUntrustedToken(t) && !isNonVisibleTextToken(t),
-    );
     const untrustedTokens = page.tokens.filter(isUntrustedToken);
+    const majorityUntrusted =
+      untrustedTokens.length > 0 && untrustedTokens.length / Math.max(1, page.tokens.length) >= 0.25;
+    const trustedTextTokens = majorityUntrusted
+      ? []
+      : page.tokens.filter(
+          (t) => (t.provenance ?? 'text') === 'text' && !isUntrustedToken(t) && !isNonVisibleTextToken(t),
+        );
     const annotTokens = page.tokens.filter((t) => t.provenance === 'annot');
 
     // Step 1: Pixel-first unexplained-ink scan at 144 DPI (skip only if pdfBytes is empty stub)
@@ -694,8 +698,6 @@ export async function enrichPagesWithOcr(
       converted.tokens.length === 0 ||
       (converted.charCount < 10 && converted.meanConf < OCR_MIN_CONFIDENCE_LOW_WORDS);
 
-    const majorityUntrusted =
-      untrustedTokens.length > 0 && untrustedTokens.length / Math.max(1, page.tokens.length) >= 0.25;
     const { tokens, charCount } =
       rotDeg === 0 && page.tokens.length > 0 && !majorityUntrusted
         ? mergeVisibleAndOcrTokens(page.tokens, converted.tokens, page.textWidgetRects ?? [])

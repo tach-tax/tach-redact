@@ -140,11 +140,20 @@ function buildNonTabularSegmentBlocks(
   return blocks;
 }
 
+function assertFiniteLogits(logits: Float32Array): void {
+  for (let i = 0; i < logits.length; i += 1) {
+    if (!Number.isFinite(logits[i])) {
+      throw new Error('Non-finite ONNX NER logit encountered.');
+    }
+  }
+}
+
 function argmaxSoftmax(logits: Float32Array, rowOffset: number, numLabels: number): { readonly labelId: number; readonly prob: number } {
   let maxVal = -Infinity;
   let maxIdx = 0;
   for (let c = 0; c < numLabels; c += 1) {
     const v = logits[rowOffset + c] ?? -Infinity;
+    if (!Number.isFinite(v)) throw new Error('Non-finite ONNX NER logit encountered.');
     if (v > maxVal) {
       maxVal = v;
       maxIdx = c;
@@ -282,6 +291,44 @@ function splitNerRangesAtRowOrGap(
   return groups;
 }
 
+const nerCanaryCache = new WeakMap<OnnxNerAdapter, boolean>();
+const NER_CANARY_TEXT = 'Employee Name: Jordan Rivera lives at 742 Evergreen Terrace';
+
+/**
+ * Verifies that an ONNX NER adapter actually produces finite logits and detects a planted
+ * person name before the pipeline trusts it as `nerStatus: 'loaded'`. Prevents all-zero or
+ * all-NaN dead NER adapters from slipping past both detection and the output witness.
+ */
+export async function verifyNerAdapterCanary(
+  adapter: OnnxNerAdapter,
+  tokenizer: UnigramTokenizer,
+): Promise<boolean> {
+  const cached = nerCanaryCache.get(adapter);
+  if (cached !== undefined) return cached;
+  try {
+    const windows = tokenizer.encodeWindows(NER_CANARY_TEXT);
+    let foundName = false;
+    for (const win of windows) {
+      const res = await adapter.run({
+        inputIds: win.inputIds,
+        attentionMask: win.attentionMask,
+        seqLen: win.seqLen,
+      });
+      assertFiniteLogits(res.logits);
+      const entities = decodeWindowEntities(res.logits, res.seqLen, res.numLabels, win.offsets);
+      if (entities.some((e) => e.category === 'NAME')) {
+        foundName = true;
+        break;
+      }
+    }
+    nerCanaryCache.set(adapter, foundName);
+    return foundName;
+  } catch {
+    nerCanaryCache.set(adapter, false);
+    return false;
+  }
+}
+
 export async function detectNerSpans(
   page: PageData,
   adapter: OnnxNerAdapter,
@@ -306,6 +353,7 @@ export async function detectNerSpans(
         attentionMask: win.attentionMask,
         seqLen: win.seqLen,
       });
+      assertFiniteLogits(result.logits);
       const entities = decodeWindowEntities(result.logits, result.seqLen, result.numLabels, win.offsets);
 
       for (const ent of entities) {

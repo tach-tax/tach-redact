@@ -19,10 +19,8 @@ export {
 } from './forms.ts';
 export {
   auditOutputPixels,
-  boundedLevenshtein,
-  fuzzyMatchesRedactedValue,
-  runOutputAudit,
-  type OutputAuditOptions,
+  inspectOutputDocument,
+  type OutputDocumentInspection,
   type OutputPixelAuditOptions,
   type OutputPixelVerificationResult,
   type WitnessPageSurface,
@@ -30,11 +28,15 @@ export {
 export { inspectPdfStructure, type PdfStructureInspection } from './pdfStructure.ts';
 export { classifyPageTokens } from './tokenClass.ts';
 export {
+  boundedLevenshtein,
   collectBurnedTokenKeys,
+  findFuzzyPixelLeaks,
   freezePreservationObligations,
   reconcileLedger,
+  reconcileOutputAudit,
   tokenKey,
   type FrozenPreservationObligations,
+  type ReconcileAuditOptions,
 } from './ledger.ts';
 export {
   burnAndRebuildPdf,
@@ -92,7 +94,7 @@ export {
   type InkAnalysisResult,
   type InkComponent,
 } from './inkMap.ts';
-export { detectNerSpans, titleCaseAllCapsLinePreserveLength } from './ner.ts';
+export { detectNerSpans, titleCaseAllCapsLinePreserveLength, verifyNerAdapterCanary } from './ner.ts';
 export { enrichPagesWithOcr, shouldRunOcrOnPage } from './ocr.ts';
 export {
   orchestratePageOcr,

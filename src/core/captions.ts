@@ -62,7 +62,15 @@ export const STREET_SUFFIX_WORD_RE =
 
 export const STREET_DIRECTIONAL_RE = /^(?:N|S|E|W|NE|NW|SE|SW)$/i;
 export const STREET_ORDINAL_RE = /^\d{1,3}(?:st|nd|rd|th)$/i;
-export const PO_OR_UNIT_PREFIX_RE = /^(?:box|apt\.?|apartment|unit|ste\.?|suite|fl\.?|floor|bldg\.?|building|rm\.?|room|lot|#)$/i;
+export const PO_OR_UNIT_PREFIX_RE = /^(?:apt\.?|apartment|unit|ste\.?|suite|fl\.?|floor|bldg\.?|building|rm\.?|room|lot)$/i;
+
+export const MONTH_NAME_RE =
+  /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?$/i;
+
+export const MASKED_ALL_X_RE = /^(?:X{3}[-.]?X{2}[-.]?X{4}|X{4,})$/i;
+export const RAW_MASK_GLYPH_RE = /[*•●▪■◆✕✖×]/;
+export const PUNCT_ONLY_RE = /^[\p{P}\p{S}]+$/u;
+export const PLAIN_PROSE_WORD_RE = /^[A-Za-z][A-Za-z'’.-]{0,30}(?:\/[A-Za-z][A-Za-z'’.-]{0,30})?$/;
 
 export const NON_ACCOUNT_CODE_PREFIX_RE =
   /^(?:W-?2|1099|1098|1095|1040|FORM|BOX|LINE|IRS|SSA|FTB|CUSIP|ISIN|EIN|TIN|SSN|SCH|PART|IT|[A-Z]{2}-(?:1040|540|740|140|201|502|760|100|104|40|1))-|^([A-Z]{2})-(?:1040|540|203|1041|1065|1120)-/i;
@@ -70,7 +78,7 @@ export const NON_ACCOUNT_CODE_PREFIX_RE =
 export const FINANCIAL_DATE_ROW_RE =
   /\b(?:date\s+(?:acquired|sold)|acquired|sold|trade\s+date|settlement\s+date|pay\s+date|maturity|issued|effective|rev\.?|revised|incorporated|formed|box\s+1[bc]|cost\s+basis|holding\s+period|proceeds|dividends|distribution)\b/i;
 
-export const BIRTH_CUE_RE = /\b(?:date\s+of\s+birth|birth\s*date|birthdate|d\.?o\.?b\.?|born)\b/i;
+export const BIRTH_CUE_RE = /\b(?:birth\w*|d\.?o\.?b\.?|born)\b/i;
 export const OMB_LINE_RE = /\bomb\b/i;
 export const EMPLOYER_STATE_ID_LINE_RE = /\bemployer(?:'s|s)?\s+state\s+id\b|\bbox\s*15\b/i;
 

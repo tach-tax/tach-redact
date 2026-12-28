@@ -20,14 +20,11 @@ import {
 import { sensitiveEnvelope } from '../src/core/textGeometry.ts';
 import type { OnnxNerAdapter, PageData, PageToken } from '../src/core/types.ts';
 
+import { createCanaryPassMockNer } from './helpers/mockNer.ts';
+
 const pdf = new NodePdfJsAdapter();
 const canvas = await NodeCanvasAdapter.create();
-const ner: OnnxNerAdapter = {
-  tokenizerJson: JSON.stringify({ model: { vocab: [] } }),
-  async run({ seqLen }) {
-    return { seqLen, numLabels: 1, logits: new Float32Array(seqLen) };
-  },
-};
+const ner: OnnxNerAdapter = createCanaryPassMockNer();
 const ocr = { recognizePage: async () => [
   { text: 'Summary', confidence: 99, x0: 40, y0: 30, x1: 160, y1: 60 },
 ] };

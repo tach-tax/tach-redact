@@ -18,6 +18,22 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 export class OutputPathError extends Error {}
 
 /**
+ * Thrown when one or more companion files were committed before a subsequent publish failed.
+ * Preserves the exact committed destination receipt so callers never lose track of written files.
+ */
+export class PublishPartialError extends Error {
+  public readonly writtenFiles: readonly string[];
+  public readonly causeError: unknown;
+
+  public constructor(causeError: unknown, writtenFiles: readonly string[]) {
+    super(causeError instanceof Error ? causeError.message : String(causeError));
+    this.name = 'PublishPartialError';
+    this.writtenFiles = Object.freeze([...writtenFiles]);
+    this.causeError = causeError;
+  }
+}
+
+/**
  * Resolves a path to its canonical real path even when the leaf (or intermediate directories)
  * do not yet exist, by resolving the deepest existing ancestor with realpathSync.
  */
@@ -176,7 +192,12 @@ export function publishFileAtomic(
       renameSync(tmpPath, abs);
     } else {
       linkSync(tmpPath, abs);
-      unlinkSync(tmpPath);
+      // Destination is now durably committed; temp cleanup failure MUST NOT misreport failure!
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Best-effort temp cleanup after successful hard-link publish.
+      }
     }
   } catch (err) {
     try {

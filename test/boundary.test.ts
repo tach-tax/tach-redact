@@ -84,20 +84,24 @@ function stripTsComments(src: string): string {
 
 /** Extracts static imports/exports, dynamic imports, imported bindings, and property accesses outside comments. */
 function collectModuleDependencies(filePath: string): {
+  readonly runtimeSpecifiers: readonly string[];
   readonly specifiers: readonly string[];
   readonly importedNames: readonly string[];
   readonly propertyAccesses: readonly string[];
 } {
   const code = stripTsComments(readFileSync(filePath, 'utf8'));
+  const runtimeSpecifiers: string[] = [];
   const specifiers: string[] = [];
   const importedNames: string[] = [];
   const propertyAccesses: string[] = [];
 
   // Static import / export ... from '...'
-  for (const m of code.matchAll(/\b(?:import|export)\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g)) {
-    const clause = m[1] ?? '';
-    const spec = m[2]!;
+  for (const m of code.matchAll(/\b(?:import|export)\s+(type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g)) {
+    const isTypeOnly = m[1] !== undefined;
+    const clause = m[2] ?? '';
+    const spec = m[3]!;
     specifiers.push(spec);
+    if (!isTypeOnly) runtimeSpecifiers.push(spec);
     for (const brace of clause.matchAll(/\{([^}]*)\}/g)) {
       for (const item of (brace[1] ?? '').split(',')) {
         const cleaned = item.trim().replace(/^type\s+/, '').split(/\s+as\s+/)[0]?.trim();
@@ -108,21 +112,23 @@ function collectModuleDependencies(filePath: string): {
   // Side-effect import '...'
   for (const m of code.matchAll(/\bimport\s+['"]([^'"]+)['"]/g)) {
     specifiers.push(m[1]!);
+    runtimeSpecifiers.push(m[1]!);
   }
   // Dynamic import('...')
   for (const m of code.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
     specifiers.push(m[1]!);
+    runtimeSpecifiers.push(m[1]!);
   }
   // Property accesses (.foo) outside string literals
   const noStrings = code.replace(/(["'`])(?:\\[\s\S]|(?!\1)[^\\])*\1/g, '""');
   for (const m of noStrings.matchAll(/\.([A-Za-z_$][A-Za-z0-9_$]*)\b/g)) {
     propertyAccesses.push(m[1]!);
   }
-  return { specifiers, importedNames, propertyAccesses };
+  return { runtimeSpecifiers, specifiers, importedNames, propertyAccesses };
 }
 
 describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)', () => {
-  it('outputWitness.ts and pdfStructure.ts NEVER import detector, zoning, protection-policy, or exemption modules', () => {
+  it('outputWitness.ts, outputAudit.ts, and pdfStructure.ts NEVER transitively import detector, zoning, protection-policy, or exemption modules, and enforce output-only data boundaries', () => {
     const forbiddenModules = [
       'patterns',
       'spatial',
@@ -139,30 +145,49 @@ describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)',
       'visualRules',
     ];
 
+    // Full transitive RUNTIME import closure (BFS) from each witness entrypoint.
+    const collectTransitive = (startFile: string): string[] => {
+      const visited = new Set<string>();
+      const queue: string[] = [startFile];
+      const allSpecs: string[] = [];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        if (visited.has(cur)) continue;
+        visited.add(cur);
+        const { runtimeSpecifiers } = collectModuleDependencies(cur);
+        for (const spec of runtimeSpecifiers) {
+          allSpecs.push(`${basename(cur)} -> ${spec}`);
+          if (spec.startsWith('./') || spec.startsWith('../')) {
+            const next = resolve(cur, '..', spec);
+            if (!visited.has(next) && statSync(next, { throwIfNoEntry: false })?.isFile()) {
+              queue.push(next);
+            }
+          }
+        }
+      }
+      return allSpecs;
+    };
+
     for (const witnessFile of ['outputWitness.ts', 'outputAudit.ts', 'pdfStructure.ts']) {
       const fullPath = join(CORE_DIR, witnessFile);
-      const { specifiers } = collectModuleDependencies(fullPath);
+      const closure = collectTransitive(fullPath);
       const violations: string[] = [];
-      for (const spec of specifiers) {
-        const lower = spec.toLowerCase();
+      for (const edge of closure) {
+        const lower = edge.toLowerCase();
         for (const forbidden of forbiddenModules) {
           if (lower.includes(forbidden.toLowerCase())) {
-            violations.push(`${witnessFile} imports forbidden module "${spec}" (matched "${forbidden}")`);
+            violations.push(`${witnessFile} transitively imports forbidden module (${edge}, matched "${forbidden}")`);
           }
         }
       }
       expect(violations).toEqual([]);
     }
 
-    // Also verify transitive imports from tokenClass.ts and captions.ts stay strictly free of detectors/zoning/protect!
-    for (const sharedFile of ['tokenClass.ts', 'captions.ts']) {
-      const { specifiers } = collectModuleDependencies(join(CORE_DIR, sharedFile));
-      for (const spec of specifiers) {
-        for (const forbidden of ['patterns', 'spatial', 'labelRules', 'protect', 'propagate', 'ner', 'financialBrands', 'pageZones', 'visualRules']) {
-          expect(spec.toLowerCase(), `${sharedFile} imported ${spec}`).not.toContain(forbidden.toLowerCase());
-        }
-      }
-    }
+    // Strict data-boundary check: witness interfaces must NOT accept detector spans, redactedValues, or burner expectations!
+    const witnessSrc = stripTsComments(readFileSync(join(CORE_DIR, 'outputWitness.ts'), 'utf8'));
+    const auditSrc = stripTsComments(readFileSync(join(CORE_DIR, 'outputAudit.ts'), 'utf8'));
+    expect(witnessSrc).not.toMatch(/\bredactedValues\b|\bapprovedSpans\b|\bexpectedPreservedProtectedTokens\b/);
+    expect(auditSrc).not.toMatch(/\bapprovedSpans\b|\bRedactionSpan\b|\bexpectedPreservedProtectedTokens\b|\bvisibleInputProtectedTokens\b/);
   });
 
   it('assurance.ts takes ZERO coordinates and ZERO layout geometry (AST-enforced)', () => {

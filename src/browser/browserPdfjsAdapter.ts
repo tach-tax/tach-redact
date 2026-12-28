@@ -184,7 +184,8 @@ export class BrowserPdfJsAdapter implements PdfExtractorAdapter {
           }
         }
       } catch {
-        // Ignore operator list inspection errors after render.
+        // Fail closed if post-render image inspection throws, matching NodePdfJsAdapter.
+        imageDecodeFailed = true;
       }
 
       return {

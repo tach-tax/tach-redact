@@ -13,9 +13,9 @@ import {
   isPathInsideOrSameDir,
   isSameRealPathOrInode,
   OutputPathError,
+  PublishPartialError,
   resolveCanonicalPath,
   validateOutputDestination,
-  writeJsonOutput,
 } from './fsSafety.ts';
 import { createNodeAdapters, redactPdfFile, type ManagedNodeAdapters } from './index.ts';
 
@@ -435,8 +435,17 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     for (const job of jobs) {
       const publicInputFile = parsed.includeFilenames ? basename(job.inputPath) : job.fileId;
       const publicOutputFile = parsed.includeFilenames ? job.outputLabel : job.safeOutputLabel;
+      const layoutPath = layouts.get(job);
+      const mapWrittenFile = (wf: string): string => {
+        if (parsed.includeFilenames) return basename(wf);
+        if (wf === job.outputPath) return job.safeOutputLabel;
+        if (job.textOutPath !== undefined && wf === job.textOutPath) return job.safeTextLabel ?? 'output.txt';
+        if (layoutPath !== undefined && wf === layoutPath) return `${job.fileId}.layout.json`;
+        return 'output';
+      };
       try {
-        const { result, written, writtenFiles } = await redactPdfFile(
+        const wantsLayout = layoutPath !== undefined || parsed.textStdout;
+        const { result, written, writtenFiles, layoutBuilt } = await redactPdfFile(
           job.inputPath,
           job.outputPath,
           {
@@ -446,33 +455,31 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             verifyOutputPixels: parsed.verifyOutputPixels,
             force: parsed.force,
             ...(job.textOutPath !== undefined ? { textOutPath: job.textOutPath } : {}),
+            ...(wantsLayout
+              ? {
+                  layoutJson: {
+                    ...(layoutPath !== undefined ? { path: layoutPath } : {}),
+                    build: (audited) => buildAuditedLayout(audited, layoutOptions),
+                  },
+                }
+              : {}),
           },
           managed.adapters,
         );
         const assurance = result.report.assurance;
-        const publicWrittenFiles: string[] = writtenFiles.map((wf) => {
-          if (parsed.includeFilenames) return basename(wf);
-          if (wf === job.outputPath) return job.safeOutputLabel;
-          if (job.textOutPath !== undefined && wf === job.textOutPath) return job.safeTextLabel ?? 'output.txt';
-          return 'output';
-        });
+        const publicWrittenFiles = writtenFiles.map(mapWrittenFile);
 
-        const path = layouts.get(job);
-        if (path || parsed.textStdout) {
-          if (result.verdict === 'verified') {
-            const layout = await buildAuditedLayout(result.audited, layoutOptions);
-            if (path) {
-              writeJsonOutput(path, parsed.input, parsed.force, layout);
-              publicWrittenFiles.push(parsed.includeFilenames ? basename(path) : `${job.fileId}.layout.json`);
-            }
+        if (wantsLayout) {
+          if (result.verdict === 'verified' && layoutBuilt !== undefined) {
             if (parsed.textStdout) {
+              const layout = layoutBuilt as Awaited<ReturnType<typeof buildAuditedLayout>>;
               io.writeOut(layout.pages.map((page) => page.lines.map((line) => line.text).join('\n')).join('\n\n'));
             }
           } else {
             withheld = true;
             io.writeErr(
               `Audited output withheld for ${job.fileId}.` +
-                (path && existsSync(path) ? ' Existing layout was not updated.' : ''),
+                (layoutPath && existsSync(layoutPath) ? ' Existing layout was not updated.' : ''),
             );
           }
         }
@@ -509,14 +516,15 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           io.writeErr(err.message);
           return 2;
         }
-        if (jobs.length === 1) throw err;
+        const partialWritten = err instanceof PublishPartialError ? err.writtenFiles.map(mapWrittenFile) : [];
+        if (jobs.length === 1 && !(err instanceof PublishPartialError)) throw err;
         anyBlocked = true;
         summaries.push({
           fileId: job.fileId,
           inputFile: publicInputFile,
           outputFile: publicOutputFile,
-          written: false,
-          writtenFiles: [],
+          written: partialWritten.length > 0,
+          writtenFiles: partialWritten,
           nerLoaded: managed.modelLoaded,
           nerStatus,
           assuranceLevel: 'blocked',

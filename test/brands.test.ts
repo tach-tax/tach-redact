@@ -83,7 +83,8 @@ describe('Empirically verified financial brand allowlist & two-tier legal-entity
 
   it('skips partial NER PERSON hits on boutique firm segments like Jonathan Miller LLC & Baird Wealth Management', async () => {
     const paths = resolveModelPaths();
-    if (paths === null) return;
+    expect(paths, 'Real Mozilla NER model must be provisioned (no conditional skip)').not.toBeNull();
+    if (paths === null) throw new Error('missing NER model');
     const adapter = await NodeOnnxNerAdapter.load(paths.modelPath, paths.tokenizerPath);
     try {
       const tokenizer = new UnigramTokenizer(adapter.tokenizerJson, 256, 32);

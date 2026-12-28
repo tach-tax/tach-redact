@@ -5,7 +5,8 @@ import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
 import { NodePdfJsAdapter, redactPdfBufferNode } from '../src/cli/index.ts';
 import { NodeTesseractOcrAdapter } from '../src/cli/ocrAdapter.ts';
 import { computeAssurance } from '../src/core/assurance.ts';
-import { auditOutputPixels, runOutputAudit } from '../src/core/outputWitness.ts';
+import { reconcileOutputAudit } from '../src/core/ledger.ts';
+import { auditOutputPixels, inspectOutputDocument } from '../src/core/outputWitness.ts';
 import { asRasterBBox } from '../src/core/geometry.ts';
 import { buildInkMask, componentsStraddling, INK_LUMA_THRESHOLD } from '../src/core/inkMap.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
@@ -272,7 +273,8 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
     const aFont = await acctDoc.embedFont(StandardFonts.Helvetica);
     ap.drawText('Account Number: 8421-9034-7712', { x: 40, y: 700, size: 11, font: aFont });
     const acctBytes = new Uint8Array(await acctDoc.save({ useObjectStreams: false }));
-    const audit = await runOutputAudit(acctBytes, [], [], false, pdf, {
+    const acctInspect = await inspectOutputDocument(acctBytes, false, pdf);
+    const audit = reconcileOutputAudit(acctInspect, [], [], {
       visualBarsVerified: true,
       barStraddleClean: true,
       pixelVerificationRun: true,

@@ -15,20 +15,25 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
 import { runCli } from '../src/cli/cli.ts';
-import { OutputPathError, publishFileAtomic } from '../src/cli/fsSafety.ts';
+import { OutputPathError, PublishPartialError, publishFileAtomic } from '../src/cli/fsSafety.ts';
 import { createNodeAdapters, NodePdfJsAdapter, redactPdfBufferNode, redactPdfFile } from '../src/cli/index.ts';
 import { resolveModelPaths } from '../src/cli/onnxAdapter.ts';
 import { readPaddleAssets } from '../src/cli/paddleAssets.ts';
 import { burnAndRebuildPdf } from '../src/core/burn.ts';
 import { finalizeRedaction } from '../src/core/finalize.ts';
 import { detectFormTypes, detectPageFormInstances, evaluateFormMinimums } from '../src/core/forms.ts';
-import { collectBurnedTokenKeys, freezePreservationObligations, reconcileLedger } from '../src/core/ledger.ts';
-import { auditOutputPixels, runOutputAudit } from '../src/core/outputWitness.ts';
+import {
+  collectBurnedTokenKeys,
+  freezePreservationObligations,
+  reconcileLedger,
+  reconcileOutputAudit,
+} from '../src/core/ledger.ts';
+import { auditOutputPixels, inspectOutputDocument } from '../src/core/outputWitness.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { detectProtectedSpans } from '../src/core/protect.ts';
 import { classifyPageTokens } from '../src/core/tokenClass.ts';
 import { buildRedactWorkerResponse } from '../src/core/workerProtocol.ts';
-import type { PageData, PageToken, RedactionCategory, RedactionSpan, TokenClass } from '../src/core/types.ts';
+import type { OnnxNerAdapter, PageData, PageToken, RedactionCategory, RedactionSpan, TokenClass } from '../src/core/types.ts';
 import {
   createSyntheticMultiPage1099BPdf,
   createSyntheticThreeUpW2Pdf,
@@ -231,9 +236,10 @@ describe('2. Sabotage tests: broken/empty/burn-all/random detector must NEVER pr
           { redactEin: false, expectedPageCount: 1 },
         );
         surface.surface.dispose?.();
+        const docInsp = await inspectOutputDocument(burned.pdfBytes, false, pdf);
         const burnedKeys = collectBurnedTokenKeys(pages, spans, burned.visuallyOccludedProtectedTokens);
-        const ledger = reconcileLedger(obligations, burnedKeys);
-        const audit = await runOutputAudit(burned.pdfBytes, spans, burned.visibleInputProtectedTokens, false, pdf, {
+        const ledger = reconcileLedger(obligations, burnedKeys, docInsp.outPages);
+        const audit = reconcileOutputAudit(docInsp, spans, obligations.valueTokens, {
           redactedText: burned.redactedText,
           visualBarsVerified: burned.visualBarsVerified,
           barStraddleClean: burned.barStraddleClean,
@@ -241,7 +247,6 @@ describe('2. Sabotage tests: broken/empty/burn-all/random detector must NEVER pr
           ambiguousOutputTokenCount: witness.ambiguousOutputTokenCount,
           pixelVerificationRun: true,
           unverifiedPixelPages: witness.unverifiedPages,
-          expectedPreservedProtectedTokens: burned.expectedPreservedProtectedTokens,
           visuallyOccludedProtectedTokens: burned.visuallyOccludedProtectedTokens,
         });
         const formsByPage = detectPageFormInstances(pages);
@@ -277,10 +282,87 @@ describe('2. Sabotage tests: broken/empty/burn-all/random detector must NEVER pr
         );
         expect(res.verdict, `sabotage mode=${mode} MUST NEVER return verified`).not.toBe('verified');
       }
+
+      // Dead NER sabotage (all-zero logits AND all-NaN logits): MUST fail canary -> nerStatus='unavailable' -> withheld review!
+      const realTok = readFileSync(resolveModelPaths()!.tokenizerPath, 'utf8');
+      const divWithUnanchoredName = await PDFDocument.load(await buildBenign1099DivPdf());
+      const f = await divWithUnanchoredName.embedFont(StandardFonts.Helvetica);
+      divWithUnanchoredName.getPage(0).drawText('Jordan Rivera lives here', { x: 40, y: 200, size: 10, font: f });
+      const probeBytes = new Uint8Array(await divWithUnanchoredName.save());
+
+      for (const [label, fillVal] of [['all_zero', 0], ['all_nan', Number.NaN]] as const) {
+        const deadNer: OnnxNerAdapter = {
+          tokenizerJson: realTok,
+          async run(input) {
+            const logits = new Float32Array(input.seqLen * 5).fill(fillVal);
+            return { logits, seqLen: input.seqLen, numLabels: 5 };
+          },
+        };
+        const deadRes = await redactPdf(
+          probeBytes,
+          { pdf, canvas, ocr: managed.adapters.ocr!, ner: deadNer },
+          { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true },
+        );
+        expect(deadRes.verdict, `dead NER (${label}) MUST NEVER return verified`).not.toBe('verified');
+        expect(deadRes.withheld, `dead NER (${label}) MUST withhold output`).toBe(true);
+        expect(deadRes.report.nerStatus).toBe('unavailable');
+      }
     } finally {
       await managed.dispose();
     }
   }, 90_000);
+
+  it('deep-freezes preservation obligations and catches faint dropped tax values (gray 0.94) + duplicate output witness pages', async () => {
+    const managed = await createNodeAdapters({
+      enableNer: true,
+      ocrMode: 'auto',
+      ocrEngine: 'paddle',
+      variant: 'tiny',
+      verifyOutputPixels: true,
+    });
+    const canvas = await NodeCanvasAdapter.create();
+    try {
+      // 1. Deep-frozen obligations resist runtime mutation
+      const p = makeRowPage(['Box 1 Wages: $125,000.00']);
+      const obs = freezePreservationObligations([p], { redactEin: false });
+      expect(Object.isFrozen(obs)).toBe(true);
+      expect(Object.isFrozen(obs.valueTokens)).toBe(true);
+      expect(Object.isFrozen(obs.valueTokens[0])).toBe(true);
+      expect(Object.isFrozen(obs.frozenValueKeys)).toBe(true);
+      expect(Object.isFrozen(obs.classifiedByPage)).toBe(true);
+      expect(() => { (obs.valueTokens as PageToken[]).push(p.tokens[0]!); }).toThrow();
+
+      // 2. Faint $3,910.00 at gray 0.94 dropped by ink filter MUST NOT verify (Opus P0-4 / Astra P0-2)!
+      const faintDoc = await PDFDocument.load(await buildBenign1099DivPdf());
+      const fp = faintDoc.getPage(0);
+      const fFont = await faintDoc.embedFont(StandardFonts.Helvetica);
+      fp.drawText('Box 2a Capital gain: ', { x: 40, y: 240, size: 10, font: fFont, color: rgb(0, 0, 0) });
+      fp.drawText('$3,910.00', { x: 150, y: 240, size: 10, font: fFont, color: rgb(0.94, 0.94, 0.94) });
+      const faintRes = await redactPdf(new Uint8Array(await faintDoc.save()), managed.adapters, {
+        enableNer: true,
+        ocrMode: 'auto',
+        verifyOutputPixels: true,
+      });
+      expect(faintRes.verdict, 'Faint dropped $3,910.00 MUST NOT verify').not.toBe('verified');
+      expect(faintRes.report.assurance.reasons.some((r) => r.code === 'PROTECTED_TOKEN_DROPPED')).toBe(true);
+
+      // 3. Duplicate output-witness page indices [0, 0] MUST be flagged unverified (Astra P0-7)!
+      const surf = canvas.createSurface(200, 100);
+      const stubOcr = { async recognizePage() { return [{ text: 'Summary', x0: 10, y0: 10, x1: 80, y1: 25, confidence: 95 }]; } };
+      const dupRes = await auditOutputPixels(
+        [
+          { pageIndex: 0, surface: surf, pageWidth: 200, pageHeight: 100, scaleX: 1, scaleY: 1, dpi: 200 },
+          { pageIndex: 0, surface: surf, pageWidth: 200, pageHeight: 100, scaleX: 1, scaleY: 1, dpi: 200 },
+        ],
+        stubOcr,
+        { redactEin: false, expectedPageCount: 1 },
+      );
+      expect(dupRes.unverifiedPages).toContain(0);
+      surf.dispose?.();
+    } finally {
+      await managed.dispose();
+    }
+  }, 60_000);
 });
 
 describe('3. Geometry fuzz: moving lines/boxes on ambiguous pages -> ZERO verified', () => {
@@ -315,6 +397,26 @@ describe('3. Geometry fuzz: moving lines/boxes on ambiguous pages -> ZERO verifi
         if (ledger.ambiguousCount === 0) verifiedCount += 1;
         expect(ledger.ambiguousKept + ledger.ambiguousBurned).toBeGreaterThanOrEqual(1);
       }
+    }
+    // Verify non-numeric open-ended exemptions are closed (Astra P0-3) and Opus P0-1/P0-2 shape traps stay non-verified:
+    for (const [line, target, expected] of [
+      ['Employee ID 48213', '48213', 'ambiguous'],
+      ['Student ID 73914', '73914', 'ambiguous'],
+      ['Badge # 4821', '4821', 'ambiguous'],
+      ['PO Box 4821', '4821', 'ambiguous'],
+      ['Birthday 04/12/1988 $500.00', '04/12/1988', 'ambiguous'],
+      ['04/12/2015 $2,000.00', '04/12/2015', 'ambiguous'],
+      ['12 March 1995', '12', 'ambiguous'],
+      ['12 March 1995', '1995', 'ambiguous'],
+      ['Masked XXX-XX-XXXX', 'XXX-XX-XXXX', 'identifier'],
+      ['Masked ***-**-****', '***-**-****', 'identifier'],
+      ['Code AB_CD', 'AB_CD', 'ambiguous'],
+      ['Ref ACCT#NONE', 'ACCT#NONE', 'ambiguous'],
+    ] as const) {
+      const p = makeRowPage([line]);
+      const cls = classifyPageTokens(p, { redactEin: false });
+      const hit = cls.find((c) => c.text === target);
+      expect(hit?.tokenClass, `line="${line}" token="${target}"`).toBe(expected);
     }
     expect(verifiedCount).toBe(0);
   });
@@ -489,6 +591,73 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
         }
       }
 
+      // R14 + R1 adversarial counterexamples appended onto a COMPLETE verified benign W-2 / 1099-DIV
+      // positive-control background so each row fails specifically on its target invariant (not EXPECTED_IDENTIFIER_MISSING)!
+      const benignDivBase = await buildBenign1099DivPdf();
+      const benignW2Base = await createSyntheticW2Pdf();
+
+      const addLinesToBase = async (
+        baseBytes: Uint8Array,
+        extra: readonly { readonly text: string; readonly x: number; readonly y: number }[],
+      ): Promise<Uint8Array> => {
+        const doc = await PDFDocument.load(baseBytes);
+        const page = doc.getPage(0);
+        const font = await doc.embedFont(StandardFonts.Helvetica);
+        for (const item of extra) {
+          page.drawText(item.text, { x: item.x, y: 792 - item.y, size: 10, font, color: rgb(0, 0, 0) });
+        }
+        return new Uint8Array(await doc.save());
+      };
+
+      const fullBackgroundCases: readonly {
+        readonly name: string;
+        readonly base: Uint8Array;
+        readonly extra: readonly { readonly text: string; readonly x: number; readonly y: number }[];
+      }[] = [
+        { name: 'Opus_P0_1_employee_id', base: benignW2Base, extra: [{ text: 'Employee ID 48213', x: 40, y: 540 }] },
+        { name: 'Opus_P0_1_badge_hash', base: benignDivBase, extra: [{ text: 'Badge # 4821', x: 40, y: 540 }] },
+        { name: 'Opus_P0_1_standalone_po_box', base: benignDivBase, extra: [{ text: 'PO Box 4821', x: 40, y: 540 }] },
+        {
+          name: 'Opus_P0_1_employer_state_id_clock',
+          base: benignW2Base,
+          extra: [
+            { text: "Employer's state ID number CA 1234567", x: 40, y: 540 },
+            { text: 'Clock 7654321', x: 420, y: 540 },
+          ],
+        },
+        {
+          name: 'Opus_P0_2_dependent_birthday_credit',
+          base: benignDivBase,
+          extra: [
+            { text: 'Dependent Birthday Credit', x: 40, y: 520 },
+            { text: '04/12/2015   $2,000.00', x: 40, y: 540 },
+          ],
+        },
+        {
+          name: 'Opus_P0_2_birthday_textual_date',
+          base: benignDivBase,
+          extra: [
+            { text: 'Birthday', x: 40, y: 520 },
+            { text: '12 March 1995', x: 40, y: 540 },
+          ],
+        },
+      ];
+
+      for (const tc of fullBackgroundCases) {
+        const bytes = await addLinesToBase(tc.base, tc.extra);
+        const res = await redactPdf(bytes, managed.adapters, {
+          enableNer: true,
+          ocrMode: 'never',
+          verifyOutputPixels: true,
+        });
+        expect(res.verdict, `${tc.name} MUST NOT return verified`).not.toBe('verified');
+        expect(res.withheld, `${tc.name} MUST withhold export`).toBe(true);
+        expect(
+          res.report.assurance.reasons.some((r) => r.code !== 'EXPECTED_IDENTIFIER_MISSING'),
+          `${tc.name} must downgrade on its own ambiguity reason, not missing floor`,
+        ).toBe(true);
+      }
+
       // White-on-white invisible divider pixel equivalence: identical pixels -> identical verdict & ledger
       const plainBytes = await buildLinesPdf(counterexamples[0]!.lines, false);
       const whiteRuleBytes = await buildLinesPdf(counterexamples[0]!.lines, true);
@@ -585,9 +754,14 @@ describe('5. Sealed 3-way union & per-file atomic CLI publishing safety (~8 focu
     expect(existsSync(withheldPdf)).toBe(false);
     expect(existsSync(withheldTxt)).toBe(false);
 
-    // Verified run (real NER + OCR): publishes text first, PDF LAST as commit marker, reports exact files
+    // Verified run with --text-out AND --layout-json: layout built BEFORE publish; PDF published LAST as commit marker!
+    const verifiedLayout = join(dir, 'verified.layout.json');
     const ver = await redactPdfFile(inPdf, verifiedPdf, {
       textOutPath: verifiedTxt,
+      layoutJson: {
+        path: verifiedLayout,
+        build: async () => ({ ok: true }),
+      },
       enableNer: true,
       ocrMode: 'auto',
       ocrEngine: 'tesseract',
@@ -595,12 +769,38 @@ describe('5. Sealed 3-way union & per-file atomic CLI publishing safety (~8 focu
     });
     expect(ver.result.verdict).toBe('verified');
     expect(ver.written).toBe(true);
-    expect(ver.writtenFiles).toEqual([verifiedTxt, verifiedPdf]);
+    expect(ver.writtenFiles).toEqual([verifiedTxt, verifiedLayout, verifiedPdf]);
     expect(existsSync(verifiedPdf)).toBe(true);
     expect(existsSync(verifiedTxt)).toBe(true);
+    expect(existsSync(verifiedLayout)).toBe(true);
+
+    // If layout builder fails/times out, ZERO files (no text, no layout, no PDF!) are committed!
+    const failPdf = join(dir, 'fail.pdf');
+    const failTxt = join(dir, 'fail.txt');
+    const failLayout = join(dir, 'fail.layout.json');
+    await expect(
+      redactPdfFile(inPdf, failPdf, {
+        textOutPath: failTxt,
+        layoutJson: {
+          path: failLayout,
+          build: async () => { throw new Error('Layout provider timed out.'); },
+        },
+        enableNer: true,
+        ocrMode: 'auto',
+        ocrEngine: 'tesseract',
+        verifyOutputPixels: true,
+      }),
+    ).rejects.toThrow(/timed out/);
+    expect(existsSync(failPdf)).toBe(false);
+    expect(existsSync(failTxt)).toBe(false);
+    expect(existsSync(failLayout)).toBe(false);
+
+    // PublishPartialError preserves exact committed writtenFiles if PDF publish fails after companion text succeeds!
+    const partErr = new PublishPartialError(new Error('disk full'), [verifiedTxt]);
+    expect(partErr.writtenFiles).toEqual([verifiedTxt]);
   }, 60_000);
 
-  it('8. buildRedactWorkerResponse enforces sealed 3-way union identically to core & CLI', async () => {
+  it('8. buildRedactWorkerResponse enforces sealed 3-way union identically to core & CLI (zero previews on withheld outcomes)', async () => {
     const bytes = await createSyntheticW2Pdf();
     const revRes = await redactPdfBufferNode(bytes, { enableNer: false, ocrMode: 'never', verifyOutputPixels: false });
     expect(revRes.verdict).toBe('review');
@@ -611,7 +811,9 @@ describe('5. Sealed 3-way union & per-file atomic CLI publishing safety (~8 focu
     expect(wire.message).not.toHaveProperty('pdfBytes');
     expect(wire.message).not.toHaveProperty('previewPdfBytes');
     expect(wire.message).not.toHaveProperty('auditedText');
+    expect(wire.message).not.toHaveProperty('beforePreviewPngs');
     expect(wire.message).not.toHaveProperty('afterPreviewPngs');
+    expect(wire.transferables).toEqual([]);
 
     // CLI JSON report matches: written=false, writtenFiles=[], privacyUncertain=true, exit 3
     const dir = makeTempDir('fs-atomic-8-');

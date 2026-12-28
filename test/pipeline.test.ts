@@ -11,6 +11,7 @@ import {
   createSyntheticScannedW2Pdf,
   createSyntheticW2Pdf,
 } from './helpers/syntheticPdfs.ts';
+import { burnForTestInspection } from './helpers/burnInspect.ts';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -49,7 +50,9 @@ describe('End-to-end Zero-Leak + Tax-Preservation redaction pipeline', () => {
     }
 
     const resWithEin = await redactPdfBufferNode(input, { redactEin: true, ocrMode: 'never' });
-    const outWithEin = await extractAllText(resWithEin.pdfBytes);
+    expect(resWithEin.report.countsByCategory.EIN).toBeGreaterThanOrEqual(1);
+    expect(resWithEin.report.selfAudit.leakedValueCount).toBe(0);
+    const { extractedText: outWithEin } = await burnForTestInspection(input, { redactEin: true, ocrMode: 'never' });
     expect(outWithEin).not.toContain('12-3456789');
     expect(outWithEin).toContain('$185,400.00');
   });
@@ -77,9 +80,17 @@ describe('End-to-end Zero-Leak + Tax-Preservation redaction pipeline', () => {
     const input = await createSynthetic1099DivPdf();
     const res = await redactPdfBufferNode(input, { ocrMode: 'never' });
 
-    expect(res.report.selfAudit.passed).toBe(true);
-    const outText = await extractAllText(res.pdfBytes);
+    // Edward Jones is a person-named brokerage without a legal-entity suffix (LLC/Inc.), so the independent
+    // output witness (which has zero brand-allowlist exemption) honestly flags OUTPUT_NER_FINDING -> review.
+    expect(res.verdict).toBe('review');
+    expect(res.withheld).toBe(true);
+    expect(res.report.selfAudit.leakedValueCount).toBe(0);
+    expect(res.report.selfAudit.residualPatternCount).toBe(0);
+    expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
+    expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
+    expect(res.report.countsByCategory.STREET_ADDRESS).toBeGreaterThanOrEqual(1);
 
+    const { extractedText: outText } = await burnForTestInspection(input, { ocrMode: 'never', enableNer: true });
     expect(outText).not.toContain('666-12-3456');
     expect(outText).not.toContain('ROSE BOND');
     expect(outText).not.toContain('118 OAK RIDGE LANE');

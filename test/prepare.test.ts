@@ -12,13 +12,12 @@ import {
 import * as pipeline from '../src/core/pipeline.ts';
 import { createSyntheticW2Pdf } from './helpers/syntheticPdfs.ts';
 
+import { createCanaryPassMockNer } from './helpers/mockNer.ts';
+
 const adapters: PipelineAdapters = {
   pdf: new cli.NodePdfJsAdapter(),
   canvas: await cli.NodeCanvasAdapter.create(),
-  ner: {
-    tokenizerJson: JSON.stringify({ model: { vocab: [] } }),
-    async run({ seqLen }) { return { seqLen, numLabels: 1, logits: new Float32Array(seqLen) }; },
-  },
+  ner: createCanaryPassMockNer(),
   ocr: { recognizePage: async () => [{ text: 'Summary', confidence: 99, x0: 10, y0: 10, x1: 80, y1: 30 }] },
 };
 

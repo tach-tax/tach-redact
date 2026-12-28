@@ -76,7 +76,6 @@ export interface PrivacyUncertainReviewWorkerResponse {
   readonly jobId: string;
   readonly reasons: readonly AssuranceReason[];
   readonly report: RedactionReport;
-  readonly beforePreviewPngs: readonly ArrayBuffer[];
 }
 
 export interface FidelityReviewWorkerResponse {
@@ -97,7 +96,6 @@ export interface BlockedWorkerResponse {
   readonly jobId: string;
   readonly reasons: readonly AssuranceReason[];
   readonly report: RedactionReport;
-  readonly beforePreviewPngs: readonly ArrayBuffer[];
 }
 
 export type RedactWorkerOutcomeResponse =
@@ -153,9 +151,8 @@ export function buildRedactWorkerResponse(
       jobId,
       reasons: result.reasons,
       report: result.report,
-      beforePreviewPngs: previews.beforePreviewPngs,
     };
-    return { message, transferables: [...previews.beforePreviewPngs] };
+    return { message, transferables: [] };
   }
 
   if (result.verdict === 'review') {
@@ -167,9 +164,8 @@ export function buildRedactWorkerResponse(
         jobId,
         reasons: result.reasons,
         report: result.report,
-        beforePreviewPngs: previews.beforePreviewPngs,
       };
-      return { message, transferables: [...previews.beforePreviewPngs] };
+      return { message, transferables: [] };
     }
     const previewPdfBytes = toOwnedArrayBuffer(result.previewPdf);
     const afterPreviewPngs = previews.afterPreviewPngs ?? [];

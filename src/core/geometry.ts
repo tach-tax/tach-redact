@@ -163,8 +163,8 @@ export function normalizeBBox(b: BBox, pageW: number, pageH: number): BBox {
   const y1 = Math.max(y0, Math.min(hDiv, b.y + b.h));
   let nx = round4(x0 / wDiv);
   let ny = round4(y0 / hDiv);
-  let nw = round4((x1 - x0) / wDiv);
-  let nh = round4((y1 - y0) / hDiv);
+  let nw = round4(Math.min(1 - nx, (x1 - x0) / wDiv));
+  let nh = round4(Math.min(1 - ny, (y1 - y0) / hDiv));
   if (x1 > x0 && nw === 0) {
     nw = 0.0001;
     nx = Math.min(nx, 0.9999);
@@ -173,6 +173,8 @@ export function normalizeBBox(b: BBox, pageW: number, pageH: number): BBox {
     nh = 0.0001;
     ny = Math.min(ny, 0.9999);
   }
+  if (nx + nw > 1) nw = round4(Math.max(0, 1 - nx));
+  if (ny + nh > 1) nh = round4(Math.max(0, 1 - ny));
   return { x: nx, y: ny, w: nw, h: nh };
 }
 

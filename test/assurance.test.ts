@@ -14,7 +14,8 @@ import {
   type AssuranceInput,
 } from '../src/core/assurance.ts';
 import { evaluateFormMinimums } from '../src/core/forms.ts';
-import { fuzzyMatchesRedactedValue, runOutputAudit } from '../src/core/outputWitness.ts';
+import { findFuzzyPixelLeaks, reconcileOutputAudit } from '../src/core/ledger.ts';
+import { inspectOutputDocument } from '../src/core/outputWitness.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import type { RedactionCategory, SelfAuditResult } from '../src/core/types.ts';
 
@@ -170,12 +171,17 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     ).toMatchObject({ level: 'review', reasons: [expect.objectContaining({ code: 'XFA_UNSUPPORTED' })] });
   });
 
-  it('P0-3 fuzzyMatchesRedactedValue flags 000-00-1Z34 against 000-00-1234 and never flags $185,400.00 or bar labels', () => {
-    expect(fuzzyMatchesRedactedValue('000-00-1Z34', ['000-00-1234'])).toBe(true);
-    expect(fuzzyMatchesRedactedValue('000-00-1235', ['000-00-1234'])).toBe(true);
-    expect(fuzzyMatchesRedactedValue('$185,400.00', ['000-00-1234'])).toBe(false);
-    expect(fuzzyMatchesRedactedValue('[SSN]', ['000-00-1234'])).toBe(false);
-    expect(fuzzyMatchesRedactedValue('[REDACTED:SSN]', ['000-00-1234'])).toBe(false);
+  it('P0-3 findFuzzyPixelLeaks flags 000-00-1Z34 against 000-00-1234 and never flags $185,400.00 or bar labels', () => {
+    const check = (tok: string): boolean =>
+      findFuzzyPixelLeaks(
+        new Map([[0, [{ str: tok, x: 10, y: 10, w: 60, h: 12, fontSize: 10, page: 0, tokenIndex: 0 }]]]),
+        [{ id: 's0', page: 0, category: 'SSN', bbox: { x: 10, y: 10, w: 60, h: 12 }, confidence: 0.99, source: 'pattern', tokenIndices: [], value: '000-00-1234' }],
+      ).findings.length > 0;
+    expect(check('000-00-1Z34')).toBe(true);
+    expect(check('000-00-1235')).toBe(true);
+    expect(check('$185,400.00')).toBe(false);
+    expect(check('[SSN]')).toBe(false);
+    expect(check('[REDACTED:SSN]')).toBe(false);
   });
 
   it('P1-8 buildSafeOutputFilename defaults to neutral redacted-N.pdf and strips redacted PII tokens when preserveName is set', () => {
@@ -298,10 +304,11 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     const rawLatin1 = Buffer.from(bytes).toString('latin1');
     expect(rawLatin1).not.toContain('000-00-8877');
 
-    // Confirm runSelfAudit DOES decode the Flate + hex stream and flags leakedBytesCount >= 1!
+    // Confirm inspectOutputDocument + reconcileOutputAudit decodes Flate + hex stream and flags leakedBytesCount >= 1!
     const pdf = new NodePdfJsAdapter();
-    const audit = await runOutputAudit(
-      bytes,
+    const insp = await inspectOutputDocument(bytes, false, pdf);
+    const audit = reconcileOutputAudit(
+      insp,
       [
         {
           id: 'pat_0',
@@ -315,8 +322,6 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
         },
       ],
       [],
-      false,
-      pdf,
       { visualBarsVerified: true, barStraddleClean: true, pixelVerificationRun: true },
     );
     expect(audit.passed).toBe(false);

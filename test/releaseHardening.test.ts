@@ -29,7 +29,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli/cli.ts';
 import { NodeCanvasAdapter, NodePdfJsAdapter, createNodeAdapters, redactPdfBufferNode, redactPdfFile } from '../src/cli/index.ts';
 import { NodeTesseractOcrAdapter } from '../src/cli/ocrAdapter.ts';
-import { auditOutputPixels, runOutputAudit } from '../src/core/outputWitness.ts';
+import { findFuzzyPixelLeaks, reconcileOutputAudit } from '../src/core/ledger.ts';
+import { auditOutputPixels, inspectOutputDocument } from '../src/core/outputWitness.ts';
 import { isOpaqueRedactionBar } from '../src/core/burn.ts';
 import { asRasterBBox } from '../src/core/geometry.ts';
 import { detectBarcodeRegions, findUnexplainedGlyphClusters, buildInkMask, INK_LUMA_THRESHOLD } from '../src/core/inkMap.ts';
@@ -889,7 +890,9 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const burnedOk = await burnForTestInspection(okBytes, { enableNer: false, ocrMode: 'never' });
     expect(burnedOk.redactedText).not.toContain('17 April 1986');
     expect(burnedOk.redactedText).toContain('2025-04-17');
-    expect(resOk.report.selfAudit.residualSuspiciousCount).toBe(0);
+    // Page contains a birth cue ("Birth:"), so v0.4.0 conservatively keeps the date on that page
+    // unburned AND flags review rather than granting verified.
+    expect(resOk.report.assurance.level).toBe('review');
 
     // 2. Standalone grouped digits ("1234 5678 9012") and unanchored birth-era date ("17 April 1986") trigger review & verdict !== pass
     const docSusp = await PDFDocument.create();
@@ -1189,12 +1192,11 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const pg2 = doc2.addPage([612, 792]);
     pg2.drawText('Page 2 text only', { x: 40, y: 700, size: 11, font: f2 });
     const out2Bytes = new Uint8Array(await doc2.save());
-    const audit2 = await runOutputAudit(
-      out2Bytes,
+    const insp2 = await inspectOutputDocument(out2Bytes, false, new NodePdfJsAdapter());
+    const audit2 = reconcileOutputAudit(
+      insp2,
       [],
       [{ str: '$1,250.00', x: 40, y: 80, w: 50, h: 12, fontSize: 11, page: 1, tokenIndex: 0 }],
-      false,
-      new NodePdfJsAdapter(),
       { visualBarsVerified: true, barStraddleClean: true, pixelVerificationRun: true },
     );
     expect(audit2.protectedTokensPreserved).toBe(0);
@@ -1599,13 +1601,12 @@ describe('Release hardening regressions (v0.3.0)', () => {
       await managedNer.dispose();
     }
 
-    // 3. Visually occluded protected token count MUST fail runSelfAudit passed verdict
-    const occludedAudit = await runOutputAudit(
-      srcBytes,
+    // 3. Visually occluded protected token count MUST fail reconcileOutputAudit passed verdict
+    const srcInsp = await inspectOutputDocument(srcBytes, false, pdf);
+    const occludedAudit = reconcileOutputAudit(
+      srcInsp,
       [],
       [{ str: '$1,250.00', x: 105, y: 123, w: 45, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
-      false,
-      pdf,
       {
         visualBarsVerified: true,
         barStraddleClean: true,
@@ -2147,9 +2148,13 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const contRes = await auditOutputPixels(
       [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 120, scaleX: 1, scaleY: 1, dpi: 200, verifiedBars: (barMap.get(0) ?? []).map(asRasterBBox) }],
       protrudingOcr,
-      { redactEin: false, redactedValues: ['ExampleName'] },
+      { redactEin: false },
     );
-    expect(contRes.findings.some((f) => f.value === 'ExampleName')).toBe(true);
+    const fuzzyRes = findFuzzyPixelLeaks(contRes.outputTokensByPage, [
+      { id: 's0', page: 0, category: 'NAME', bbox: { x: 75, y: 20, w: 60, h: 16 }, confidence: 0.9, source: 'spatial', tokenIndices: [], value: 'ExampleName' },
+    ]);
+    expect(fuzzyRes.findings.some((f) => f.value === 'ExampleName')).toBe(true);
+    expect(fuzzyRes.findings.some((f) => f.value === 'Piss)')).toBe(false);
     expect(contRes.findings.some((f) => f.value === 'Piss)')).toBe(false);
   }, 60_000);
 

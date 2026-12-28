@@ -224,17 +224,14 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
   postProgress(jobId, 'burn', 'Burned redacted pages cleanly...');
   postProgress(jobId, 'audit', `Completed independent output audit (${result.verdict}).`);
 
-  const beforePreviewPngs: ArrayBuffer[] = [];
-  const afterPreviewPngs: ArrayBuffer[] = [];
-
-  if (result.report.pageCount > 0) {
-    beforePreviewPngs.push(await renderSinglePreview(sourceBytes, 0));
-  }
-
-  // Sealed release boundary: only `verified` and fidelity-only `review` (`privacyUncertain: false`)
-  // produce after-previews or retain output bytes in worker memory.
+  // Sealed release boundary: ONLY `verified` and fidelity-only `review` (`privacyUncertain: false`)
+  // produce any previews or retain job bytes in worker memory. `blocked` and `privacyUncertain: true`
+  // return reasons + report ONLY (zero PDF bytes, zero text, zero preview PNGs).
   const canPreviewOutput =
     result.verdict === 'verified' || (result.verdict === 'review' && !result.privacyUncertain);
+
+  const beforePreviewPngs: ArrayBuffer[] = [];
+  const afterPreviewPngs: ArrayBuffer[] = [];
 
   if (canPreviewOutput) {
     const outBytes = result.verdict === 'verified' ? result.pdf : result.previewPdf;
@@ -245,13 +242,11 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
     });
     if (result.report.pageCount > 0) {
       postProgress(jobId, 'preview', 'Rendering page 1 preview...');
+      beforePreviewPngs.push(await renderSinglePreview(sourceBytes, 0));
       afterPreviewPngs.push(await renderSinglePreview(outBytes, 0));
     }
   } else {
-    storedJobs.set(jobId, {
-      sourceBytes,
-      pageCount: result.report.pageCount,
-    });
+    storedJobs.delete(jobId);
   }
 
   const { message, transferables } = buildRedactWorkerResponse(jobId, result, {

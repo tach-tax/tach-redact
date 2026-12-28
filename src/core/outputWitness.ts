@@ -2,7 +2,6 @@ import {
   hasLegalEntitySuffixSimple,
   isRedactedMarker,
   isTaxFormBoilerplate,
-  normalizeTextDashesAndMasks,
 } from './captions.ts';
 import { bboxFromToken, groupTokensIntoLines, maskCoverage, type RasterBBox } from './geometry.ts';
 import { pixelImage, validOrientation, type OcrEngine, type OcrResult } from './ocrEngine.ts';
@@ -20,12 +19,14 @@ import type {
   RedactionCategory,
   RedactionSpan,
 } from './types.ts';
-export { runOutputAudit, type OutputAuditOptions } from './outputAudit.ts';
+export { inspectOutputDocument, type OutputDocumentInspection } from './outputAudit.ts';
 
 /**
  * Independent output-pixel witness.
- * Receives ONLY final output rasterized surfaces / verified bar positions.
- * STRICT BOUNDARY: MUST NOT import detector, zoning, protection-policy, or exemption modules.
+ * STRICT DATA & MODULE BOUNDARY:
+ *  - Receives ONLY final output rasterized surfaces, verified bar positions, and output-only config.
+ *  - NEVER receives detector spans, redacted values, input protected lists, or burner expectations.
+ *  - MUST NOT import detector, zoning, protection-policy, or exemption modules.
  */
 
 export interface WitnessPageSurface {
@@ -42,7 +43,6 @@ export interface WitnessPageSurface {
 export interface OutputPixelAuditOptions {
   readonly redactEin: boolean;
   readonly expectedPageCount?: number;
-  readonly redactedValues?: readonly string[];
   readonly ner?: {
     readonly adapter: OnnxNerAdapter;
     readonly tokenizer: UnigramTokenizer;
@@ -52,6 +52,7 @@ export interface OutputPixelAuditOptions {
 export interface OutputPixelVerificationResult {
   readonly findings: readonly RedactionSpan[];
   readonly nerFindings: readonly RedactionSpan[];
+  readonly outputTokensByPage: ReadonlyMap<number, readonly PageToken[]>;
   readonly ambiguousOutputTokenCount: number;
   readonly issues: readonly string[];
   readonly unverifiedPages: readonly number[];
@@ -59,94 +60,12 @@ export interface OutputPixelVerificationResult {
   readonly inspectedPages: readonly number[];
 }
 
-const BARE_ZIP_OR_SHORT_NUM_RE = /^\d{4,5}(?:-\d{4})?$/;
-const CURRENCY_OR_NUMERIC_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$/;
-
-function digitsOnly(s: string): string {
-  return s.replace(/\D/g, '');
-}
-
-/** Standard Levenshtein edit distance with early exit when > maxDist. */
-export function boundedLevenshtein(a: string, b: string, maxDist = 1): number {
-  if (a === b) return 0;
-  const la = a.length;
-  const lb = b.length;
-  if (Math.abs(la - lb) > maxDist) return maxDist + 1;
-  if (la === 0) return lb;
-  if (lb === 0) return la;
-
-  let prev = new Int32Array(lb + 1);
-  let cur = new Int32Array(lb + 1);
-  for (let j = 0; j <= lb; j += 1) prev[j] = j;
-
-  for (let i = 1; i <= la; i += 1) {
-    cur[0] = i;
-    let rowMin = cur[0]!;
-    const ca = a.charCodeAt(i - 1);
-    for (let j = 1; j <= lb; j += 1) {
-      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
-      const val = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + cost);
-      cur[j] = val;
-      if (val < rowMin) rowMin = val;
-    }
-    if (rowMin > maxDist) return maxDist + 1;
-    const tmp = prev;
-    prev = cur;
-    cur = tmp;
-  }
-  return prev[lb]!;
-}
-
-/**
- * Fuzzy matcher for output-pixel closure: flags OCR tokens of >= 5 chars within edit distance <= 1
- * of a known redacted value, never flagging currency amounts or redaction placeholders.
- */
-export function fuzzyMatchesRedactedValue(
-  ocrToken: string,
-  redactedValues: readonly string[],
-): boolean {
-  const cleaned = normalizeTextDashesAndMasks(ocrToken.trim()).replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
-  if (cleaned.length < 5) return false;
-  if (isRedactedMarker(cleaned)) return false;
-  if (CURRENCY_OR_NUMERIC_RE.test(cleaned)) return false;
-  if (BARE_ZIP_OR_SHORT_NUM_RE.test(cleaned)) return false;
-
-  const tokLower = cleaned.toLowerCase();
-  const tokDigits = digitsOnly(cleaned);
-
-  for (const raw of redactedValues) {
-    const normRaw = normalizeTextDashesAndMasks(raw.trim());
-    if (normRaw.length < 5) continue;
-    const rawLower = normRaw.toLowerCase();
-
-    if (boundedLevenshtein(tokLower, rawLower, 1) <= 1) return true;
-
-    if (tokDigits.length >= 7 && digitsOnly(normRaw).length === 9) {
-      const compactTok = tokLower.replace(/[-.\s]/g, '');
-      const compactRaw = rawLower.replace(/[-.\s]/g, '');
-      if (compactTok.length >= 8 && boundedLevenshtein(compactTok, compactRaw, 1) <= 1) {
-        return true;
-      }
-    }
-
-    if (isTaxFormBoilerplate(cleaned)) continue;
-    const words = rawLower.split(/\s+/).filter((w) => w.length >= 5 && !CURRENCY_OR_NUMERIC_RE.test(w));
-    for (const w of words) {
-      if (/^(?:street|avenue|boulevard|drive|terrace|court|place|circle|parkway|highway|suite|floor|north|south|east|west)$/.test(w)) {
-        continue;
-      }
-      if (boundedLevenshtein(tokLower, w, 1) <= 1) return true;
-    }
-  }
-  return false;
-}
-
-function titleCaseLinePreserveLength(line: string): string {
+function titleCaseAllCapsLinePreserveLength(line: string): string {
   let letters = 0;
   let upper = 0;
   for (const ch of line) {
     if (/\p{Lu}/u.test(ch)) { letters += 1; upper += 1; }
-    else if (/\p{Ll}/u.test(ch)) { letters += 1; }
+    else if (/\p{Ll}/u.test(ch)) letters += 1;
   }
   if (letters < 4 || upper / letters < 0.85) return line;
   return line.replace(/\p{L}+/gu, (word) => {
@@ -157,16 +76,12 @@ function titleCaseLinePreserveLength(line: string): string {
   });
 }
 
-/** Independent ONNX NER runner over output OCR lines — zero imports from `ner.ts`, `spatial.ts`, or `protect.ts`. */
 async function runIndependentOutputNer(
   page: PageData,
   adapter: OnnxNerAdapter,
   tokenizer: UnigramTokenizer,
 ): Promise<RedactionSpan[]> {
   const lines = groupTokensIntoLines(page.tokens);
-  const out: RedactionSpan[] = [];
-  let counter = 0;
-
   const chunks: { readonly text: string; readonly ranges: readonly TextRange[] }[] = [];
   let text = '';
   let ranges: TextRange[] = [];
@@ -178,24 +93,29 @@ async function runIndependentOutputNer(
   };
 
   for (const line of lines) {
-    const visibleToks = line.tokens.filter((t) => !isRedactedMarker(t.str));
-    if (visibleToks.length === 0) continue;
+    const nonDollar = line.tokens.filter((t) => !/^\(?[-+]?\$\d/.test(t.str) && !isRedactedMarker(t.str));
+    if (nonDollar.length === 0) continue;
+    const rawLine = nonDollar.map((t) => t.str).join(' ');
+    if (hasLegalEntitySuffixSimple(rawLine) || isTaxFormBoilerplate(rawLine)) continue;
     if (text.length > 500) flush();
     if (text.length > 0) text += '\n';
     const base = text.length;
-    let rowStr = '';
-    for (let i = 0; i < visibleToks.length; i += 1) {
-      const tok = visibleToks[i]!;
-      if (i > 0) rowStr += ' ';
-      const start = base + rowStr.length;
-      rowStr += tok.str;
-      ranges.push({ tokenIndex: tok.tokenIndex, start, end: base + rowStr.length });
+    let built = '';
+    for (let i = 0; i < nonDollar.length; i += 1) {
+      const tok = nonDollar[i]!;
+      if (i > 0) built += ' ';
+      const start = base + built.length;
+      built += tok.str;
+      ranges.push({ tokenIndex: tok.tokenIndex, start, end: base + built.length });
     }
-    text += titleCaseLinePreserveLength(rowStr);
+    text += titleCaseAllCapsLinePreserveLength(built);
   }
   flush();
 
+  const out: RedactionSpan[] = [];
   const seen = new Set<string>();
+  let counter = 0;
+
   for (const chunk of chunks) {
     for (const win of tokenizer.encodeWindows(chunk.text)) {
       const res = await adapter.run({
@@ -203,6 +123,11 @@ async function runIndependentOutputNer(
         attentionMask: win.attentionMask,
         seqLen: win.seqLen,
       });
+      for (let i = 0; i < res.logits.length; i += 1) {
+        if (!Number.isFinite(res.logits[i])) {
+          throw new Error('Non-finite ONNX NER logit encountered in output witness.');
+        }
+      }
 
       let activeCat: 'NAME' | 'STREET_ADDRESS' | null = null;
       let activeStart = -1;
@@ -298,12 +223,12 @@ async function runIndependentOutputNer(
 }
 
 /**
- * Independent output-pixel audit:
+ * Independent output-pixel witness:
  *  - Runs sparse OCR on every burned page surface
- *  - Enforces exact 0..N-1 page coverage and propagates OCR `ambiguousFields`
+ *  - Enforces exact unique integer `0..N-1` page coverage (rejecting missing, duplicate, or out-of-range indices)
+ *  - Propagates OCR `ambiguousFields`
  *  - Runs the pure same-row classifier (`classifyPageTokens`) with ZERO detector exemptions
  *  - Runs independent ONNX NER on output OCR text when available
- *  - Checks fuzzy edit-distance <= 1 leaks against redacted values
  */
 export async function auditOutputPixels(
   pages: Iterable<WitnessPageSurface> | AsyncIterable<WitnessPageSurface>,
@@ -312,16 +237,13 @@ export async function auditOutputPixels(
 ): Promise<OutputPixelVerificationResult> {
   const findings: RedactionSpan[] = [];
   const nerFindings: RedactionSpan[] = [];
+  const outputTokensByPage = new Map<number, readonly PageToken[]>();
   const issues: string[] = [];
   const unverifiedPages: number[] = [];
   const ambiguousOcrPages: number[] = [];
   const inspectedPages: number[] = [];
   let ambiguousOutputTokenCount = 0;
   let counter = 0;
-
-  const redactedValues = (options.redactedValues ?? [])
-    .map((v) => v.trim())
-    .filter((v) => v.length >= 5);
 
   const engine = asOcrEngine(ocrAdapter);
   const VERIFY_TARGET_DPI = 200;
@@ -362,6 +284,7 @@ export async function auditOutputPixels(
       if (pageBars && !/[0-9:@/-]/.test(token.str) && maskCoverage(token, pageBars) >= 1 - 1e-9) continue;
       tokens.push(token);
     }
+    outputTokensByPage.set(bp.pageIndex, tokens);
 
     if (tokens.length === 0) {
       if (bp.surface.sampleInkRatio(0, 0, bp.surface.width, bp.surface.height) >= 0.001) {
@@ -418,19 +341,6 @@ export async function auditOutputPixels(
       }
     }
 
-    if (redactedValues.length > 0) {
-      for (const tok of tokens) {
-        if (fuzzyMatchesRedactedValue(tok.str, redactedValues)) {
-          pushFinding(
-            'SSN',
-            tok,
-            `Output pixel witness detected fuzzy match to a redacted value on page ${bp.pageIndex + 1}.`,
-            0.9,
-          );
-        }
-      }
-    }
-
     if (options.ner !== undefined) {
       const spans = await runIndependentOutputNer(ocrPage, options.ner.adapter, options.ner.tokenizer);
       for (const ns of spans) {
@@ -440,19 +350,27 @@ export async function auditOutputPixels(
     }
   }
 
+  // Exact unique integer 0..N-1 page coverage enforcement (missing, duplicate, non-integer, or out-of-range -> unverified!)
+  const seenCounts = new Map<number, number>();
+  for (const p of inspectedPages) {
+    if (!Number.isInteger(p) || p < 0 || (options.expectedPageCount !== undefined && p >= options.expectedPageCount)) {
+      unverifiedPages.push(Number.isInteger(p) ? p : 0);
+      issues.push(`Output pixel verification received invalid/out-of-range page index ${String(p)}.`);
+      continue;
+    }
+    seenCounts.set(p, (seenCounts.get(p) ?? 0) + 1);
+  }
+  for (const [p, count] of seenCounts) {
+    if (count > 1) {
+      unverifiedPages.push(p);
+      issues.push(`Output pixel verification inspected duplicate page ${p + 1} (${count} times).`);
+    }
+  }
   if (options.expectedPageCount !== undefined) {
-    const seenSet = new Set(inspectedPages);
-    const hasDup = seenSet.size !== inspectedPages.length;
     for (let p = 0; p < options.expectedPageCount; p += 1) {
-      if (!seenSet.has(p) && !unverifiedPages.includes(p)) {
+      if (!seenCounts.has(p)) {
         unverifiedPages.push(p);
         issues.push(`Output pixel verification did not inspect page ${p + 1}.`);
-      }
-    }
-    if (hasDup || seenSet.size > options.expectedPageCount) {
-      issues.push('Output pixel verification page coverage did not match expected page count.');
-      for (const p of seenSet) {
-        if (p < 0 || p >= options.expectedPageCount) unverifiedPages.push(p);
       }
     }
   }
@@ -460,6 +378,7 @@ export async function auditOutputPixels(
   return {
     findings,
     nerFindings,
+    outputTokensByPage,
     ambiguousOutputTokenCount,
     issues,
     unverifiedPages: [...new Set(unverifiedPages)].sort((a, b) => a - b),

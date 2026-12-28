@@ -4,10 +4,16 @@ import { burnAndRebuildPdf, isOpaqueRedactionBar, type BurnOutput } from './burn
 import { finalizeRedaction } from './finalize.ts';
 import { detectFormTypes, detectPageFormInstances, evaluateFormMinimums } from './forms.ts';
 import { asRasterBBox, bboxIou, normalizeBBox, rotateBBoxToUpright, rotateRasterBox } from './geometry.ts';
-import { collectBurnedTokenKeys, freezePreservationObligations, reconcileLedger } from './ledger.ts';
-import { detectNerSpans } from './ner.ts';
+import {
+  collectBurnedTokenKeys,
+  findFuzzyPixelLeaks,
+  freezePreservationObligations,
+  reconcileLedger,
+  reconcileOutputAudit,
+} from './ledger.ts';
+import { detectNerSpans, verifyNerAdapterCanary } from './ner.ts';
 import { enrichPagesWithOcr } from './ocr.ts';
-import { auditOutputPixels, runOutputAudit, type WitnessPageSurface } from './outputWitness.ts';
+import { auditOutputPixels, inspectOutputDocument, type WitnessPageSurface } from './outputWitness.ts';
 import { detectPatternSpans } from './patterns.ts';
 import {
   detectRepeatedHeaderFooterSpans,
@@ -158,13 +164,15 @@ async function verifyCandidate(
     }
   }
 
-  const redactedValues = spans.map((s) => s.value?.trim() ?? '').filter((v) => v.length >= 5);
+  // Output witness receives ONLY final output raster surfaces + verified bar positions (zero detector spans/values!).
   const closure = await auditOutputPixels(encodedPages(), ocr, {
     redactEin,
     expectedPageCount: pages.length,
-    redactedValues,
     ...(outputNer !== undefined ? { ner: outputNer } : {}),
   });
+
+  // Reconciliation compares witness output tokens against detector-redacted values OUTSIDE the witness.
+  const fuzzy = findFuzzyPixelLeaks(closure.outputTokensByPage, spans);
 
   const toUprightFinding = (finding: RedactionSpan): RedactionSpan => {
     const page = candidate.survivingPages[finding.page]!;
@@ -176,8 +184,9 @@ async function verifyCandidate(
 
   return {
     ...closure,
-    findings: closure.findings.map(toUprightFinding),
+    findings: [...closure.findings, ...fuzzy.findings].map(toUprightFinding),
     nerFindings: closure.nerFindings.map(toUprightFinding),
+    issues: [...closure.issues, ...fuzzy.issues],
     barsVerified,
   };
 }
@@ -259,12 +268,17 @@ export async function redactPdf(
   let outputNer: { readonly adapter: OnnxNerAdapter; readonly tokenizer: UnigramTokenizer } | undefined;
   if (enableNer && adapters.ner !== undefined) {
     const tokenizer = new UnigramTokenizer(adapters.ner.tokenizerJson, 256, 32);
-    nerUsed = true;
-    outputNer = { adapter: adapters.ner, tokenizer };
-    for (const page of pages) {
-      const issuerTokens = issuerTokensByPage.get(page.pageIndex);
-      const nerSpans = await detectNerSpans(page, adapters.ner, tokenizer, issuerTokens);
-      for (const s of nerSpans) rawCandidates.push(s);
+    const canaryOk = await verifyNerAdapterCanary(adapters.ner, tokenizer);
+    if (canaryOk) {
+      nerUsed = true;
+      outputNer = { adapter: adapters.ner, tokenizer };
+      for (const page of pages) {
+        const issuerTokens = issuerTokensByPage.get(page.pageIndex);
+        const nerSpans = await detectNerSpans(page, adapters.ner, tokenizer, issuerTokens);
+        for (const s of nerSpans) rawCandidates.push(s);
+      }
+    } else {
+      warnings.push('ONNX NER adapter failed sanity canary (dead or non-finite logits); treating NER as unavailable.');
     }
   } else if (enableNer && adapters.ner === undefined) {
     warnings.push('ONNX NER model not configured; running deterministic + 2D spatial layers only.');
@@ -363,33 +377,27 @@ export async function redactPdf(
   }
   if (!burned) throw new Error('Missing burn result.');
 
+  // Pure output-only document witness (zero detector/input/burner inputs).
+  const docInspection = await inspectOutputDocument(burned.pdfBytes, redactEin, adapters.pdf);
   const burnedKeys = collectBurnedTokenKeys(pages, finalSpans, burned.visuallyOccludedProtectedTokens);
-  const ledger = reconcileLedger(obligations, burnedKeys);
-
-  const selfAudit = await runOutputAudit(
-    burned.pdfBytes,
-    finalSpans,
-    burned.visibleInputProtectedTokens,
-    redactEin,
-    adapters.pdf,
-    {
-      redactedText: burned.redactedText,
-      visualBarsVerified: postEncodeBarsVerified,
-      barStraddleClean: burned.barStraddleClean,
-      unscannedPageCount: ocrOutcome.imageOnlyUnscannedPages.length,
-      residualPixelFindings,
-      ambiguousOutputTokenCount,
-      outputNerFindings,
-      pixelVerificationRun: ocr !== undefined,
-      pixelReburnCount,
-      pixelIssues,
-      unverifiedPixelPages,
-      ambiguousOcrPages,
-      ...(inspectedPixelPages !== undefined ? { inspectedPixelPages } : {}),
-      expectedPreservedProtectedTokens: burned.expectedPreservedProtectedTokens,
-      visuallyOccludedProtectedTokens: burned.visuallyOccludedProtectedTokens,
-    },
-  );
+  // Reconcile ledger & preservation strictly against IMMUTABLE frozen obligations + actual final output survival.
+  const ledger = reconcileLedger(obligations, burnedKeys, docInspection.outPages, burned.droppedHiddenTokenKeys);
+  const selfAudit = reconcileOutputAudit(docInspection, finalSpans, obligations.valueTokens, {
+    redactedText: burned.redactedText,
+    visualBarsVerified: postEncodeBarsVerified,
+    barStraddleClean: burned.barStraddleClean,
+    unscannedPageCount: ocrOutcome.imageOnlyUnscannedPages.length,
+    residualPixelFindings,
+    ambiguousOutputTokenCount,
+    outputNerFindings,
+    pixelVerificationRun: ocr !== undefined,
+    pixelReburnCount,
+    pixelIssues,
+    unverifiedPixelPages,
+    ambiguousOcrPages,
+    ...(inspectedPixelPages !== undefined ? { inspectedPixelPages } : {}),
+    visuallyOccludedProtectedTokens: burned.visuallyOccludedProtectedTokens,
+  });
 
   const counts = emptyCountsByCategory();
   for (const s of finalSpans) counts[s.category] += 1;
