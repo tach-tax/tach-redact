@@ -83,34 +83,21 @@ async function runIndependentOutputNer(
 ): Promise<RedactionSpan[]> {
   const lines = groupTokensIntoLines(page.tokens);
   const chunks: { readonly text: string; readonly ranges: readonly TextRange[] }[] = [];
-  let text = '';
-  let ranges: TextRange[] = [];
-  const flush = (): void => {
-    if (ranges.length === 0) return;
-    chunks.push({ text, ranges });
-    text = '';
-    ranges = [];
-  };
-
   for (const line of lines) {
     const nonDollar = line.tokens.filter((t) => !/^\(?[-+]?\$\d/.test(t.str) && !isRedactedMarker(t.str));
     if (nonDollar.length === 0) continue;
-    const rawLine = nonDollar.map((t) => t.str).join(' ');
-    if (hasLegalEntitySuffixSimple(rawLine) || isTaxFormBoilerplate(rawLine)) continue;
-    if (text.length > 500) flush();
-    if (text.length > 0) text += '\n';
-    const base = text.length;
     let built = '';
+    const lineRanges: TextRange[] = [];
     for (let i = 0; i < nonDollar.length; i += 1) {
       const tok = nonDollar[i]!;
       if (i > 0) built += ' ';
-      const start = base + built.length;
+      const start = built.length;
       built += tok.str;
-      ranges.push({ tokenIndex: tok.tokenIndex, start, end: base + built.length });
+      lineRanges.push({ tokenIndex: tok.tokenIndex, start, end: built.length });
     }
-    text += titleCaseAllCapsLinePreserveLength(built);
+    if (!/\p{L}{2}/u.test(built)) continue;
+    chunks.push({ text: titleCaseAllCapsLinePreserveLength(built), ranges: lineRanges });
   }
-  flush();
 
   const out: RedactionSpan[] = [];
   const seen = new Set<string>();

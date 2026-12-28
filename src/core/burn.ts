@@ -426,7 +426,6 @@ export interface BurnOutput {
   readonly pageTexts: readonly string[];
   readonly redactedText: string;
   readonly droppedHiddenTokenCount: number;
-  readonly droppedHiddenTokenKeys: ReadonlySet<string>;
   readonly visibleInputProtectedTokens: readonly PageToken[];
   readonly expectedPreservedProtectedTokens: readonly PageToken[];
   readonly visualBarsVerified: boolean;
@@ -506,7 +505,6 @@ export async function burnAndRebuildPdf(
   const helvetica = await outDoc.embedFont(StandardFonts.Helvetica);
   const pageTexts: string[] = [];
   let droppedHiddenTokenCount = 0;
-  const droppedHiddenTokenKeys = new Set<string>();
   const visibleInputProtectedTokens: PageToken[] = [];
   const expectedPreservedProtectedTokens: PageToken[] = [];
   let visualBarsVerified = true;
@@ -718,7 +716,6 @@ export async function burnAndRebuildPdf(
               : surface.sampleInkRatio(px, py, pw, ph) >= threshold;
           if (!isVisible) {
             droppedHiddenTokenCount += 1;
-            droppedHiddenTokenKeys.add(`${page.pageIndex}:${tok.tokenIndex}`);
             continue;
           }
         }
@@ -881,7 +878,6 @@ export async function burnAndRebuildPdf(
     pageTexts,
     redactedText: pageTexts.join('\n\n--- PAGE BREAK ---\n\n'),
     droppedHiddenTokenCount,
-    droppedHiddenTokenKeys,
     visibleInputProtectedTokens,
     expectedPreservedProtectedTokens,
     visualBarsVerified,

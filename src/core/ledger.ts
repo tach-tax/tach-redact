@@ -1,4 +1,10 @@
-import { normalizeTextDashesAndMasks } from './captions.ts';
+import {
+  FUZZY_STREET_WORDS,
+  SHORT_NAME_EXCLUSIONS,
+  TAX_BOILERPLATE_WORDS,
+  isTaxFormBoilerplate,
+  normalizeTextDashesAndMasks,
+} from './captions.ts';
 import { bboxFromToken, bboxIntersects, bboxOverlapArea } from './geometry.ts';
 import type { OutputDocumentInspection } from './outputAudit.ts';
 import { classifyPageTokens } from './tokenClass.ts';
@@ -35,34 +41,39 @@ export function tokenKey(page: number, tokenIndex: number): string {
 
 function freezeReadonlySet(values: Iterable<string>): ReadonlySet<string> {
   const b = new Set(values);
-  return Object.freeze({
+  const facade: ReadonlySet<string> = Object.freeze({
     get size(): number { return b.size; },
     has: (v: string): boolean => b.has(v),
-    forEach: (cb: (v: string, v2: string, s: ReadonlySet<string>) => void, a?: unknown): void => { b.forEach((v) => cb.call(a, v, v, b)); },
+    forEach: (cb: (v: string, v2: string, s: ReadonlySet<string>) => void, a?: unknown): void => { b.forEach((v) => cb.call(a, v, v, facade)); },
     entries: (): IterableIterator<[string, string]> => b.entries(),
     keys: (): IterableIterator<string> => b.keys(),
     values: (): IterableIterator<string> => b.values(),
     [Symbol.iterator]: (): IterableIterator<string> => b[Symbol.iterator](),
   });
+  return facade;
 }
 
 function freezeReadonlyMap<K, V>(entries: Iterable<readonly [K, V]>): ReadonlyMap<K, V> {
   const b = new Map<K, V>(entries);
-  return Object.freeze({
+  const facade: ReadonlyMap<K, V> = Object.freeze({
     get size(): number { return b.size; },
     get: (k: K): V | undefined => b.get(k),
     has: (k: K): boolean => b.has(k),
-    forEach: (cb: (v: V, k: K, m: ReadonlyMap<K, V>) => void, a?: unknown): void => { b.forEach((v, k) => cb.call(a, v, k, b)); },
+    forEach: (cb: (v: V, k: K, m: ReadonlyMap<K, V>) => void, a?: unknown): void => { b.forEach((v, k) => cb.call(a, v, k, facade)); },
     entries: (): IterableIterator<[K, V]> => b.entries(),
     keys: (): IterableIterator<K> => b.keys(),
     values: (): IterableIterator<V> => b.values(),
     [Symbol.iterator]: (): IterableIterator<[K, V]> => b[Symbol.iterator](),
   });
+  return facade;
 }
 
 function freezeTokenSnapshot(tok: PageToken): PageToken {
-  const snap: PageToken = { ...tok };
-  return Object.freeze(snap);
+  const characters = tok.characters !== undefined
+    ? Object.freeze(tok.characters.map((ch) => Object.freeze({ ...ch, bbox: Object.freeze({ ...ch.bbox }) })))
+    : undefined;
+  const widgetRect = tok.widgetRect !== undefined ? Object.freeze({ ...tok.widgetRect }) : undefined;
+  return Object.freeze({ ...tok, ...(characters !== undefined ? { characters } : {}), ...(widgetRect !== undefined ? { widgetRect } : {}) });
 }
 
 /**
@@ -95,8 +106,8 @@ export function freezePreservationObligations(
       } else if (entry.tokenClass === 'ambiguous') {
         ambiguousKeysList.push(key);
       } else if (entry.tokenClass === 'identifier' && tok !== undefined) {
-        // Glued tokens like "000-00-1234$85,000" carry an embedded dollar value that MUST survive partial-token burn.
-        for (const m of tok.str.matchAll(/\(?[-+]?\$\d{1,3}(?:,\d{3})*(?:\.\d{2,4})?\)?/g)) {
+        // Glued tokens like "000-00-1234$85,000" or "$85000.00" carry an embedded dollar value that MUST survive.
+        for (const m of tok.str.matchAll(/\(?[-+]?\$(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,4})?\)?/g)) {
           valueTokens.push(freezeTokenSnapshot({ ...tok, str: m[0] }));
         }
       }
@@ -159,7 +170,6 @@ export function reconcileLedger(
   obligations: FrozenPreservationObligations,
   burnedKeys: ReadonlySet<string>,
   outPages?: readonly PageData[],
-  droppedHiddenKeys?: ReadonlySet<string>,
 ): LedgerSummary {
   const outTokenCounts = new Map<string, number>();
   if (outPages !== undefined) {
@@ -179,11 +189,6 @@ export function reconcileLedger(
   for (const entries of obligations.classifiedByPage.values()) {
     for (const entry of entries) {
       const key = tokenKey(entry.page, entry.tokenIndex);
-      const isHiddenZeroInk = droppedHiddenKeys?.has(key) === true;
-      // Zero-ink hidden non-value tokens (e.g. white-on-white secret text stripped by burn) are never visible on the page.
-      // Frozen `value` tokens are NEVER excused if dropped (catches faint visible amounts like gray 0.94!).
-      if (isHiddenZeroInk && entry.tokenClass !== 'value') continue;
-
       totalVisibleTokens += 1;
       const wasBurned = burnedKeys.has(key);
       if (entry.tokenClass === 'value') {
@@ -268,61 +273,49 @@ export function boundedLevenshtein(a: string, b: string, maxDist: number): numbe
   return prev[b.length]!;
 }
 
-/** Matches an output OCR token against detector-redacted values within edit distance <= 1 (reconciliation layer). */
+/** Matches output OCR tokens against detector-redacted values (>=5 fuzzy or exact 3..4-letter NAME parts). */
 export function findFuzzyPixelLeaks(
   outputTokensByPage: ReadonlyMap<number, readonly PageToken[]>,
   approvedSpans: readonly RedactionSpan[],
 ): { readonly findings: readonly RedactionSpan[]; readonly issues: readonly string[] } {
-  const redactedValues = approvedSpans.map((s) => s.value?.trim() ?? '').filter((v) => v.length >= 5);
-  if (redactedValues.length === 0) return { findings: [], issues: [] };
+  const entries = approvedSpans
+    .map((s) => ({ category: s.category, raw: normalizeTextDashesAndMasks(s.value?.trim() ?? '').toLowerCase() }))
+    .filter((e) => e.raw.length >= 3);
+  if (entries.length === 0) return { findings: [], issues: [] };
 
   const findings: RedactionSpan[] = [];
   const issues: string[] = [];
   let counter = 0;
-
   for (const [pageIndex, tokens] of outputTokensByPage) {
     const seen = new Set<string>();
     for (const tok of tokens) {
-      const cand = normalizeTextDashesAndMasks(tok.str.trim()).toLowerCase();
-      if (cand.length < 5 || CURRENCY_OR_NUMERIC_RE.test(cand) || BARE_ZIP_OR_SHORT_NUM_RE.test(cand)) continue;
+      const cand = normalizeTextDashesAndMasks(tok.str.trim()).replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '').toLowerCase();
+      if (cand.length < 3 || CURRENCY_OR_NUMERIC_RE.test(cand) || BARE_ZIP_OR_SHORT_NUM_RE.test(cand)) continue;
       const candDigits = digitsOnly(cand);
+      const boilerplate = isTaxFormBoilerplate(cand);
       let matched = false;
-      for (const raw of redactedValues) {
-        const rv = normalizeTextDashesAndMasks(raw).toLowerCase();
-        if (rv.length < 5) continue;
-        const rvDigits = digitsOnly(rv);
-        if (rvDigits.length >= 7 && candDigits.length >= 7 && boundedLevenshtein(candDigits, rvDigits, 1) <= 1) {
-          matched = true;
-          break;
+      for (const { category, raw: rv } of entries) {
+        if (cand.length >= 5 && rv.length >= 5) {
+          const rvDigits = digitsOnly(rv);
+          if (rvDigits.length >= 7 && candDigits.length >= 7 && boundedLevenshtein(candDigits, rvDigits, 1) <= 1) { matched = true; break; }
+          if (boundedLevenshtein(cand, rv, 1) <= 1) { matched = true; break; }
         }
-        if (rv.length >= 6 && boundedLevenshtein(cand, rv, 1) <= 1) {
-          matched = true;
-          break;
-        }
-        if (rv.includes(' ')) {
-          for (const part of rv.split(/\s+/)) {
-            if (part.length >= 6 && !/^\d+$/.test(part) && boundedLevenshtein(cand, part, 1) <= 1) {
-              matched = true;
-              break;
-            }
+        if (boilerplate) continue;
+        for (const rawPart of rv.split(/\s+/)) {
+          const part = rawPart.replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '');
+          if (part.length >= 5 && cand.length >= 5 && !CURRENCY_OR_NUMERIC_RE.test(part) && !FUZZY_STREET_WORDS.has(part)) {
+            if (boundedLevenshtein(cand, part, 1) <= 1) { matched = true; break; }
+          } else if (category === 'NAME' && part.length >= 3 && part.length <= 4 && /^[a-z]+$/.test(part) && !SHORT_NAME_EXCLUSIONS.has(part) && !TAX_BOILERPLATE_WORDS.has(part) && cand === part) {
+            matched = true; break;
           }
-          if (matched) break;
         }
+        if (matched) break;
       }
       if (!matched) continue;
       const key = `${Math.round(tok.x / 4)}:${Math.round(tok.y / 4)}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      findings.push({
-        id: `outfuzzy_p${pageIndex}_${counter++}`,
-        page: pageIndex,
-        category: 'SSN',
-        bbox: bboxFromToken(tok),
-        confidence: 0.9,
-        source: 'output_closure',
-        tokenIndices: [],
-        value: tok.str,
-      });
+      findings.push({ id: `outfuzzy_p${pageIndex}_${counter++}`, page: pageIndex, category: 'SSN', bbox: bboxFromToken(tok), confidence: 0.9, source: 'output_closure', tokenIndices: [], value: tok.str });
       issues.push(`Reconciliation detected fuzzy output match to a redacted value on page ${pageIndex + 1}.`);
     }
   }

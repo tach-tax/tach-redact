@@ -540,11 +540,21 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   if (parsed.reportJson) {
     const payload = summaries.length === 1 ? summaries[0] : { files: summaries };
     io.writeOut(JSON.stringify(payload, null, 2));
-  } else if (!parsed.textStdout) {
+  } else if (parsed.textStdout) {
+    for (const s of summaries) {
+      if (s.report === undefined) {
+        io.writeErr(
+          `BLOCKED ${s.outputFile} | error=${s.error ?? 'ProcessingError'} | written=[${s.writtenFiles.join(',')}]`,
+        );
+      }
+    }
+  } else {
     for (const s of summaries) {
       const r = s.report;
       if (r === undefined) {
-        io.writeOut(`BLOCKED ${s.outputFile} | error=${s.error ?? 'ProcessingError'}`);
+        io.writeOut(
+          `BLOCKED ${s.outputFile} | error=${s.error ?? 'ProcessingError'} | written=[${s.writtenFiles.join(',')}]`,
+        );
         continue;
       }
       const cats = Object.entries(r.countsByCategory)

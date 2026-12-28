@@ -14,6 +14,7 @@ import {
   INK_SCAN_MAX_DIM_PX,
   buildInkMask,
   findUnexplainedGlyphClusters,
+  hasZeroLumaContrast,
   mergeOcrRegions,
 } from './inkMap.ts';
 import { orchestrateRegionOcr } from './ocrOrchestrate.ts';
@@ -266,7 +267,8 @@ export async function enrichPagesWithOcr(
   const warnings: string[] = [];
   const engine = ocrAdapter && asOcrEngine(ocrAdapter);
 
-  for (const page of pages) {
+  for (const inputPage of pages) {
+    let page = inputPage;
     if (page.hasImageDecodeError === true) {
       warnings.push(
         `Page ${page.pageIndex + 1} contains an image that pdf.js could not decode (ensure wasmUrl/decoders are configured and image streams are valid).`,
@@ -309,6 +311,31 @@ export async function enrichPagesWithOcr(
       if (luma !== undefined) {
         const sX = scanRendered.scaleX ?? scanRendered.scale;
         const sY = scanRendered.scaleY ?? scanRendered.scale;
+        // Establish true zero-contrast invisibility (e.g. white-on-white text) BEFORE preservation
+        // obligations are frozen. Faint visible gray text (e.g. gray 0.94/0.97) has non-zero contrast.
+        let changedZeroContrast = false;
+        const checkedTokens = page.tokens.map((t) => {
+          if (
+            (t.provenance ?? 'text') !== 'text' ||
+            t.invisibleText === true ||
+            t.occludedByLaterPaint === true ||
+            t.str.trim().length === 0 ||
+            t.x + t.w <= 0 ||
+            t.y + t.h <= 0 ||
+            t.x >= page.width ||
+            t.y >= page.height
+          ) {
+            return t;
+          }
+          if (hasZeroLumaContrast(luma, bboxFromToken(t), sX, sY)) {
+            changedZeroContrast = true;
+            return { ...t, invisibleText: true };
+          }
+          return t;
+        });
+        if (changedZeroContrast) {
+          page = { ...page, tokens: checkedTokens };
+        }
         // When ocrMode === 'never', allow non-empty filled AcroForm widget tokens to explain their own box
         // (matching existing explicit --ocr never fillable form workflows), while empty-value widgets
         // and all other unexplained ink stay unexplained!

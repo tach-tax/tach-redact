@@ -81,6 +81,36 @@ export const FINANCIAL_DATE_ROW_RE =
 export const BIRTH_CUE_RE = /\b(?:birth\w*|d\.?o\.?b\.?|born)\b/i;
 export const OMB_LINE_RE = /\bomb\b/i;
 export const EMPLOYER_STATE_ID_LINE_RE = /\bemployer(?:'s|s)?\s+state\s+id\b|\bbox\s*15\b/i;
+export const SEGMENT_IDENTIFIER_CUE_RE =
+  /\b(?:ssn|tin|itin|social\s+security|account|acct\.?|a\/c|id|identifier|badge|pin|routing|aba|loan|policy|member|client|customer|control|passport|licen[cs]e|ending|last\s+4|last\s+four)\b/i;
+
+export const FUZZY_STREET_WORDS: ReadonlySet<string> = new Set([
+  'street', 'avenue', 'boulevard', 'drive', 'terrace', 'court', 'place', 'circle',
+  'parkway', 'highway', 'suite', 'floor', 'north', 'south', 'east', 'west',
+]);
+
+export const SHORT_NAME_EXCLUSIONS: ReadonlySet<string> = new Set([
+  'mr', 'mrs', 'ms', 'miss', 'dr', 'jr', 'sr', 'ii', 'iii', 'iv', 'st', 'inc', 'llc', 'ltd',
+  'corp', 'co', 'the', 'and', 'for', 'not', 'you', 'your', 'are', 'was', 'has', 'had', 'all',
+  'any', 'one', 'two', 'per', 'use', 'see', 'may', 'new', 'old', 'yes', 'non', 'via', 'net',
+  'due', 'pay', 'fee', 'add', 'out', 'off', 'top', 'end', 'row', 'col', 'zip', 'apt', 'ste',
+]);
+
+export const INLINE_SSN_RE =
+  /\b(?:ssn|tin|social\s+security(?:\s+number)?|recipient(?:'s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:'s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?))\s*(?:ending\s+in|last\s+4(?:\s+digits)?)?\s*[:#-]?\s*([0-9X*•●#-]{4,14})\b/gi;
+export const INLINE_DOB_RE =
+  /\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date|birthdate|born)\s*[:#-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4})\b/gi;
+export const INLINE_ACCOUNT_RE =
+  /\b(?:account(?:\s*(?:number|no\.?|id|#))?|acct\.?\s*(?:number|no\.?|#)?|a\/c\s*(?:no\.?|#)?|checking|savings|customer\s*(?:number|no\.?|id|#)|control\s*(?:number|no\.?)|loan\s*(?:number|no\.?|#)|policy\s*(?:number|no\.?|#)|client\s*id|member\s*id|routing(?:\s*(?:number|no\.?|#))?|aba(?:\s*(?:number|no\.?|#))?|rtn|identity\s+protection\s+pin|ip\s+pin|driver'?s?\s+licen[cs]e(?:\s*(?:number|no\.?|#|id))?(?:\s+[A-Z]{2})?|passport(?:\s*(?:number|no\.?|#|id))?|(?<!employer(?:'s|s)?\s+)state\s+id(?:\s*(?:number|no\.?|#))?)\s*[:#]?\s*([A-Z0-9*•●#X-]{4,24}(?:\s+[0-9*•●#X-]{2,8}){0,4})\b/gi;
+export const INLINE_PHONE_RE =
+  /\b(?:phone|tel|telephone|fax|mobile|cell|ph\.?)(?:\s*(?:no\.?|num(?:ber)?|#))?\s*[:#]?\s*((?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4})\b/gi;
+export const INLINE_NAME_RE =
+  /\b(?:employee(?:'s|s)?\s+name|recipient(?:'s|s)?\s+name|taxpayer(?:'s|s)?\s+name|spouse(?:'s|s)?\s+name|dependent(?:'s|s)?\s+name|preparer(?:'s|s)?\s+name)\s*[:#]\s*(.+)$/i;
+
+export const NON_INLINE_ACCOUNT_WORDS: ReadonlySet<string> = new Set([
+  'number', 'account', 'balance', 'summary', 'statement', 'total', 'type', 'see',
+  'instructions', 'holder', 'owner', 'name', 'date', 'none', 'n/a', 'individual', 'joint',
+]);
 
 const LEGAL_ENTITY_SUFFIX_RE =
   /\b(?:inc\.?|incorporated|llc|l\.l\.c\.?|llp|l\.l\.p\.?|l\.p\.?|corp\.?|corporation|ltd\.?|limited|plc|n\.a\.|f\.s\.b\.|co\.?,?\s*inc\.?|company|systems|technologies|services|securities|brokerage|bank|credit\s+union|investments|advisors|partners|holdings|group|capital|insurance|association|university|college|hospital|department|revenue|treasury)\b/i;

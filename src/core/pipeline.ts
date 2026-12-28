@@ -381,7 +381,7 @@ export async function redactPdf(
   const docInspection = await inspectOutputDocument(burned.pdfBytes, redactEin, adapters.pdf);
   const burnedKeys = collectBurnedTokenKeys(pages, finalSpans, burned.visuallyOccludedProtectedTokens);
   // Reconcile ledger & preservation strictly against IMMUTABLE frozen obligations + actual final output survival.
-  const ledger = reconcileLedger(obligations, burnedKeys, docInspection.outPages, burned.droppedHiddenTokenKeys);
+  const ledger = reconcileLedger(obligations, burnedKeys, docInspection.outPages);
   const selfAudit = reconcileOutputAudit(docInspection, finalSpans, obligations.valueTokens, {
     redactedText: burned.redactedText,
     visualBarsVerified: postEncodeBarsVerified,

@@ -2,16 +2,23 @@ import {
   BIRTH_CUE_RE,
   EMPLOYER_STATE_ID_LINE_RE,
   FINANCIAL_DATE_ROW_RE,
+  INLINE_ACCOUNT_RE,
+  INLINE_DOB_RE,
+  INLINE_NAME_RE,
+  INLINE_PHONE_RE,
+  INLINE_SSN_RE,
   IRS_FORM_TOKEN_RE,
   MASKED_ALL_X_RE,
   MONTH_NAME_RE,
   NON_ACCOUNT_CODE_PREFIX_RE,
+  NON_INLINE_ACCOUNT_WORDS,
   NUMERIC_IRS_FORM_RE,
   OMB_LINE_RE,
   PLAIN_PROSE_WORD_RE,
   PO_OR_UNIT_PREFIX_RE,
   PUNCT_ONLY_RE,
   RAW_MASK_GLYPH_RE,
+  SEGMENT_IDENTIFIER_CUE_RE,
   STREET_DIRECTIONAL_RE,
   STREET_ORDINAL_RE,
   STREET_SUFFIX_WORD_RE,
@@ -69,22 +76,6 @@ const BOX_CODE_RE = /^(?:\d{1,2}[a-g]?|\d{1,2}[A-G]?)$/;
 const PAGE_GLUED_RE = /^(?:page\d{1,3}|of\d{1,3})$/i;
 const FORM_GLUED_RE = /^form[.\s-]?(?:w-?2[cg]?|w-?4|w-?9|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|1040(?:-[a-z]+)?|1042-s|8949|5498(?:-sa)?|k-1)$/i;
 const UNIT_ALNUM_RE = /^(?:\d{1,3}[A-Za-z]|[A-Za-z]\d{1,3})$/;
-
-const INLINE_SSN_RE =
-  /\b(?:ssn|tin|social\s+security(?:\s+number)?|recipient(?:'s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:'s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?))\s*(?:ending\s+in|last\s+4(?:\s+digits)?)?\s*[:#-]?\s*([0-9X*•●#-]{4,14})\b/gi;
-const INLINE_DOB_RE =
-  /\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date|birthdate|born)\s*[:#-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4})\b/gi;
-const INLINE_ACCOUNT_RE =
-  /\b(?:account(?:\s*(?:number|no\.?|id|#))?|acct\.?\s*(?:number|no\.?|#)?|a\/c\s*(?:no\.?|#)?|checking|savings|customer\s*(?:number|no\.?|id|#)|control\s*(?:number|no\.?)|loan\s*(?:number|no\.?|#)|policy\s*(?:number|no\.?|#)|client\s*id|member\s*id|routing(?:\s*(?:number|no\.?|#))?|aba(?:\s*(?:number|no\.?|#))?|rtn|identity\s+protection\s+pin|ip\s+pin|driver'?s?\s+licen[cs]e(?:\s*(?:number|no\.?|#|id))?(?:\s+[A-Z]{2})?|passport(?:\s*(?:number|no\.?|#|id))?|(?<!employer(?:'s|s)?\s+)state\s+id(?:\s*(?:number|no\.?|#))?)\s*[:#]?\s*([A-Z0-9*•●#X-]{4,24}(?:\s+[0-9*•●#X-]{2,8}){0,4})\b/gi;
-const INLINE_PHONE_RE =
-  /\b(?:phone|tel|telephone|fax|mobile|cell|ph\.?)(?:\s*(?:no\.?|num(?:ber)?|#))?\s*[:#]?\s*((?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4})\b/gi;
-const INLINE_NAME_RE =
-  /\b(?:employee(?:'s|s)?\s+name|recipient(?:'s|s)?\s+name|taxpayer(?:'s|s)?\s+name|spouse(?:'s|s)?\s+name|dependent(?:'s|s)?\s+name|preparer(?:'s|s)?\s+name)\s*[:#]\s*(.+)$/i;
-
-const NON_INLINE_ACCOUNT_WORDS = new Set([
-  'number', 'account', 'balance', 'summary', 'statement', 'total', 'type', 'see',
-  'instructions', 'holder', 'owner', 'name', 'date', 'none', 'n/a', 'individual', 'joint',
-]);
 
 function stripEdgePunct(s: string): string { return s.trim().replace(/^[,;:()[\]"'‘’“”]+|[,;:()[\]"'‘’“”]+$/g, ''); }
 
@@ -253,7 +244,7 @@ function markInlineIdentifiersOnLine(
 }
 
 /** Detect comb-digit runs, grouped digits (`1234 5678 9012`), and textual dates (`12 March 1995`). */
-function markAmbiguousDigitRunsOnLine(line: TextLine, out: Map<number, string>): void {
+function markAmbiguousDigitRunsOnLine(line: TextLine, out: Map<number, string>, pageHasBirthCue: boolean): void {
   if (!OMB_LINE_RE.test(line.text)) {
     let runToks: PageToken[] = [];
     let runDigits = 0;
@@ -292,18 +283,22 @@ function markAmbiguousDigitRunsOnLine(line: TextLine, out: Map<number, string>):
 
   for (let i = 0; i < line.tokens.length; i += 1) {
     if (!MONTH_NAME_RE.test(stripEdgePunct(line.tokens[i]!.str))) continue;
-    const prev = line.tokens[i - 1];
-    const next = line.tokens[i + 1];
-    const next2 = line.tokens[i + 2];
+    const prev = line.tokens[i - 1], next = line.tokens[i + 1], next2 = line.tokens[i + 2];
     if (prev && next && /^(?:0?[1-9]|[12]\d|3[01])$/.test(stripEdgePunct(prev.str)) &&
         /^(?:19|20)\d{2}$/.test(stripEdgePunct(next.str)) && sameHorizontalSegment([prev, line.tokens[i]!, next])) {
-      out.set(prev.tokenIndex, 'textual_date_component');
-      out.set(next.tokenIndex, 'textual_date_component');
+      out.set(prev.tokenIndex, 'textual_date_component'); out.set(next.tokenIndex, 'textual_date_component');
     }
     if (next && next2 && /^(?:0?[1-9]|[12]\d|3[01])$/.test(stripEdgePunct(next.str)) &&
         /^(?:19|20)\d{2}$/.test(stripEdgePunct(next2.str)) && sameHorizontalSegment([line.tokens[i]!, next, next2])) {
-      out.set(next.tokenIndex, 'textual_date_component');
-      out.set(next2.tokenIndex, 'textual_date_component');
+      out.set(next.tokenIndex, 'textual_date_component'); out.set(next2.tokenIndex, 'textual_date_component');
+    }
+  }
+  if (pageHasBirthCue || BIRTH_CUE_RE.test(line.text)) {
+    const hasMonth = line.tokens.some((t) => MONTH_NAME_RE.test(stripEdgePunct(t.str)));
+    const dayToks = line.tokens.filter((t) => /^(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?$/i.test(stripEdgePunct(t.str)));
+    const yearToks = line.tokens.filter((t) => /^(?:19|20)\d{2}$/.test(stripEdgePunct(t.str)));
+    if (hasMonth && dayToks.length > 0 && yearToks.length > 0) {
+      for (const t of [...dayToks, ...yearToks]) out.set(t.tokenIndex, 'textual_date_component');
     }
   }
 }
@@ -406,16 +401,20 @@ function classifySingleToken(
     return { tokenClass: 'ambiguous', reason: 'unclassified_non_numeric' };
   }
   const segText = segTokens.map((t) => t.str).join(' ');
+  const prefixText = segTokens.slice(0, localIdx).map((t) => t.str).join(' ');
+  const segHasBirthCue = BIRTH_CUE_RE.test(segText);
+  const segHasIdCue = SEGMENT_IDENTIFIER_CUE_RE.test(prefixText) || /\bending\b/i.test(segText);
+  const segHasIdOrBirthCue = segHasIdCue || segHasBirthCue;
   if (OMB_LINE_RE.test(segText) && /^1545-\d{4}$/.test(norm)) return { tokenClass: 'structural', reason: 'omb_number' };
   if (EMPLOYER_STATE_ID_LINE_RE.test(segText) && /^[A-Z0-9-]{4,14}$/i.test(norm)) {
     return { tokenClass: 'structural', reason: 'employer_state_id' };
   }
-  if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || !isHouseNumberInStreetRun(segTokens, localIdx))) {
+  if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || (!isHouseNumberInStreetRun(segTokens, localIdx) && !segHasIdOrBirthCue))) {
     return { tokenClass: 'structural', reason: 'irs_form_id' };
   }
   if (FORM_GLUED_RE.test(clean)) return { tokenClass: 'structural', reason: 'irs_form_id' };
   if (PAGE_GLUED_RE.test(clean)) return { tokenClass: 'structural', reason: 'page_counter' };
-  if (TAX_YEAR_RE.test(clean) && !isHouseNumberInStreetRun(segTokens, localIdx)) return { tokenClass: 'structural', reason: 'tax_year' };
+  if (TAX_YEAR_RE.test(clean) && !isHouseNumberInStreetRun(segTokens, localIdx) && !segHasIdOrBirthCue) return { tokenClass: 'structural', reason: 'tax_year' };
   if (ZIP5_RE.test(clean) && isPrecededByUsState(segTokens, localIdx)) return { tokenClass: 'structural', reason: 'zip_after_state' };
   if (/^\d{1,4}$/.test(clean) && isHouseNumberInStreetRun(segTokens, localIdx)) return { tokenClass: 'structural', reason: 'street_house_number' };
   if (UNIT_ALNUM_RE.test(clean) && localIdx > 0 && PO_OR_UNIT_PREFIX_RE.test(stripEdgePunct(segTokens[localIdx - 1]!.str))) {
@@ -425,10 +424,14 @@ function classifySingleToken(
   if (BOX_CODE_RE.test(clean)) {
     const prevWord = localIdx > 0 ? stripEdgePunct(segTokens[localIdx - 1]!.str) : '';
     const nextWord = localIdx + 1 < segTokens.length ? stripEdgePunct(segTokens[localIdx + 1]!.str) : '';
+    const explicitBoxPrefix = /^(?:box|line|part|page|copy|schedule|form|code|w-?2|1099|1040|1098|1095)$/i.test(prevWord);
     const hasStructuralNeighbor =
-      /^(?:box|line|part|page|copy|schedule|of|form|code|w-?2|1099|1040|1098|1095)$/i.test(prevWord) ||
-      /^(?:of|wages|federal|state|local|social|medicare|tips|code|other|total|ordinary|qualified|foreign|interest|dividends|proceeds|cost|basis|acquired|sold|tax|withheld|allocated|dependent|nonqualified|wash|sale|short|long|gross)$/i.test(nextWord) ||
-      (localIdx === 0 && nextWord.length >= 2 && /[A-Za-z]{2,}/.test(nextWord));
+      explicitBoxPrefix ||
+      (!segHasIdOrBirthCue && (
+        /^of$/i.test(prevWord) ||
+        /^(?:of|wages|federal|state|local|social|medicare|tips|code|other|total|ordinary|qualified|foreign|interest|dividends|proceeds|cost|basis|acquired|sold|tax|withheld|allocated|dependent|nonqualified|wash|sale|short|long|gross)$/i.test(nextWord) ||
+        (localIdx === 0 && nextWord.length >= 2 && /[A-Za-z]{2,}/.test(nextWord))
+      ));
     if (hasStructuralNeighbor) return { tokenClass: 'structural', reason: 'box_or_line_number' };
   }
   if (STREET_ORDINAL_RE.test(clean) && segTokens.slice(localIdx + 1).some((t) => STREET_SUFFIX_WORD_RE.test(stripEdgePunct(t.str)))) {
@@ -467,7 +470,7 @@ export function classifyPageTokens(
     const inlineTags = new Map<number, { readonly category: RedactionCategory; readonly reason: string }>();
     const ambiguousRuns = new Map<number, string>();
     markInlineIdentifiersOnLine(line, options.redactEin, inlineTags);
-    markAmbiguousDigitRunsOnLine(line, ambiguousRuns);
+    markAmbiguousDigitRunsOnLine(line, ambiguousRuns, pageHasBirthCue);
 
     for (let i = 0; i < line.tokens.length; i += 1) {
       const tok = line.tokens[i]!;
