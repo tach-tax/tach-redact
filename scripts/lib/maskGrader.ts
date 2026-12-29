@@ -128,7 +128,8 @@ export async function grade(engine: Engine, fixture: Fixture, result: Measuremen
   const { level, withheld, reasons, ms, memory, sha256, forms } = result;
   if (createHash('sha256').update(fixture.pdf).digest('hex') !== sha256) throw new Error('Corpus digest mismatch');
   if (
-    withheld !== (level === 'blocked') ||
+    (level === 'blocked' && !withheld) ||
+    (level === 'verified' && withheld) ||
     withheld !== !result.output.length ||
     (level === 'verified') !== !!result.audited ||
     (withheld && result.text)

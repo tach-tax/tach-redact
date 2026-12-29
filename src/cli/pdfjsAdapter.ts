@@ -90,6 +90,7 @@ export class NodePdfJsAdapter implements PdfExtractorAdapter {
     readonly scaleY?: number;
     readonly pageWidth: number;
     readonly pageHeight: number;
+    readonly imageDecodeFailed?: boolean;
   }> {
     const loadingTask = pdfjs.getDocument({
       ...(pdfBytes.length > 2 ** 20
@@ -118,6 +119,7 @@ export class NodePdfJsAdapter implements PdfExtractorAdapter {
         viewport,
         canvas: surface.canvas,
       };
+      let imageDecodeFailed = false;
       // pdfjs-dist legacy Node build accepts @napi-rs/canvas contexts while its .d.ts targets DOM CanvasRenderingContext2D.
       try {
         const task = page.render(renderParams as Parameters<typeof page.render>[0]);
@@ -127,6 +129,30 @@ export class NodePdfJsAdapter implements PdfExtractorAdapter {
           resume();
         };
         await task.promise;
+
+        // Parity with BrowserPdfJsAdapter: inspect painted image XObjects after render so
+        // corrupt/undecodable streams fail closed with `IMAGE_DECODE_FAILED`.
+        try {
+          const opList = await page.getOperatorList();
+          const imgOp = pdfjs.OPS.paintImageXObject;
+          const objs = page.objs as { has(n: string): boolean; get(n: string): unknown } | undefined;
+          const commonObjs = page.commonObjs as { has(n: string): boolean; get(n: string): unknown } | undefined;
+          for (let oi = 0; oi < opList.fnArray.length; oi += 1) {
+            if (opList.fnArray[oi] !== imgOp) continue;
+            const args = opList.argsArray[oi];
+            if (!Array.isArray(args) || typeof args[0] !== 'string') continue;
+            const objId = args[0];
+            if (
+              (objs !== undefined && objs.has(objId) && objs.get(objId) === null) ||
+              (commonObjs !== undefined && commonObjs.has(objId) && commonObjs.get(objId) === null)
+            ) {
+              imageDecodeFailed = true;
+              break;
+            }
+          }
+        } catch {
+          imageDecodeFailed = true;
+        }
       } catch (error) {
         surface.dispose();
         throw error;
@@ -141,6 +167,7 @@ export class NodePdfJsAdapter implements PdfExtractorAdapter {
         scaleY: clampedScale,
         pageWidth: baseVp.width,
         pageHeight: baseVp.height,
+        ...(imageDecodeFailed ? { imageDecodeFailed: true } : {}),
       };
     } finally {
       await loadingTask.destroy();

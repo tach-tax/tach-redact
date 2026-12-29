@@ -130,43 +130,55 @@ describe('Zero-network egress & ONNX telemetry hard wall', () => {
 
     const res = runWithOptionalStrace(
       process.execPath,
-      ['--import', trap, DIST_BIN, inPdf, '--out', outPdf, '--ocr', 'never', '--no-pixel-verify', '--accept-review'],
+      ['--import', trap, DIST_BIN, inPdf, '--out', outPdf, '--ocr', 'never', '--no-pixel-verify'],
       cleanEnv,
       traceFile,
     );
     expect(res.stderr).not.toContain('[NET_TRAP]');
     expect(res.externalSyscalls).toEqual([]);
-    expect([0, 3]).toContain(res.status);
-    expect(existsSync(outPdf)).toBe(true);
+    // Privacy-uncertain review (--no-pixel-verify) exits 3 and withholds output file with zero network calls.
+    expect(res.status).toBe(3);
+    expect(existsSync(outPdf)).toBe(false);
   }, 45_000);
 
-  it.skipIf(!existsSync(paddleFiles('tiny', paddleCacheDir()).det.path))(
+  it(
     'built CLI verifies and uses cached Paddle assets with no outbound connections', async () => {
+      expect(existsSync(paddleFiles('tiny', paddleCacheDir()).det.path)).toBe(true);
       const dir = makeTempDir('tach-redact-zero-net-paddle-');
       const input = join(dir, 'scan.pdf');
       const output = join(dir, 'clean.pdf');
       const doc = await PDFDocument.create();
       const font = await doc.embedFont(StandardFonts.Helvetica);
-      doc.addPage([288, 144]).drawText('SSN: 900-00-1234', { x: 20, y: 90, font, size: 11 });
+      const pg = doc.addPage([400, 200]);
+      pg.drawText('Form W-2 Wage and Tax Statement 2025', { x: 20, y: 150, font, size: 11 });
+      pg.drawText('Employee SSN: 900-00-1234', { x: 20, y: 120, font, size: 11 });
+      pg.drawText('Employee Name: Alex Example', { x: 20, y: 95, font, size: 11 });
+      pg.drawText('Employee Address: 123 Main Street', { x: 20, y: 70, font, size: 11 });
+      pg.drawText('Box 1 Wages: $120,000.00', { x: 20, y: 40, font, size: 11 });
       writeFileSync(input, await doc.save());
       const trap = writeNetworkTrapPreload(dir);
       const env = { ...process.env };
       delete env['ORT_DISABLE_TELEMETRY'];
-      for (const args of [['setup', '--check'], [input, '--out', output, '--ocr', 'always', '--accept-review']]) {
+      for (const [args, expectedStatus] of [
+        [['setup', '--check'], 0],
+        [[input, '--out', output, '--ocr', 'always'], 0],
+      ] as const) {
         const res = runWithOptionalStrace(process.execPath, ['--import', trap, DIST_BIN, ...args], env, join(dir, 'paddle.strace'));
         expect(res.stderr).not.toContain('[NET_TRAP]');
         expect(res.externalSyscalls).toEqual([]);
-        expect(res.status, res.stderr).toBe(0);
+        expect(res.status, res.stderr).toBe(expectedStatus);
       }
       expect(existsSync(output)).toBe(true);
     },
     90_000,
   );
 
-  it.skipIf(resolveModelPaths() === null)(
+  it(
     'programmatic NodeOnnxNerAdapter.load() + inference makes zero outbound telemetry attempts',
     () => {
-      const model = resolveModelPaths()!;
+      const model = resolveModelPaths();
+      expect(model, 'Real Mozilla NER model must be provisioned (no conditional skip)').not.toBeNull();
+      if (model === null) throw new Error('missing NER model');
       const dir = makeTempDir('tach-redact-zero-net-ort-');
       const trap = writeNetworkTrapPreload(dir);
       const traceFile = join(dir, 'ort.strace');
@@ -249,8 +261,10 @@ w.on('error', (err) => { console.error(err); process.exit(1); });
     expect(parsed.nerStatus).toBe('unavailable');
     expect(parsed.level).toBe('review');
 
-    // 2. Parent WITH ORT_DISABLE_TELEMETRY=1: worker loads & runs ONNX NER with 0 network attempts (when local model cached)
-    if (model !== null) {
+    // 2. Parent WITH ORT_DISABLE_TELEMETRY=1: worker loads & runs ONNX NER unconditionally with 0 network attempts
+    expect(model, 'Real Mozilla NER model must be provisioned (no conditional skip)').not.toBeNull();
+    if (model === null) throw new Error('missing NER model');
+    {
       const allowScript = join(dir, 'wt-allow.mjs');
       writeFileSync(
         allowScript,

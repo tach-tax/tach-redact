@@ -157,12 +157,25 @@ export function bboxIou(a: BBox, b: BBox): number {
 export function normalizeBBox(b: BBox, pageW: number, pageH: number): BBox {
   const wDiv = pageW > 0 ? pageW : 1;
   const hDiv = pageH > 0 ? pageH : 1;
-  return {
-    x: round4(b.x / wDiv),
-    y: round4(b.y / hDiv),
-    w: round4(b.w / wDiv),
-    h: round4(b.h / hDiv),
-  };
+  const x0 = Math.max(0, Math.min(wDiv, b.x));
+  const y0 = Math.max(0, Math.min(hDiv, b.y));
+  const x1 = Math.max(x0, Math.min(wDiv, b.x + b.w));
+  const y1 = Math.max(y0, Math.min(hDiv, b.y + b.h));
+  let nx = round4(x0 / wDiv);
+  let ny = round4(y0 / hDiv);
+  let nw = round4(Math.min(1 - nx, (x1 - x0) / wDiv));
+  let nh = round4(Math.min(1 - ny, (y1 - y0) / hDiv));
+  if (x1 > x0 && nw === 0) {
+    nw = 0.0001;
+    nx = Math.min(nx, 0.9999);
+  }
+  if (y1 > y0 && nh === 0) {
+    nh = 0.0001;
+    ny = Math.min(ny, 0.9999);
+  }
+  if (nx + nw > 1) nw = round4(Math.max(0, 1 - nx));
+  if (ny + nh > 1) nh = round4(Math.max(0, 1 - ny));
+  return { x: nx, y: ny, w: nw, h: nh };
 }
 
 function round4(n: number): number {

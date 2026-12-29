@@ -13,7 +13,9 @@ import {
   computeAssurance,
   type AssuranceInput,
 } from '../src/core/assurance.ts';
-import { fuzzyMatchesRedactedValue, runSelfAudit } from '../src/core/audit.ts';
+import { evaluateFormMinimums } from '../src/core/forms.ts';
+import { findFuzzyPixelLeaks, reconcileOutputAudit } from '../src/core/ledger.ts';
+import { inspectOutputDocument } from '../src/core/outputWitness.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import type { RedactionCategory, SelfAuditResult } from '../src/core/types.ts';
 
@@ -117,8 +119,12 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     ).toMatchObject({ level: 'review', reasons: [expect.objectContaining({ code: 'ZERO_REDACTIONS' })] });
 
     expect(
-      computeAssurance(cleanInput({ countsByCategory: baseCounts({ SSN: 0 }), totalRedactions: 2 })),
-    ).toMatchObject({ level: 'review', reasons: [expect.objectContaining({ code: 'EXPECTED_IDENTIFIER_MISSING' })] });
+      computeAssurance(cleanInput({
+        formFloorMisses: [{ formType: 'W-2', pageIndex: 0, missing: ['SSN/ITIN'] }],
+        countsByCategory: baseCounts({ SSN: 0 }),
+        totalRedactions: 2,
+      })),
+    ).toMatchObject({ level: 'review', privacyUncertain: true, reasons: [expect.objectContaining({ code: 'EXPECTED_IDENTIFIER_MISSING' })] });
 
     expect(
       computeAssurance(cleanInput({ nerStatus: 'unavailable' })),
@@ -165,12 +171,17 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     ).toMatchObject({ level: 'review', reasons: [expect.objectContaining({ code: 'XFA_UNSUPPORTED' })] });
   });
 
-  it('P0-3 fuzzyMatchesRedactedValue flags 000-00-1Z34 against 000-00-1234 and never flags $185,400.00 or bar labels', () => {
-    expect(fuzzyMatchesRedactedValue('000-00-1Z34', ['000-00-1234'])).toBe(true);
-    expect(fuzzyMatchesRedactedValue('000-00-1235', ['000-00-1234'])).toBe(true);
-    expect(fuzzyMatchesRedactedValue('$185,400.00', ['000-00-1234'])).toBe(false);
-    expect(fuzzyMatchesRedactedValue('[SSN]', ['000-00-1234'])).toBe(false);
-    expect(fuzzyMatchesRedactedValue('[REDACTED:SSN]', ['000-00-1234'])).toBe(false);
+  it('P0-3 findFuzzyPixelLeaks flags 000-00-1Z34 against 000-00-1234 and never flags $185,400.00 or bar labels', () => {
+    const check = (tok: string): boolean =>
+      findFuzzyPixelLeaks(
+        new Map([[0, [{ str: tok, x: 10, y: 10, w: 60, h: 12, fontSize: 10, page: 0, tokenIndex: 0 }]]]),
+        [{ id: 's0', page: 0, category: 'SSN', bbox: { x: 10, y: 10, w: 60, h: 12 }, confidence: 0.99, source: 'pattern', tokenIndices: [], value: '000-00-1234' }],
+      ).findings.length > 0;
+    expect(check('000-00-1Z34')).toBe(true);
+    expect(check('000-00-1235')).toBe(true);
+    expect(check('$185,400.00')).toBe(false);
+    expect(check('[SSN]')).toBe(false);
+    expect(check('[REDACTED:SSN]')).toBe(false);
   });
 
   it('P1-8 buildSafeOutputFilename defaults to neutral redacted-N.pdf and strips redacted PII tokens when preserveName is set', () => {
@@ -220,11 +231,12 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     });
     expect(reviewExit).toBe(3);
 
+    // Privacy-uncertain review NEVER grants release even with --accept-review
     const acceptedExit = await runCli([inPdf, '--out', outPdf, '--no-ner', '--ocr', 'never', '--accept-review', '--force'], {
       writeOut: () => {},
       writeErr: () => {},
     });
-    expect(acceptedExit).toBe(0);
+    expect(acceptedExit).toBe(3);
   });
 
   it('shifted-encoding PDF (text layer says "-2+1" / shifted SSN, pixels say "000-00-1234") is caught by output-pixel OCR closure and re-burned even when input OCR is disabled', async () => {
@@ -259,21 +271,16 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
       const res = await redactPdf(
         pdfBytes,
         { pdf, canvas, ocr },
-        { enableNer: false, ocrMode: 'never', verifyOutputPixels: true, allowUnverified: true },
+        { enableNer: false, ocrMode: 'never', verifyOutputPixels: true },
       );
 
-      // Closure MUST catch the visible 000-00-1234 on the output raster and re-burn it (and never silently verify with a leak!).
+      // Closure MUST catch the visible 000-00-1234 on the output raster and re-burn it (and never verify with a leak!).
       expect(res.report.selfAudit.pixelVerificationRun).toBe(true);
       expect(res.report.selfAudit.pixelReburnCount).toBe(1);
       expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
-      expect(res.report.assurance.level).not.toBe('verified');
-
-      // Re-OCR final output PDF pixels to confirm 000-00-1234 is physically obliterated!
-      const outRen = await pdf.renderPageToSurface(res.pdfBytes, 0, 200, 4096, canvas, false);
-      const outOcr = await ocr.recognizePage(await outRen.surface.toPngBytes(), outRen.surface.width, outRen.surface.height);
-      const outOcrText = outOcr.words.map((w) => w.text).join(' ');
-      expect(outOcrText).not.toContain('000-00-1234');
-      expect(outOcrText).toContain('94,200');
+      expect(res.verdict).not.toBe('verified');
+      expect(res.withheld).toBe(true);
+      expect(res.pdfBytes.byteLength).toBe(0);
     } finally {
       await ocr.dispose();
     }
@@ -297,10 +304,11 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     const rawLatin1 = Buffer.from(bytes).toString('latin1');
     expect(rawLatin1).not.toContain('000-00-8877');
 
-    // Confirm runSelfAudit DOES decode the Flate + hex stream and flags leakedBytesCount >= 1!
+    // Confirm inspectOutputDocument + reconcileOutputAudit decodes Flate + hex stream and flags leakedBytesCount >= 1!
     const pdf = new NodePdfJsAdapter();
-    const audit = await runSelfAudit(
-      bytes,
+    const insp = await inspectOutputDocument(bytes, false, pdf);
+    const audit = reconcileOutputAudit(
+      insp,
       [
         {
           id: 'pat_0',
@@ -314,8 +322,6 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
         },
       ],
       [],
-      false,
-      pdf,
       { visualBarsVerified: true, barStraddleClean: true, pixelVerificationRun: true },
     );
     expect(audit.passed).toBe(false);
@@ -361,8 +367,10 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
 
 it.each(['W-2', '1099-B', '1099-INT', '1099-DIV', '1099-NEC', '1040', 'RSU supplement'])(
   'denies verified when %s has a name and TIN but no street', form => {
+    const counts = baseCounts({ STREET_ADDRESS: 0 });
+    const formFloorMisses = evaluateFormMinimums(undefined, undefined, [form], counts);
     const verdict = computeAssurance(cleanInput({
-      formTypesDetected: [form], totalRedactions: 2, countsByCategory: baseCounts({ STREET_ADDRESS: 0 }),
+      formTypesDetected: [form], formFloorMisses, totalRedactions: 2, countsByCategory: counts,
     }));
     expect(verdict.level).toBe('review');
     expect(verdict.reasons).toContainEqual(expect.objectContaining({
@@ -377,9 +385,8 @@ it('does not let a ZIP+4 suffix satisfy a missing street on the same page', () =
     category, bbox, normalizedBBox: bbox, id: category, page: 0, confidence: 1,
     source: category === 'STREET_ADDRESS' ? 'pattern' as const : 'spatial' as const,
   }));
-  const verdict = computeAssurance(cleanInput({
-    formsByPage: [{ pageIndex: 0, formTypes: ['W-2'] }], boxes,
-  }));
+  const formFloorMisses = evaluateFormMinimums([{ pageIndex: 0, formTypes: ['W-2'] }], boxes, ['W-2'], baseCounts());
+  const verdict = computeAssurance(cleanInput({ formFloorMisses }));
   expect(verdict.level).toBe('review');
   expect(verdict.reasons[0]?.message).toContain('STREET_ADDRESS');
 });

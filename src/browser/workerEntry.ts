@@ -1,10 +1,8 @@
 // Dedicated connect-src 'none' browser Web Worker entrypoint for @tach-tax/redact.
 // Processes PDF bytes strictly in memory with zero outbound network requests.
 
-// Bundle PDF.js worker module inside this dedicated worker so pdfjs runs in-thread with zero fetches.
 import * as pdfjsWorkerModule from 'pdfjs-dist/build/pdf.worker.min.mjs';
 import { redactPdf } from '../core/pipeline.ts';
-import { formatAuditedText } from '../core/layout.ts';
 import {
   EXPECTED_ENG_TRAINEDDATA_SHA256,
   PADDLE_MODELS,
@@ -12,23 +10,23 @@ import {
   EXPECTED_TESSERACT_WASM_SHA256,
 } from '../core/assets.ts';
 import { PaddleOcrEngine } from '../core/paddle.ts';
-import { browserOrtRuntime, verifyAssetDigest } from './ortRuntime.ts';
-import type {
-  DisposeJobRequest,
-  InitWorkerRequest,
-  RedactPdfRequest,
-  RenderPageRequest,
-  WorkerRequest,
-  WorkerResponse,
-  WorkerStage,
+import {
+  buildRedactWorkerResponse,
+  type DisposeJobRequest,
+  type InitWorkerRequest,
+  type RedactPdfRequest,
+  type RenderPageRequest,
+  type WorkerRequest,
+  type WorkerResponse,
+  type WorkerStage,
 } from '../core/workerProtocol.ts';
+import { browserOrtRuntime, verifyAssetDigest } from './ortRuntime.ts';
 import { BrowserCanvasAdapter } from './browserCanvasAdapter.ts';
 import { BrowserTesseractOcrAdapter } from './browserOcrAdapter.ts';
 import { BrowserOnnxNerAdapter } from './browserOnnxAdapter.ts';
 import { BrowserPdfJsAdapter } from './browserPdfjsAdapter.ts';
 import { createSyntheticW2SamplePdf } from './syntheticSample.ts';
 
-// Register pre-bundled pdfjs worker handlers on globalThis before calling pdfjs.getDocument().
 Reflect.set(globalThis, 'pdfjsWorker', pdfjsWorkerModule);
 
 const PREVIEW_DPI = 110;
@@ -42,7 +40,7 @@ let ocrAdapter: BrowserTesseractOcrAdapter | null = null;
 
 interface StoredJobPdfs {
   readonly sourceBytes: Uint8Array;
-  readonly resultBytes: Uint8Array;
+  readonly resultBytes?: Uint8Array;
   readonly pageCount: number;
 }
 const storedJobs = new Map<string, StoredJobPdfs>();
@@ -170,10 +168,7 @@ async function handleInit(req: InitWorkerRequest): Promise<void> {
       const langBytes = new Uint8Array(req.tesseractLangBytes);
       await verifyAssetDigest(wasmBinary, EXPECTED_TESSERACT_WASM_SHA256, 'Tesseract WASM');
       await verifyAssetDigest(langBytes, EXPECTED_ENG_TRAINEDDATA_SHA256, 'OCR eng.traineddata');
-      ocrAdapter = new BrowserTesseractOcrAdapter({
-        wasmBinary,
-        langBytes,
-      });
+      ocrAdapter = new BrowserTesseractOcrAdapter({ wasmBinary, langBytes });
     } catch (err) {
       ocrWarning = `Local OCR assets failed integrity verification: ${err instanceof Error ? err.message : String(err)}`;
       ocrAdapter = null;
@@ -208,7 +203,7 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
     throw new Error('Empty PDF supplied to redaction worker.');
   }
 
-  postProgress(jobId, 'detect', 'Scanning identifiers and protecting tax figures...');
+  postProgress(jobId, 'detect', 'Scanning identifiers and freezing financial preservation obligations...');
   const result = await redactPdf(
     sourceBytes,
     {
@@ -223,63 +218,42 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
       enableNer: req.enableNer,
       ocrMode: req.ocrMode ?? 'auto',
       verifyOutputPixels: req.verifyOutputPixels ?? true,
-      allowUnverified: req.allowUnverified ?? false,
       checkInk: true,
     },
   );
   postProgress(jobId, 'burn', 'Burned redacted pages cleanly...');
-  postProgress(jobId, 'audit', `Completed self-audit (${result.report.assurance.level}).`);
+  postProgress(jobId, 'audit', `Completed independent output audit (${result.verdict}).`);
 
-  // Fail-closed: withhold output PDF bytes when assurance is blocked unless explicitly overridden.
-  if (result.report.assurance.level === 'blocked' && req.allowUnverified !== true) {
-    const beforePreviewPngs: ArrayBuffer[] = [];
-    if (result.report.pageCount > 0) {
-      beforePreviewPngs.push(await renderSinglePreview(sourceBytes, 0));
-    }
-    postWorkerMessage(
-      {
-        type: 'blocked',
-        jobId,
-        report: result.report,
-        beforePreviewPngs,
-      },
-      beforePreviewPngs,
-    );
-    return;
-  }
+  // Sealed release boundary: ONLY `verified` and fidelity-only `review` (`privacyUncertain: false`)
+  // produce any previews or retain job bytes in worker memory. `blocked` and `privacyUncertain: true`
+  // return reasons + report ONLY (zero PDF bytes, zero text, zero preview PNGs).
+  const canPreviewOutput =
+    result.verdict === 'verified' || (result.verdict === 'review' && !result.privacyUncertain);
 
-  // Store source & result buffers in worker memory so any page (1..N) can be rendered lazily on demand.
-  storedJobs.set(jobId, {
-    sourceBytes,
-    resultBytes: result.pdfBytes,
-    pageCount: result.report.pageCount,
-  });
-
-  postProgress(jobId, 'preview', 'Rendering page 1 preview...');
   const beforePreviewPngs: ArrayBuffer[] = [];
   const afterPreviewPngs: ArrayBuffer[] = [];
-  if (result.report.pageCount > 0) {
-    beforePreviewPngs.push(await renderSinglePreview(sourceBytes, 0));
-    afterPreviewPngs.push(await renderSinglePreview(result.pdfBytes, 0));
-  }
-  const outPdfBuf = toOwnedArrayBuffer(result.pdfBytes);
-  // Only a verified, unoverridden run's audited survivors may leave the worker as text.
-  const auditedText = result.audited && result.report.assurance.level === 'verified' && !req.allowUnverified
-    ? formatAuditedText(result.audited) : undefined;
 
-  const transferables: Transferable[] = [outPdfBuf, ...beforePreviewPngs, ...afterPreviewPngs];
-  postWorkerMessage(
-    {
-      type: 'result',
-      jobId,
-      pdfBytes: outPdfBuf,
-      ...(auditedText !== undefined && { auditedText }),
-      report: result.report,
-      beforePreviewPngs,
-      afterPreviewPngs,
-    },
-    transferables,
-  );
+  if (canPreviewOutput) {
+    const outBytes = result.verdict === 'verified' ? result.pdf : result.previewPdf;
+    storedJobs.set(jobId, {
+      sourceBytes,
+      resultBytes: outBytes,
+      pageCount: result.report.pageCount,
+    });
+    if (result.report.pageCount > 0) {
+      postProgress(jobId, 'preview', 'Rendering page 1 preview...');
+      beforePreviewPngs.push(await renderSinglePreview(sourceBytes, 0));
+      afterPreviewPngs.push(await renderSinglePreview(outBytes, 0));
+    }
+  } else {
+    storedJobs.delete(jobId);
+  }
+
+  const { message, transferables } = buildRedactWorkerResponse(jobId, result, {
+    beforePreviewPngs,
+    ...(canPreviewOutput ? { afterPreviewPngs } : {}),
+  });
+  postWorkerMessage(message, transferables);
 }
 
 async function handleRenderPage(req: RenderPageRequest): Promise<void> {
@@ -291,6 +265,18 @@ async function handleRenderPage(req: RenderPageRequest): Promise<void> {
     throw new Error(`Requested page index ${req.pageIndex} is out of bounds (pageCount=${job.pageCount}).`);
   }
   const beforePreviewPng = await renderSinglePreview(job.sourceBytes, req.pageIndex);
+  if (job.resultBytes === undefined) {
+    postWorkerMessage(
+      {
+        type: 'page_preview',
+        jobId: req.jobId,
+        pageIndex: req.pageIndex,
+        beforePreviewPng,
+      },
+      [beforePreviewPng],
+    );
+    return;
+  }
   const afterPreviewPng = await renderSinglePreview(job.resultBytes, req.pageIndex);
   postWorkerMessage(
     {
@@ -321,23 +307,24 @@ globalThis.addEventListener('messageerror', () => {
   });
 });
 
-// Serialize re-initialization with inference so an active session cannot be released mid-job.
 let pending = Promise.resolve();
 globalThis.addEventListener('message', (event: Event) => {
   const data: unknown = Reflect.get(event, 'data');
   if (!isWorkerRequest(data)) return;
-  pending = pending.then(async () => {
-    switch (data.type) {
-      case 'init': return handleInit(data);
-      case 'dispose_job': return handleDisposeJob(data);
-      case 'render_page': return handleRenderPage(data);
-      case 'redact': return handleRedact(data);
-    }
-  }).catch((err: unknown) => {
-    postWorkerMessage({
-      type: 'error',
-      ...(data.type !== 'init' ? { jobId: data.jobId } : {}),
-      message: err instanceof Error ? err.message : String(err),
+  pending = pending
+    .then(async () => {
+      switch (data.type) {
+        case 'init': return handleInit(data);
+        case 'dispose_job': return handleDisposeJob(data);
+        case 'render_page': return handleRenderPage(data);
+        case 'redact': return handleRedact(data);
+      }
+    })
+    .catch((err: unknown) => {
+      postWorkerMessage({
+        type: 'error',
+        ...(data.type !== 'init' ? { jobId: data.jobId } : {}),
+        message: err instanceof Error ? err.message : String(err),
+      });
     });
-  });
 });

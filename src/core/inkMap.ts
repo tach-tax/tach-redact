@@ -81,6 +81,33 @@ export function sampleInkRatioFromLuma(
 }
 
 /**
+ * Returns true ONLY when every pixel in the token's raster box has identical luma (zero contrast,
+ * e.g. true white-on-white text where every pixel is 255). Faint visible gray text (e.g. gray 0.94
+ * or 0.97 on white) has non-zero contrast and ALWAYS returns false.
+ */
+export function hasZeroLumaContrast(
+  luma: LumaImage,
+  box: BBox,
+  scaleX: number,
+  scaleY: number,
+): boolean {
+  const x0 = Math.max(0, Math.min(luma.width - 1, Math.floor(box.x * scaleX)));
+  const y0 = Math.max(0, Math.min(luma.height - 1, Math.floor(box.y * scaleY)));
+  const x1 = Math.max(x0 + 1, Math.min(luma.width, Math.ceil((box.x + box.w) * scaleX)));
+  const y1 = Math.max(y0 + 1, Math.min(luma.height, Math.ceil((box.y + box.h) * scaleY)));
+  if (x1 - x0 < 2 || y1 - y0 < 2) return false;
+  const { data, width } = luma;
+  const first = data[y0 * width + x0] ?? 255;
+  for (let y = y0; y < y1; y += 1) {
+    const row = y * width;
+    for (let x = x0; x < x1; x += 1) {
+      if ((data[row + x] ?? 255) !== first) return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Checks whether a non-OCR token's bounding box contains genuine 2D visible glyph ink on the
  * rule-free mask (not merely a 1-2 pt horizontal or vertical grid line with white text punching
  * holes through it).

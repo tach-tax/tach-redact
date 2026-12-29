@@ -12,13 +12,8 @@ import {
   buildInkMask,
 } from '../src/core/inkMap.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
+import { burnForTestInspection } from './helpers/burnInspect.ts';
 import { createPartialOutlinedW2Pdf, createSyntheticGridLinesW2Pdf } from './helpers/syntheticPdfs.ts';
-
-async function extractText(pdfBytes: Uint8Array): Promise<string> {
-  const pdf = new NodePdfJsAdapter();
-  const pages = await pdf.extractPages(pdfBytes);
-  return pages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
-}
 
 describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotation filtering, no-JPEG bypass, and 2D barcodes', () => {
   it('P0-1 unit: findUnexplainedGlyphClusters returns 0 for a 100-line grid with shaded rects and >= 1 for unexplained glyph polygons', () => {
@@ -101,16 +96,18 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
       page.drawText(boilerplate.slice(105), { x: 40, y: 451 - i * 18, size: 8, font });
     }
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const partialBytes = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(partialBytes, {
       enableNer: false,
       ocrMode: 'auto',
     });
 
+    expect(res.withheld).toBe(true);
     expect(res.report.ocrPages).toEqual([0]);
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
     expect(res.report.countsByCategory.STREET_ADDRESS).toBeGreaterThanOrEqual(1);
-    const outText = await extractText(res.pdfBytes);
+    const { extractedText: outText } = await burnForTestInspection(partialBytes, { enableNer: false, ocrMode: 'auto' });
     expect(outText).not.toContain('XXX-XX-1234');
     expect(outText).not.toContain('JORDAN');
     expect(outText).not.toContain('EVERGREEN');
@@ -122,11 +119,12 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     for (const mode of ['fill', 'stroke'] as const) {
       const pdfBytes = await createPartialOutlinedW2Pdf(mode);
       const res = await redactPdfBufferNode(pdfBytes, { enableNer: false, ocrMode: 'auto' });
+      expect(res.withheld).toBe(true);
       expect(res.report.ocrPages, `OCR did not trigger for partial ${mode}-outlined W-2`).toEqual([0]);
       expect(res.report.countsByCategory.SSN, `SSN missed for ${mode}`).toBeGreaterThanOrEqual(1);
       expect(res.report.countsByCategory.NAME, `NAME missed for ${mode}`).toBeGreaterThanOrEqual(1);
       expect(res.report.countsByCategory.STREET_ADDRESS, `STREET missed for ${mode}`).toBeGreaterThanOrEqual(1);
-      const outText = await extractText(res.pdfBytes);
+      const { extractedText: outText } = await burnForTestInspection(pdfBytes, { enableNer: false, ocrMode: 'auto' });
       expect(outText).not.toContain('XXX-XX-1234');
       expect(outText).not.toContain('JORDAN');
       expect(outText).not.toContain('MAPLE');
@@ -166,12 +164,14 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     form.updateFieldAppearances(font);
     mismatchField.acroField.dict.set(PDFName.of('V'), PDFString.of('900111111'));
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const apBytes = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(apBytes, {
       enableNer: false,
       ocrMode: 'auto',
     });
+    expect(res.withheld).toBe(true);
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(2);
-    const outText = await extractText(res.pdfBytes);
+    const { extractedText: outText } = await burnForTestInspection(apBytes, { enableNer: false, ocrMode: 'auto' });
     expect(outText).not.toContain('000-00-5544');
     expect(outText).not.toContain('000-00-6677');
     expect(outText).toContain('$102,400.00');
@@ -204,13 +204,15 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
       page.drawText(`${i + 1}. ${filler}`, { x: 40, y: 540 - i * 16, size: 8, font });
     }
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const tiledBytes = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(tiledBytes, {
       enableNer: false,
       ocrMode: 'auto',
     });
+    expect(res.withheld).toBe(true);
     expect(res.report.ocrPages).toEqual([0]);
     expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
-    const outText = await extractText(res.pdfBytes);
+    const { extractedText: outText } = await burnForTestInspection(tiledBytes, { enableNer: false, ocrMode: 'auto' });
     expect(outText).not.toContain('000-00-3141');
     expect(outText).toContain('$78,500.00');
   }, 30_000);
@@ -312,15 +314,17 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     rectArr.push(PDFNumber.of(224));
     page.node.set(PDFName.of('Annots'), doc.context.obj([doc.context.register(stickyDict)]));
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const hiddenBytes = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(hiddenBytes, {
       enableNer: false,
       ocrMode: 'auto',
       verifyOutputPixels: false,
     });
+    expect(res.withheld).toBe(true);
     expect(res.report.droppedHiddenTokenCount).toBeGreaterThanOrEqual(1);
-    expect(res.redactedText).not.toContain('SECRET_WHITE_LEAK_TOKEN');
-    expect(res.redactedText).not.toContain('call JORDAN');
-    const outText = await extractText(res.pdfBytes);
+    const { extractedText: outText, redactedText } = await burnForTestInspection(hiddenBytes, { enableNer: false, ocrMode: 'auto' });
+    expect(redactedText).not.toContain('SECRET_WHITE_LEAK_TOKEN');
+    expect(redactedText).not.toContain('call JORDAN');
     expect(outText).not.toContain('SECRET_WHITE_LEAK_TOKEN');
     expect(outText).not.toContain('000-00-9999');
     expect(outText).toContain('$115,000.00');
@@ -399,11 +403,14 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     // 7. Visible underscore-only token on white paper (MUST SURVIVE!)
     page.drawText('___', { x: 300, y: 250, size: 10, font, color: rgb(0, 0, 0) });
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const rectBytes = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(rectBytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
+    expect(res.withheld).toBe(true);
+    const { extractedText: outText, redactedText } = await burnForTestInspection(rectBytes, { enableNer: false, ocrMode: 'never' });
     for (const secret of [
       'SECRET_UNDER_RECT',
       'HIDDENWAGES',
@@ -412,9 +419,8 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
       'TIGHT_CAP_SQUARE',
       'TIGHT_1PT_SQUARE',
     ]) {
-      expect(res.redactedText, `${secret} leaked in redactedText`).not.toContain(secret);
+      expect(redactedText, `${secret} leaked in redactedText`).not.toContain(secret);
     }
-    const outText = await extractText(res.pdfBytes);
     for (const secret of [
       'SECRET_UNDER_RECT',
       'HIDDENWAGES',
@@ -456,12 +462,15 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     const pdf = new NodePdfJsAdapter();
     const ocr = new NodeTesseractOcrAdapter();
     try {
-      const res = await redactPdf(new Uint8Array(await doc.save()), { pdf, canvas, ocr }, { enableNer: false, ocrMode: 'auto' });
+      const jpgPdfBytes = new Uint8Array(await doc.save());
+      const res = await redactPdf(jpgPdfBytes, { pdf, canvas, ocr }, { enableNer: false, ocrMode: 'auto' });
+      expect(res.withheld).toBe(true);
       expect(res.report.countsByCategory.SSN).toBeGreaterThanOrEqual(1);
-      expect(res.redactedText).not.toContain('PRIVATE NOTE');
+      const burned = await burnForTestInspection(jpgPdfBytes, { enableNer: false, ocrMode: 'auto', adapters: { pdf, canvas, ocr } });
+      expect(burned.redactedText).not.toContain('PRIVATE NOTE');
 
       // Verify output raster is STILL solid dark over the vector cover rect region!
-      const outRen = await pdf.renderPageToSurface(res.pdfBytes, 0, 144, 2048, canvas, false);
+      const outRen = await pdf.renderPageToSurface(burned.pdfBytes, 0, 144, 2048, canvas, false);
       const sx = outRen.scaleX ?? outRen.scale;
       const sy = outRen.scaleY ?? outRen.scale;
       const coverInk = outRen.surface.sampleInkRatio(40 * sx, (792 - 596) * sy, 280 * sx, 30 * sy);

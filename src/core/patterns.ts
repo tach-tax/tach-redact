@@ -25,6 +25,9 @@ const DOB_ANCHORED_RE = /\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date|birthd
 const ACCOUNT_ANCHORED_RE = /\b(?:account(?:\s*(?:number|no\.?|id|#))?|acct\.?\s*(?:number|no\.?|#)?|a\/c\s*(?:no\.?|#)?|checking(?:\s*(?:account|acct\.?|number|no\.?|#)|(?=\s*[:#])|(?=\s+[0-9X*•-]{6,}))|savings(?:\s*(?:account|acct\.?|number|no\.?|#)|(?=\s*[:#])|(?=\s+[0-9X*•-]{6,}))|customer\s*(?:number|no\.?|id|#)|control\s*(?:number|no\.?)|loan\s*(?:number|no\.?|#)|policy\s*(?:number|no\.?|#)|client\s*id|member\s*id|driver'?s?\s+licen[cs]e(?:\s*(?:number|no\.?|#|id))?(?:\s+[A-Z]{2})?|passport(?:\s*(?:number|no\.?|#|id))?|(?<!employer(?:'s|s)?\s+)state\s+id(?:\s*(?:number|no\.?|#))?)\s*[:#]?\s*([A-Z0-9*•X][A-Z0-9*•X-]{2,24}(?:\s+(?:(?=[0-9A-Z*•X-]*\d)[0-9A-Z*•X-]{1,12}|X{2,4}(?:-\d{1,4})?)){0,5})\b/gi;
 /** Structured brokerage/bank hyphenated account codes (e.g. CHK-407-0101, MIF-407-0202, PE-8008-RSU, SRB-1010-2025). */
 const STRUCTURED_ACCOUNT_CODE_RE = /\b([A-Za-z]{2,5}-\d{3,5}-[A-Za-z0-9]{2,6})\b/g;
+/** Unmistakable alpha-prefix account/ID shapes (e.g. AB7654321, CTL884129), excluding ISINs. */
+const ALPHA_PREFIX_ACCOUNT_RE = /\b([A-Z]{2,4}\d{5,12})\b/g;
+const SSN_FRAGMENT_RE = /\b(\d{3}-\d{2}-)(?=\s|$)/g;
 const IBAN_RE = /\b([A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{4}){2,7}(?:[\s-]?[A-Z0-9]{1,4})?)\b/g;
 const ROUTING_ANCHORED_RE = /\b(?:routing(?:\s*(?:number|no\.?|#))?|aba(?:\s*(?:number|no\.?|#))?|rtn)\s*[:#]?\s*([0123678]\d{8})\b/gi;
 const IP_PIN_ANCHORED_RE = /\b(?:identity\s+protection\s+pin|ip\s+pin)\s*[:#]?\s*(\d{6})\b/gi;
@@ -471,6 +474,20 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       if (!isPlausibleAccountValue(full)) continue;
       const idx = m.index ?? 0;
       pushMatch(out, counter, line, idx, idx + full.length, 'ACCOUNT_NUMBER', 0.91, 'structured_account');
+    }
+
+    for (const m of normText.matchAll(ALPHA_PREFIX_ACCOUNT_RE)) {
+      const full = m[1] ?? m[0];
+      if (/^[A-Z]{2}\d{10}$/.test(full)) continue; // Avoid 12-char ISIN prefix shape; ISIN checked separately
+      if (NON_ACCOUNT_CODE_PREFIX_RE.test(full)) continue;
+      const idx = m.index ?? 0;
+      pushMatch(out, counter, line, idx, idx + full.length, 'ACCOUNT_NUMBER', 0.92, 'alpha_account_shape');
+    }
+
+    for (const m of normText.matchAll(SSN_FRAGMENT_RE)) {
+      const full = m[1] ?? m[0];
+      const idx = m.index ?? 0;
+      pushMatch(out, counter, line, idx, idx + full.length, 'SSN', 0.92, 'ssn_fragment');
     }
 
     for (const m of normText.matchAll(IP_PIN_ANCHORED_RE)) {

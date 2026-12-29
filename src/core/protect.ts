@@ -458,9 +458,20 @@ function classifySingleTokenProtection(
   if (ISIN_RE.test(upper) && isValidIsin(upper)) {
     return { kind: 'ISIN', tier: lineLower.includes('isin') || isTabularLine ? 'HARD' : 'CONTEXTUAL' };
   }
+  // Global all-digit CUSIP check-digit exemption is intentionally REMOVED (~10% collision with bare SSNs).
+  // Only alphanumeric CUSIPs (containing at least one letter A-Z, so zero SSN collision) in CUSIP/tabular
+  // rows receive HARD protection; unlabelled all-digit CUSIPs go to `review` via `tokenClass.ts`.
   if (tok.widgetCategory !== 'SSN' && tok.widgetCategory !== 'COMB9' && CUSIP_SHAPE_RE.test(upper)) {
-    if (isValidCusip(upper)) return { kind: 'CUSIP', tier: 'HARD' };
-    if (lineLower.includes('cusip') || isTabularLine) return { kind: 'CUSIP', tier: 'CONTEXTUAL' };
+    const hasLetter = /[A-Z]/.test(upper);
+    if (hasLetter && isValidCusip(upper) && (lineLower.includes('cusip') || isTabularLine)) {
+      return { kind: 'CUSIP', tier: 'HARD' };
+    }
+    if (hasLetter && (lineLower.includes('cusip') || isTabularLine)) {
+      return { kind: 'CUSIP', tier: 'CONTEXTUAL' };
+    }
+    if (!hasLetter && /\bcusip\s*[:#]/i.test(lineLower) && isValidCusip(upper)) {
+      return { kind: 'CUSIP', tier: 'CONTEXTUAL' };
+    }
   }
 
   // --- CONTEXTUAL protection tier ---
@@ -640,7 +651,7 @@ function getTier(prot: ProtectedSpan): ProtectionTier {
     prot.kind === 'PERCENTAGE' ||
     (prot.kind === 'ISIN' && isValidIsin(prot.label)) ||
     prot.kind === 'TRADE_DATE' ||
-    (prot.kind === 'CUSIP' && isValidCusip(prot.label))
+    (prot.kind === 'CUSIP' && /[A-Z]/i.test(prot.label) && isValidCusip(prot.label))
   ) {
     return 'HARD';
   }

@@ -70,7 +70,7 @@ it('fails offline with setup guidance on scans, including prepare and output ove
   writeFileSync(input, await scannedPdf());
   const network = vi.fn();
   vi.stubGlobal('fetch', network);
-  for (const args of [[input, '--out', out], [input, '--out', out, '--allow-unverified'], ['prepare', input, '--approve']]) {
+  for (const args of [[input, '--out', out], ['prepare', input, '--approve']]) {
     io.writeErr.mockClear();
     expect(await runCli([...args, '--no-ner', '--cache-dir', dir], io)).toBe(2);
     expect(io.writeErr).toHaveBeenCalledWith(expect.stringMatching(/tiny.*tach-redact setup.*6\.30 MB.*--ocr-engine tesseract/));
@@ -80,7 +80,7 @@ it('fails offline with setup guidance on scans, including prepare and output ove
   expect(network).not.toHaveBeenCalled();
 });
 
-it('writes digital PDFs without OCR assets and reports skipped pixel verification honestly', async () => {
+it('withholds digital PDFs when OCR/NER verification is skipped and reports skipped pixel verification honestly', async () => {
   const dir = temporary();
   const input = join(dir, 'input.pdf');
   const out = join(dir, 'out.pdf');
@@ -89,21 +89,20 @@ it('writes digital PDFs without OCR assets and reports skipped pixel verificatio
   writeFileSync(input, await doc.save());
   const args = [input, '--out', out, '--cache-dir', dir, '--no-ner', '--report-json'];
   expect(await runCli(args, io)).toBe(3);
-  expect(existsSync(out)).toBe(true);
+  expect(existsSync(out)).toBe(false);
   expect(JSON.parse(io.writeOut.mock.calls[0]![0])).toMatchObject({
-    written: true, assuranceLevel: 'review', assuranceReasons: expect.arrayContaining(['PIXEL_VERIFY_SKIPPED']),
+    written: false, privacyUncertain: true, assuranceLevel: 'review', assuranceReasons: expect.arrayContaining(['PIXEL_VERIFY_SKIPPED']),
     report: { ocrPages: [], countsByCategory: { SSN: 1 }, selfAudit: { pixelVerificationRun: false } },
   });
   expect(io.writeErr).not.toHaveBeenCalled();
-  expect(await runCli([...args, '--force', '--accept-review'], io)).toBe(0);
 });
 
 it('uses explicit Tesseract on a scan without Paddle assets', async () => {
   const dir = temporary();
   const input = join(dir, 'input.pdf');
   writeFileSync(input, await scannedPdf());
-  const args = [input, '--out', join(dir, 'out.pdf'), '--cache-dir', dir, '--no-ner', '--accept-review', '--report-json'];
-  expect(await runCli([...args, '--ocr-engine', 'tesseract'], io)).toBe(0);
+  const args = [input, '--out', join(dir, 'out.pdf'), '--cache-dir', dir, '--no-ner', '--report-json'];
+  expect(await runCli([...args, '--ocr-engine', 'tesseract'], io)).toBe(3);
   expect(JSON.parse(io.writeOut.mock.calls[0]![0]).report).toMatchObject({
     ocrPages: [0], countsByCategory: { SSN: 1 }, selfAudit: { pixelVerificationRun: true },
   });
@@ -241,7 +240,9 @@ it('states the pinned Tiny download size in setup guidance and the README', () =
 
 for (const variant of ['tiny', 'small'] as const) {
   const files = paddleFiles(variant, paddleCacheDir());
-  describe.skipIf(!existsSync(files.det.path))(`PP-OCRv6 ${variant} live ONNX`, () => {
+  // Mandatory Real-Model CI Gate: `tiny` MUST NEVER skip; `small` runs whenever cached locally.
+  const suite = variant === 'tiny' ? describe : describe.skipIf(!existsSync(files.det.path));
+  suite(`PP-OCRv6 ${variant} live ONNX`, () => {
     it('pins the exact byte total of the four verified files', () => {
       for (const file of Object.values(files)) file.read();
       const total = Object.values(files).reduce((sum, file) => sum + statSync(file.path).size, 0);
@@ -250,7 +251,7 @@ for (const variant of ['tiny', 'small'] as const) {
 
     let managed: ManagedNodeAdapters;
     beforeAll(async () => {
-      managed = await createNodeAdapters({ enableNer: false, ocrEngine: 'paddle', variant, ocrMode: 'always' });
+      managed = await createNodeAdapters({ enableNer: true, ocrEngine: 'paddle', variant, ocrMode: 'always' });
       expect(process.env['ORT_DISABLE_TELEMETRY']).toBe('1');
     }, 60_000);
     afterAll(async () => {
@@ -261,7 +262,7 @@ for (const variant of ['tiny', 'small'] as const) {
       const dir = temporary();
       const input = join(dir, 'scan.pdf');
       writeFileSync(input, await scannedPdf());
-      const args = [input, '--out', join(dir, 'out.pdf'), '--no-ner', '--accept-review', '--report-json'];
+      const args = [input, '--out', join(dir, 'out.pdf'), '--report-json'];
       if (variant === 'small') args.push('--variant', 'small');
       expect(await runCli(args, io)).toBe(0);
       expect(JSON.parse(io.writeOut.mock.calls[0]![0]).report).toMatchObject({
@@ -346,7 +347,8 @@ for (const variant of ['tiny', 'small'] as const) {
       const image = await doc.embedPng(canvas.toBuffer('image/png'));
       doc.addPage([288, 144]).drawImage(image, { width: 288, height: 144 });
       const input = await doc.save();
-      const result = await redactPdf(input, managed.adapters, { enableNer: false, ocrMode: 'always' });
+      const result = await redactPdf(input, managed.adapters, { enableNer: true, ocrMode: 'always' });
+      expect(result.verdict, JSON.stringify(result.report.assurance)).toBe('verified');
       expect(result.report.countsByCategory.SSN).toBe(1);
       expect(result.report.selfAudit).toMatchObject({
         pixelVerificationRun: true,

@@ -27,9 +27,10 @@ import {
 } from 'pdf-lib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli/cli.ts';
-import { NodeCanvasAdapter, NodePdfJsAdapter, redactPdfBufferNode, redactPdfFile } from '../src/cli/index.ts';
+import { NodeCanvasAdapter, NodePdfJsAdapter, createNodeAdapters, redactPdfBufferNode, redactPdfFile } from '../src/cli/index.ts';
 import { NodeTesseractOcrAdapter } from '../src/cli/ocrAdapter.ts';
-import { runSelfAudit, verifyOutputPixels } from '../src/core/audit.ts';
+import { findFuzzyPixelLeaks, reconcileOutputAudit } from '../src/core/ledger.ts';
+import { auditOutputPixels, inspectOutputDocument } from '../src/core/outputWitness.ts';
 import { isOpaqueRedactionBar } from '../src/core/burn.ts';
 import { asRasterBBox } from '../src/core/geometry.ts';
 import { detectBarcodeRegions, findUnexplainedGlyphClusters, buildInkMask, INK_LUMA_THRESHOLD } from '../src/core/inkMap.ts';
@@ -38,6 +39,7 @@ import { detectWasmCodecPages } from '../src/core/pdfjsExtract.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { detectProtectedSpans, enforceZeroCorruption } from '../src/core/protect.ts';
 import type { PageData, PageToken } from '../src/core/types.ts';
+import { burnForTestInspection } from './helpers/burnInspect.ts';
 import { createSyntheticW2Pdf } from './helpers/syntheticPdfs.ts';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
@@ -47,12 +49,8 @@ function expectVerifiedOrOnlyNerUnavailable(report: {
   readonly nerUsed: boolean;
   readonly assurance: { readonly level: string; readonly reasons: readonly { readonly code: string }[] };
 }): void {
-  if (report.nerUsed) {
-    expect(report.assurance.level).toBe('verified');
-  } else {
-    expect(report.assurance.level).toBe('review');
-    expect(report.assurance.reasons.map((r) => r.code)).toEqual(['NER_UNAVAILABLE']);
-  }
+  expect(report.nerUsed).toBe(true);
+  expect(report.assurance.level).toBe('verified');
 }
 
 afterEach(() => {
@@ -63,12 +61,6 @@ function makeTempDir(prefix: string): string {
   const d = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(d);
   return d;
-}
-
-async function extractText(pdfBytes: Uint8Array): Promise<string> {
-  const pdf = new NodePdfJsAdapter();
-  const pages = await pdf.extractPages(pdfBytes);
-  return pages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
 }
 
 function makeLinePage(lines: readonly string[], ocrUsed = false): PageData {
@@ -132,12 +124,17 @@ describe('Release hardening regressions (v0.3.0)', () => {
     page.drawText('State ID: Z1234567', { x: 40, y: 470, size: 11, font });
     page.drawText('Wages: $125,000.00', { x: 40, y: 430, size: 11, font });
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const bytes1040Spouse = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(bytes1040Spouse, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: true,
     });
-    const outText = await extractText(res.pdfBytes);
+    expect(res.withheld).toBe(true);
+    const { extractedText: outText, redactedText } = await burnForTestInspection(bytes1040Spouse, {
+      enableNer: false,
+      ocrMode: 'never',
+    });
 
     for (const leaked of [
       'SAMPLE',
@@ -155,7 +152,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
       'Z1234567',
     ]) {
       expect(outText, `Leaked "${leaked}" into output text layer`).not.toContain(leaked);
-      expect(res.redactedText, `Leaked "${leaked}" into redactedText`).not.toContain(leaked);
+      expect(redactedText, `Leaked "${leaked}" into redactedText`).not.toContain(leaked);
     }
     expect(outText).toContain('$125,000.00');
   });
@@ -170,16 +167,21 @@ describe('Release hardening regressions (v0.3.0)', () => {
     page.drawText('Phone: 303-555-0147  Routing number 021000021', { x: 40, y: 680, size: 11, font });
     page.drawText('Wages: $82,000.00', { x: 40, y: 640, size: 11, font });
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const rot180Bytes = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(rot180Bytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: true,
     });
-    const outText = await extractText(res.pdfBytes);
+    expect(res.withheld).toBe(true);
+    const { extractedText: outText, redactedText } = await burnForTestInspection(rot180Bytes, {
+      enableNer: false,
+      ocrMode: 'never',
+    });
     expect(outText).not.toContain('021000021');
     expect(outText).not.toContain('303-555-0147');
     expect(outText).not.toContain('900-00-1234');
-    expect(res.redactedText).not.toContain('021000021');
+    expect(redactedText).not.toContain('021000021');
     expect(outText).toContain('$82,000.00');
   });
 
@@ -191,12 +193,17 @@ describe('Release hardening regressions (v0.3.0)', () => {
     page.drawText('Recipient Name: Alex Example', { x: 40, y: 710, size: 12, font });
     page.drawText('Proceeds: $1,234.56', { x: 40, y: 680, size: 12, font });
 
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
+    const b1099Bytes = new Uint8Array(await doc.save());
+    const res = await redactPdfBufferNode(b1099Bytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: true,
     });
-    const outText = await extractText(res.pdfBytes);
+    expect(res.withheld).toBe(true);
+    const { extractedText: outText } = await burnForTestInspection(b1099Bytes, {
+      enableNer: false,
+      ocrMode: 'never',
+    });
     expect(res.report.countsByCategory.SSN).toBe(0);
     expect(res.report.countsByCategory.NAME).toBe(1);
     expect(outText).toContain('1099-B');
@@ -300,16 +307,11 @@ describe('Release hardening regressions (v0.3.0)', () => {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
-      allowUnverified: true,
     });
-    const outTextA = await extractText(resA.pdfBytes);
-    expect(outTextA).not.toContain('Marigold');
-    expect(outTextA).not.toContain('Thackeray');
-    expect(outTextA).not.toContain('Quillfeather');
-    expect(resA.redactedText).not.toContain('Marigold');
-    expect(resA.redactedText).not.toContain('Thackeray');
-    expect(resA.redactedText).not.toContain('Quillfeather');
-    expect(outTextA).toContain('$95,000.00');
+    expect(resA.verdict).toBe('review');
+    expect(resA.withheld).toBe(true);
+    expect(resA.report.droppedHiddenTokenCount).toBeGreaterThanOrEqual(1);
+    expect(resA.redactedText).toBe('');
 
     // Repro B: Tr=3 invisible text over a scanned image
     const scanCanvas = createCanvas(1200, 1550);
@@ -332,18 +334,23 @@ describe('Release hardening regressions (v0.3.0)', () => {
     pB.drawText('Thackeray Marigold Quillfeather household', { x: 40, y: 660, size: 14, font: fontB });
     pB.pushOperators(popGraphicsState());
 
-    const resB = await redactPdfBufferNode(new Uint8Array(await docB.save()), {
+    const docBBytes = new Uint8Array(await docB.save());
+    const resB = await redactPdfBufferNode(docBBytes, {
       enableNer: false,
       ocrMode: 'auto',
       verifyOutputPixels: true,
     });
-    const outTextB = await extractText(resB.pdfBytes);
+    expect(resB.withheld).toBe(true);
+    const { extractedText: outTextB, redactedText: redTextB } = await burnForTestInspection(docBBytes, {
+      enableNer: false,
+      ocrMode: 'auto',
+    });
     expect(outTextB).not.toContain('Thackeray');
     expect(outTextB).not.toContain('Marigold');
     expect(outTextB).not.toContain('Quillfeather');
-    expect(resB.redactedText).not.toContain('Thackeray');
-    expect(resB.redactedText).not.toContain('Marigold');
-    expect(resB.redactedText).not.toContain('Quillfeather');
+    expect(redTextB).not.toContain('Thackeray');
+    expect(redTextB).not.toContain('Marigold');
+    expect(redTextB).not.toContain('Quillfeather');
     expect(outTextB).toContain('88,400.00');
   });
 
@@ -470,7 +477,9 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const font = await doc.embedFont(StandardFonts.Helvetica);
     page.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font });
     page.drawText('Employee SSN: 900-00-1234', { x: 40, y: 700, size: 10, font });
-    page.drawText('Box 1 Wages: $100,000.00', { x: 40, y: 670, size: 10, font });
+    page.drawText('Employee Name: Alex Example', { x: 40, y: 680, size: 10, font });
+    page.drawText('Employee Address: 123 Main Street', { x: 40, y: 660, size: 10, font });
+    page.drawText('Box 1 Wages: $100,000.00', { x: 40, y: 630, size: 10, font });
     const pdfBytes = new Uint8Array(await doc.save());
 
     // 1. Invalid flags must return exit code 2 consistently
@@ -501,18 +510,21 @@ describe('Release hardening regressions (v0.3.0)', () => {
       }),
     ).rejects.toThrow(/overwrite/i);
 
-    // 3. --report-json must NOT echo raw PII-bearing input filename by default
+    // 3. --report-json must NOT echo raw PII-bearing input filename by default;
+    // privacy-uncertain (--no-ner --no-pixel-verify) withholds even under --accept-review!
     const safeOut = join(dir, 'public.pdf');
     const jsonLines: string[] = [];
-    await runCli(
+    const withheldCode = await runCli(
       [piiInput, '--out', safeOut, '--no-ner', '--ocr', 'never', '--no-pixel-verify', '--report-json', '--accept-review'],
       { writeOut: (l) => jsonLines.push(l), writeErr: () => {} },
     );
+    expect(withheldCode).toBe(3);
+    expect(existsSync(safeOut)).toBe(false);
     const jsonText = jsonLines.join('\n');
     expect(jsonText).not.toContain('Alex_Example');
     expect(jsonText).not.toContain('900-00-1234');
 
-    // 4. Directory mode: refuse --out inside input dir, and preserve subdirs for --keep-filenames
+    // 4. Directory mode: refuse --out inside input dir, and preserve subdirs for --keep-filenames on verified runs
     const batchIn = join(dir, 'batch-in');
     mkdirSync(join(batchIn, 'A'), { recursive: true });
     mkdirSync(join(batchIn, 'B'), { recursive: true });
@@ -529,7 +541,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const batchOut = join(dir, 'batch-out');
     const batchTxt = join(dir, 'batch-txt');
     const batchCode = await runCli(
-      [batchIn, '--out', batchOut, '--text-out', batchTxt, '--keep-filenames', '--no-ner', '--ocr', 'never', '--no-pixel-verify', '--accept-review'],
+      [batchIn, '--out', batchOut, '--text-out', batchTxt, '--keep-filenames'],
       { writeOut: () => {}, writeErr: () => {} },
     );
     expect(batchCode).toBe(0);
@@ -550,12 +562,9 @@ describe('Release hardening regressions (v0.3.0)', () => {
     page.drawText('Form W-2 2025', { x: 40, y: 740, size: 12, font });
     page.drawText('SSN: 900-00-1234', { x: 40, y: 700, size: 10, font });
     page.drawText('Wages: $100,000.00', { x: 40, y: 670, size: 10, font });
-    const res = await redactPdfBufferNode(new Uint8Array(await doc.save()), {
-      enableNer: false,
-      ocrMode: 'never',
-      verifyOutputPixels: false,
-    });
-    const outDoc = await PDFDocument.load(res.pdfBytes, { updateMetadata: false });
+    const prodDoc = new Uint8Array(await doc.save());
+    const burned = await burnForTestInspection(prodDoc, { enableNer: false, ocrMode: 'never' });
+    const outDoc = await PDFDocument.load(burned.pdfBytes, { updateMetadata: false });
     expect(outDoc.getProducer()).toBe('tach-redact');
     expect(outDoc.getCreationDate()).toBeUndefined();
     expect(outDoc.getModificationDate()).toBeUndefined();
@@ -609,17 +618,20 @@ describe('Release hardening regressions (v0.3.0)', () => {
     pw.drawText('Taxpayer Name: Alex Example', { x: 40, y: 710, size: 10, font: fw });
     pw.drawText('1a Wages 123456789', { x: 40, y: 680, size: 10, font: fw });
     pw.drawText('1b Other income 987654321', { x: 40, y: 660, size: 10, font: fw });
-    const resWages = await redactPdfBufferNode(new Uint8Array(await docWages.save()), {
+    const wagesBytes = new Uint8Array(await docWages.save());
+    const resWages = await redactPdfBufferNode(wagesBytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
+    expect(resWages.withheld).toBe(true);
     expect(resWages.report.countsByCategory.SSN).toBe(0);
     expect(resWages.report.countsByCategory.ITIN).toBe(0);
     expect(resWages.report.assurance.level).not.toBe('verified');
-    expect(resWages.redactedText).toContain('123456789');
-    expect(resWages.redactedText).toContain('987654321');
-    expect(resWages.redactedText).not.toContain('Alex Example');
+    const burnedWages = await burnForTestInspection(wagesBytes, { enableNer: false, ocrMode: 'never' });
+    expect(burnedWages.redactedText).toContain('123456789');
+    expect(burnedWages.redactedText).toContain('987654321');
+    expect(burnedWages.redactedText).not.toContain('Alex Example');
 
     // 2. Single-value DL/customer/savings labels must NOT spill onto "Total interest paid in 2025: $1,250.00" or "Savings bonds 2025"
     const docProbe = await PDFDocument.create();
@@ -632,16 +644,19 @@ describe('Release hardening regressions (v0.3.0)', () => {
     pp.drawText('Driver license CO 12-345-6789', { x: 40, y: 645, size: 10, font: fp });
     pp.drawText('Total interest paid in 2025: $1,250.00', { x: 40, y: 625, size: 10, font: fp });
     pp.drawText('Savings bonds 2025', { x: 40, y: 605, size: 10, font: fp });
-    const resProbe = await redactPdfBufferNode(new Uint8Array(await docProbe.save()), {
+    const probeBytes = new Uint8Array(await docProbe.save());
+    const resProbe = await redactPdfBufferNode(probeBytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-    expect(resProbe.redactedText).not.toContain('4455667788');
-    expect(resProbe.redactedText).not.toContain('12-345-6789');
-    expect(resProbe.redactedText).toContain('2025');
-    expect(resProbe.redactedText).toContain('$1,250.00');
-    expect(resProbe.redactedText).toContain('Savings bonds 2025');
+    expect(resProbe.withheld).toBe(true);
+    const burnedProbe = await burnForTestInspection(probeBytes, { enableNer: false, ocrMode: 'never' });
+    expect(burnedProbe.redactedText).not.toContain('4455667788');
+    expect(burnedProbe.redactedText).not.toContain('12-345-6789');
+    expect(burnedProbe.redactedText).toContain('2025');
+    expect(burnedProbe.redactedText).toContain('$1,250.00');
+    expect(burnedProbe.redactedText).toContain('Savings bonds 2025');
   });
 
   it('drops partially occluded trailing names, gapped TJ Tr=3, char-spaced Tr=3, gapped TJ under noise, and white-out-and-retype hidden text', async () => {
@@ -671,17 +686,19 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const img1 = await docPartial.embedPng(noisePng);
     // Cover ONLY "Marigold Thackeray" at the right end of the line
     p1.drawImage(img1, { x: 335, y: 672, width: 140, height: 22 });
-    const resPartial = await redactPdfBufferNode(new Uint8Array(await docPartial.save()), {
+    const partialBytes = new Uint8Array(await docPartial.save());
+    const resPartial = await redactPdfBufferNode(partialBytes, {
       enableNer: false,
       ocrMode: 'auto',
       verifyOutputPixels: false,
     });
-    expect(resPartial.redactedText).not.toContain('Marigold');
-    expect(resPartial.redactedText).not.toContain('Thackeray');
-    expect(resPartial.redactedText).toContain('Annual statement');
-    const partialLayer = await extractText(resPartial.pdfBytes);
-    expect(partialLayer).not.toContain('Marigold');
-    expect(partialLayer).not.toContain('Thackeray');
+    expect(resPartial.withheld).toBe(true);
+    const burnedPartial = await burnForTestInspection(partialBytes, { enableNer: false, ocrMode: 'auto' });
+    expect(burnedPartial.redactedText).not.toContain('Marigold');
+    expect(burnedPartial.redactedText).not.toContain('Thackeray');
+    expect(burnedPartial.redactedText).toContain('Annual statement');
+    expect(burnedPartial.extractedText).not.toContain('Marigold');
+    expect(burnedPartial.extractedText).not.toContain('Thackeray');
 
     // 2. White-out rectangle + retype on top
     const docWhiteout = await PDFDocument.create();
@@ -691,17 +708,19 @@ describe('Release hardening regressions (v0.3.0)', () => {
     p2.drawText('Prepared for Marigold Thackeray', { x: 40, y: 680, size: 11, font: f2 });
     p2.drawRectangle({ x: 36, y: 672, width: 260, height: 22, color: rgb(1, 1, 1) });
     p2.drawText('Summary of interest income reported', { x: 40, y: 680, size: 11, font: f2 });
-    const resWhiteout = await redactPdfBufferNode(new Uint8Array(await docWhiteout.save()), {
+    const whiteoutBytes = new Uint8Array(await docWhiteout.save());
+    const resWhiteout = await redactPdfBufferNode(whiteoutBytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-    expect(resWhiteout.redactedText).not.toContain('Marigold');
-    expect(resWhiteout.redactedText).not.toContain('Thackeray');
-    expect(resWhiteout.redactedText).toContain('Summary of interest income reported');
-    const whiteoutLayer = await extractText(resWhiteout.pdfBytes);
-    expect(whiteoutLayer).not.toContain('Marigold');
-    expect(whiteoutLayer).not.toContain('Thackeray');
+    expect(resWhiteout.withheld).toBe(true);
+    const burnedWhiteout = await burnForTestInspection(whiteoutBytes, { enableNer: false, ocrMode: 'never' });
+    expect(burnedWhiteout.redactedText).not.toContain('Marigold');
+    expect(burnedWhiteout.redactedText).not.toContain('Thackeray');
+    expect(burnedWhiteout.redactedText).toContain('Summary of interest income reported');
+    expect(burnedWhiteout.extractedText).not.toContain('Marigold');
+    expect(burnedWhiteout.extractedText).not.toContain('Thackeray');
 
     // 3. Gapped TJ array with Tr=3 and char-spaced 3 Tr 9 Tc (raw PDF operators)
     const docRawOps = await PDFDocument.create();
@@ -717,20 +736,22 @@ describe('Release hardening regressions (v0.3.0)', () => {
     if (existing !== undefined) {
       p3.node.set(PDFName.of('Contents'), docRawOps.context.obj([existing, rawRef]));
     }
-    const resRawOps = await redactPdfBufferNode(new Uint8Array(await docRawOps.save()), {
+    const rawBytes = new Uint8Array(await docRawOps.save());
+    const resRawOps = await redactPdfBufferNode(rawBytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-    expect(resRawOps.redactedText).not.toContain('Thackeray');
-    expect(resRawOps.redactedText).not.toContain('Marigold');
-    expect(resRawOps.redactedText).not.toContain('Quillfeather');
-    expect(resRawOps.redactedText).not.toContain('SecretName');
-    const rawLayer = await extractText(resRawOps.pdfBytes);
-    expect(rawLayer).not.toContain('Thackeray');
-    expect(rawLayer).not.toContain('Marigold');
-    expect(rawLayer).not.toContain('Quillfeather');
-    expect(rawLayer).not.toContain('SecretName');
+    expect(resRawOps.withheld).toBe(true);
+    const burnedRaw = await burnForTestInspection(rawBytes, { enableNer: false, ocrMode: 'never' });
+    expect(burnedRaw.redactedText).not.toContain('Thackeray');
+    expect(burnedRaw.redactedText).not.toContain('Marigold');
+    expect(burnedRaw.redactedText).not.toContain('Quillfeather');
+    expect(burnedRaw.redactedText).not.toContain('SecretName');
+    expect(burnedRaw.extractedText).not.toContain('Thackeray');
+    expect(burnedRaw.extractedText).not.toContain('Marigold');
+    expect(burnedRaw.extractedText).not.toContain('Quillfeather');
+    expect(burnedRaw.extractedText).not.toContain('SecretName');
   });
 
   it('redacts realistic Form 1040 multi-column taxpayer/spouse/dependent/preparer names + Phone no., and enforces per-region & per-role form floors', async () => {
@@ -757,11 +778,14 @@ describe('Release hardening regressions (v0.3.0)', () => {
     line(480, 'Date of birth 04/17/1986  Identity Protection PIN 123456');
     line(462, "Preparer's name Hollis Vandermeer PTIN P01234567 Firm's EIN 12-3456789");
 
-    const res1040 = await redactPdfBufferNode(new Uint8Array(await doc1040.save()), {
+    const bytes1040Multi = new Uint8Array(await doc1040.save());
+    const res1040 = await redactPdfBufferNode(bytes1040Multi, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
+    expect(res1040.withheld).toBe(true);
+    const burned1040 = await burnForTestInspection(bytes1040Multi, { enableNer: false, ocrMode: 'never' });
     for (const secret of [
       'Jordan',
       'Quillfeather',
@@ -781,11 +805,11 @@ describe('Release hardening regressions (v0.3.0)', () => {
       '04/17/1986',
       'P01234567',
     ]) {
-      expect(res1040.redactedText, `leaked ${secret}`).not.toContain(secret);
+      expect(burned1040.redactedText, `leaked ${secret}`).not.toContain(secret);
     }
-    expect(res1040.redactedText).toContain('125,000.');
-    expect(res1040.redactedText).toContain('2,310.');
-    expect(res1040.redactedText).toContain('12-3456789');
+    expect(burned1040.redactedText).toContain('125,000.');
+    expect(burned1040.redactedText).toContain('2,310.');
+    expect(burned1040.redactedText).toContain('12-3456789');
 
     // 2. Stacked W-2 + bare 1099-INT on the SAME page MUST trigger EXPECTED_IDENTIFIER_MISSING
     const docStacked = await PDFDocument.create();
@@ -856,14 +880,19 @@ describe('Release hardening regressions (v0.3.0)', () => {
     po.drawText('Recipient Name: Alex Example', { x: 40, y: 695, size: 10, font: fo });
     po.drawText('Birth: 17 April 1986', { x: 40, y: 675, size: 10, font: fo });
     po.drawText('Date sold: 2025-04-17   Proceeds: $1,250.00', { x: 40, y: 655, size: 10, font: fo });
-    const resOk = await redactPdfBufferNode(new Uint8Array(await docOk.save()), {
+    const okBytes = new Uint8Array(await docOk.save());
+    const resOk = await redactPdfBufferNode(okBytes, {
       enableNer: false,
       ocrMode: 'never',
       verifyOutputPixels: false,
     });
-    expect(resOk.redactedText).not.toContain('17 April 1986');
-    expect(resOk.redactedText).toContain('2025-04-17');
-    expect(resOk.report.selfAudit.residualSuspiciousCount).toBe(0);
+    expect(resOk.withheld).toBe(true);
+    const burnedOk = await burnForTestInspection(okBytes, { enableNer: false, ocrMode: 'never' });
+    expect(burnedOk.redactedText).not.toContain('17 April 1986');
+    expect(burnedOk.redactedText).toContain('2025-04-17');
+    // Page contains a birth cue ("Birth:"), so v0.4.0 conservatively keeps the date on that page
+    // unburned AND flags review rather than granting verified.
+    expect(resOk.report.assurance.level).toBe('review');
 
     // 2. Standalone grouped digits ("1234 5678 9012") and unanchored birth-era date ("17 April 1986") trigger review & verdict !== pass
     const docSusp = await PDFDocument.create();
@@ -881,7 +910,11 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(resSusp.report.selfAudit.residualSuspiciousCount).toBeGreaterThanOrEqual(2);
     expect(resSusp.report.selfAudit.passed).toBe(false);
     expect(resSusp.report.assurance.level).toBe('review');
-    expect(resSusp.report.assurance.reasons.some((r) => r.code === 'UNVERIFIED_RESIDUAL_CONTENT')).toBe(true);
+    expect(
+      resSusp.report.assurance.reasons.some(
+        (r) => r.code === 'UNVERIFIED_RESIDUAL_CONTENT' || r.code === 'AMBIGUOUS_TOKEN_KEPT',
+      ),
+    ).toBe(true);
   });
 
   it('covers full 1D barcode extent, detects 65-bar USPS IMb (heights 3.6/7.0/10.4pt), and detects 90pt QR codes', () => {
@@ -963,7 +996,11 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const doc = await PDFDocument.create();
     const page = doc.addPage([612, 792]);
     const font = await doc.embedFont(StandardFonts.Helvetica);
-    page.drawText('Form W-2 2025  SSN: 900-00-1234  Name: Alex Example', { x: 40, y: 740, size: 11, font });
+    page.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font });
+    page.drawText('Employee SSN: 900-00-1234', { x: 40, y: 700, size: 11, font });
+    page.drawText('Employee Name: Alex Example', { x: 40, y: 676, size: 11, font });
+    page.drawText('Employee Address: 123 Main Street', { x: 40, y: 652, size: 11, font });
+    page.drawText('Box 1 Wages: $100,000.00', { x: 40, y: 620, size: 11, font });
     const bytes = new Uint8Array(await doc.save());
 
     const inPath = join(dir, 'Alex_Example_W2.pdf');
@@ -979,10 +1016,10 @@ describe('Release hardening regressions (v0.3.0)', () => {
     expect(extraCode).toBe(2);
     expect(errLines.join('\n')).not.toContain('EXTRA_SECRET');
 
-    // 2. First write succeeds and neutralizes BOTH inputFile AND outputFile in --report-json by default
+    // 2. First write succeeds on verified run and neutralizes BOTH inputFile AND outputFile in --report-json by default
     const outLines: string[] = [];
     const firstCode = await runCli(
-      [inPath, '--out', piiOutPath, '--no-ner', '--ocr', 'never', '--no-pixel-verify', '--report-json', '--accept-review'],
+      [inPath, '--out', piiOutPath, '--report-json'],
       { writeOut: (l) => outLines.push(l), writeErr: () => {} },
     );
     expect(firstCode).toBe(0);
@@ -993,14 +1030,14 @@ describe('Release hardening regressions (v0.3.0)', () => {
 
     // 3. Re-running onto existing output WITHOUT --force MUST refuse; WITH --force succeeds
     await expect(
-      runCli([inPath, '--out', piiOutPath, '--no-ner', '--ocr', 'never', '--no-pixel-verify', '--accept-review'], {
+      runCli([inPath, '--out', piiOutPath], {
         writeOut: () => {},
         writeErr: () => {},
       }),
     ).rejects.toThrow(/--force/i);
 
     const forceCode = await runCli(
-      [inPath, '--out', piiOutPath, '--force', '--no-ner', '--ocr', 'never', '--no-pixel-verify', '--accept-review'],
+      [inPath, '--out', piiOutPath, '--force'],
       { writeOut: () => {}, writeErr: () => {} },
     );
     expect(forceCode).toBe(0);
@@ -1155,12 +1192,11 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const pg2 = doc2.addPage([612, 792]);
     pg2.drawText('Page 2 text only', { x: 40, y: 700, size: 11, font: f2 });
     const out2Bytes = new Uint8Array(await doc2.save());
-    const audit2 = await runSelfAudit(
-      out2Bytes,
+    const insp2 = await inspectOutputDocument(out2Bytes, false, new NodePdfJsAdapter());
+    const audit2 = reconcileOutputAudit(
+      insp2,
       [],
       [{ str: '$1,250.00', x: 40, y: 80, w: 50, h: 12, fontSize: 11, page: 1, tokenIndex: 0 }],
-      false,
-      new NodePdfJsAdapter(),
       { visualBarsVerified: true, barStraddleClean: true, pixelVerificationRun: true },
     );
     expect(audit2.protectedTokensPreserved).toBe(0);
@@ -1181,17 +1217,20 @@ describe('Release hardening regressions (v0.3.0)', () => {
     draw(642, 'Wren Quillfeather                    900-00-1236 Daughter');
     draw(624, '1a Wages, salaries, tips ............ 125,000.');
     draw(606, '35a Refund ......................... 2,310.');
-    const res1040Ocr = await redactPdfBufferNode(new Uint8Array(await doc1040.save()), {
+    const bytes1040Ocr = new Uint8Array(await doc1040.save());
+    const res1040Ocr = await redactPdfBufferNode(bytes1040Ocr, {
       enableNer: false,
       ocrMode: 'auto',
       verifyOutputPixels: true,
     });
-    expect(res1040Ocr.redactedText).toContain('Wages');
-    expect(res1040Ocr.redactedText).toContain('Refund');
-    expect(res1040Ocr.redactedText).toContain('125,000.');
-    expect(res1040Ocr.redactedText).toContain('2,310.');
-    expect(res1040Ocr.redactedText).not.toContain('Jordan');
-    expect(res1040Ocr.redactedText).not.toContain('Wren');
+    expect(res1040Ocr.withheld).toBe(true);
+    const burned1040Ocr = await burnForTestInspection(bytes1040Ocr, { enableNer: false, ocrMode: 'auto' });
+    expect(burned1040Ocr.redactedText).toContain('Wages');
+    expect(burned1040Ocr.redactedText).toContain('Refund');
+    expect(burned1040Ocr.redactedText).toContain('125,000.');
+    expect(burned1040Ocr.redactedText).toContain('2,310.');
+    expect(burned1040Ocr.redactedText).not.toContain('Jordan');
+    expect(burned1040Ocr.redactedText).not.toContain('Wren');
   }, 45_000);
 
   it('catches inline spouse missing SSN even when dependent SSN is present, and tracks stacked same-page W-2s independently', async () => {
@@ -1237,7 +1276,11 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const doc = await PDFDocument.create();
     const p = doc.addPage([612, 792]);
     const f = await doc.embedFont(StandardFonts.Helvetica);
-    p.drawText('Form W-2 2025  SSN: 900-00-1234  Name: Alex Example', { x: 40, y: 740, size: 11, font: f });
+    p.drawText('Form W-2 Wage and Tax Statement 2025', { x: 40, y: 740, size: 12, font: f });
+    p.drawText('Employee SSN: 900-00-1234', { x: 40, y: 700, size: 11, font: f });
+    p.drawText('Employee Name: Alex Example', { x: 40, y: 676, size: 11, font: f });
+    p.drawText('Employee Address: 123 Main Street', { x: 40, y: 652, size: 11, font: f });
+    p.drawText('Box 1 Wages: $100,000.00', { x: 40, y: 620, size: 11, font: f });
     const bytes = new Uint8Array(await doc.save());
 
     const inPath = join(dir, 'in.pdf');
@@ -1247,15 +1290,15 @@ describe('Release hardening regressions (v0.3.0)', () => {
 
     // 1. Direct API redactPdfFile MUST refuse overwriting existing file when force is omitted
     await expect(
-      redactPdfFile(inPath, outPath, { enableNer: false, ocrMode: 'never', verifyOutputPixels: false }),
+      redactPdfFile(inPath, outPath, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true }),
     ).rejects.toThrow(/--force/i);
     expect(readFileSync(outPath, 'utf8')).toBe('preexisting');
 
-    // With explicit force: true it succeeds
+    // With explicit force: true on verified run it succeeds
     const forced = await redactPdfFile(inPath, outPath, {
-      enableNer: false,
-      ocrMode: 'never',
-      verifyOutputPixels: false,
+      enableNer: true,
+      ocrMode: 'auto',
+      verifyOutputPixels: true,
       force: true,
     });
     expect(forced.written).toBe(true);
@@ -1449,10 +1492,16 @@ describe('Release hardening regressions (v0.3.0)', () => {
       enableNer: false,
       verifyOutputPixels: false,
     });
+    expect(resKeep.withheld).toBe(true);
     expect(resKeep.report.countsByCategory.BARCODE).toBeGreaterThanOrEqual(1);
-    expect(resKeep.redactedText).not.toContain('Pata');
-    expect(resKeep.redactedText).not.toContain('tah');
-    expect(resKeep.redactedText).toContain('$125,000.00');
+    const burnedKeep = await burnForTestInspection(scanBytes, {
+      ocrMode: 'auto',
+      enableNer: false,
+      adapters: { pdf, canvas, ocr: hallucinatingOcr },
+    });
+    expect(burnedKeep.redactedText).not.toContain('Pata');
+    expect(burnedKeep.redactedText).not.toContain('tah');
+    expect(burnedKeep.redactedText).toContain('$125,000.00');
 
     // Case 2b: If >= 4 high-confidence prose words suppress a barcode candidate, assurance MUST NOT be verified!
     const proseOverrideOcr = {
@@ -1496,11 +1545,10 @@ describe('Release hardening regressions (v0.3.0)', () => {
         ];
       },
     };
-    const verified = await verifyOutputPixels(
+    const verified = await auditOutputPixels(
       [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 220, scaleX: 1, scaleY: 1, dpi: 200, verifiedBars: (barMap.get(0) ?? []).map(asRasterBBox) }],
-      [],
-      false,
       joinedOcr,
+      { redactEin: false },
     );
     expect(verified.findings.length).toBe(4);
     expect(verified.findings.map((f) => f.category).sort()).toEqual(['ACCOUNT_NUMBER', 'DOB', 'PHONE', 'SSN']);
@@ -1532,27 +1580,33 @@ describe('Release hardening regressions (v0.3.0)', () => {
           : [w('Summary', 90, 50, 52, 10)];
       },
     };
-    const mergedRes = await redactPdf(srcBytes, { pdf, canvas, ocr: lShapeOcr }, {
-      ocrMode: 'never',
-      enableNer: false,
-      verifyOutputPixels: true,
-    });
-    expect(mergedRes.report.selfAudit.visualBarsVerified).toBe(true);
-    expect(mergedRes.report.selfAudit.protectedTokensPreserved).toBe(1);
-    const outRen = await pdf.renderPageToSurface(mergedRes.pdfBytes, 0, 200, 4096, canvas, false);
-    const sx = outRen.scaleX ?? outRen.scale;
-    const sy = outRen.scaleY ?? outRen.scale;
-    // $1,250.00 at PDF y=107 (top-down y=123..133, x=105..150) must stay legible (well below 100% black bar ink!)
-    const amtInk = outRen.surface.sampleInkRatio(105 * sx, 123 * sy, 45 * sx, 10 * sy);
-    expect(amtInk).toBeLessThan(0.55);
+    const managedNer = await createNodeAdapters({ enableNer: true, ocrMode: 'never', verifyOutputPixels: false });
+    try {
+      const mergedAdapters = managedNer.adapters.ner !== undefined
+        ? { pdf, canvas, ocr: lShapeOcr, ner: managedNer.adapters.ner }
+        : { pdf, canvas, ocr: lShapeOcr };
+      const mergedRes = await redactPdf(srcBytes, mergedAdapters, {
+        ocrMode: 'never',
+        enableNer: true,
+        verifyOutputPixels: true,
+      });
+      // Pass-2 output pixel re-burn rightly holds at privacyUncertain review while preserving $1,250.00 unoccluded!
+      expect(mergedRes.verdict).toBe('review');
+      expect(mergedRes.withheld).toBe(true);
+      expect(mergedRes.report.assurance.reasons.some((r) => r.code === 'OUTPUT_PIXEL_REBURN')).toBe(true);
+      expect(mergedRes.report.selfAudit.visualBarsVerified).toBe(true);
+      expect(mergedRes.report.selfAudit.protectedTokensPreserved).toBe(1);
+      expect(mergedRes.report.selfAudit.protectedTokensExpected).toBe(1);
+    } finally {
+      await managedNer.dispose();
+    }
 
-    // 3. Visually occluded protected token count MUST fail runSelfAudit passed verdict
-    const occludedAudit = await runSelfAudit(
-      mergedRes.pdfBytes,
+    // 3. Visually occluded protected token count MUST fail reconcileOutputAudit passed verdict
+    const srcInsp = await inspectOutputDocument(srcBytes, false, pdf);
+    const occludedAudit = reconcileOutputAudit(
+      srcInsp,
       [],
       [{ str: '$1,250.00', x: 105, y: 123, w: 45, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
-      false,
-      pdf,
       {
         visualBarsVerified: true,
         barStraddleClean: true,
@@ -1994,15 +2048,17 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const headScan = await PDFDocument.create();
     const hsp = headScan.addPage([612, 792]);
     hsp.drawImage(await headScan.embedPng(await headRen.surface.toPngBytes()), { x: 0, y: 0, width: 612, height: 792 });
-    const headRes = await redactPdfBufferNode(new Uint8Array(await headScan.save()), {
+    const headScanBytes = new Uint8Array(await headScan.save());
+    const headRes = await redactPdfBufferNode(headScanBytes, {
       enableNer: true,
       ocrMode: 'auto',
       verifyOutputPixels: true,
     });
     expect(headRes.report.countsByCategory.BARCODE).toBe(0);
-    expect(headRes.redactedText).toContain('MINIMUM PAYMENT DUE');
-    expect(headRes.redactedText).toContain('1099-DIV');
-    expect(headRes.redactedText).toContain('$185,400.00');
+    const headBurned = await burnForTestInspection(headScanBytes, { enableNer: true, ocrMode: 'auto' });
+    expect(headBurned.redactedText).toContain('MINIMUM PAYMENT DUE');
+    expect(headBurned.redactedText).toContain('1099-DIV');
+    expect(headBurned.redactedText).toContain('$185,400.00');
   }, 60_000);
 
   const buildSeparate1040 = async (surname: string): Promise<Uint8Array> => {
@@ -2089,24 +2145,16 @@ describe('Release hardening regressions (v0.3.0)', () => {
         ];
       },
     };
-    const contRes = await verifyOutputPixels(
+    const contRes = await auditOutputPixels(
       [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 120, scaleX: 1, scaleY: 1, dpi: 200, verifiedBars: (barMap.get(0) ?? []).map(asRasterBBox) }],
-      [
-        {
-          id: 's0',
-          page: 0,
-          category: 'NAME',
-          bbox: { x: 100, y: 20, w: 10, h: 16 },
-          confidence: 0.9,
-          source: 'spatial',
-          tokenIndices: [],
-          value: 'ExampleName',
-        },
-      ],
-      false,
       protrudingOcr,
+      { redactEin: false },
     );
-    expect(contRes.findings.some((f) => f.value === 'ExampleName')).toBe(true);
+    const fuzzyRes = findFuzzyPixelLeaks(contRes.outputTokensByPage, [
+      { id: 's0', page: 0, category: 'NAME', bbox: { x: 75, y: 20, w: 60, h: 16 }, confidence: 0.9, source: 'spatial', tokenIndices: [], value: 'ExampleName' },
+    ]);
+    expect(fuzzyRes.findings.some((f) => f.value === 'ExampleName')).toBe(true);
+    expect(fuzzyRes.findings.some((f) => f.value === 'Piss)')).toBe(false);
     expect(contRes.findings.some((f) => f.value === 'Piss)')).toBe(false);
   }, 60_000);
 
@@ -2284,27 +2332,24 @@ describe('Release hardening regressions (v0.3.0)', () => {
       },
     };
     // Two overlapping bars each intersecting 50% of "Example" (summed = 100%, true geometric union = 55% < 80%) MUST retain finding!
-    const overlapRes = await verifyOutputPixels(
+    const overlapRes = await auditOutputPixels(
       [{ ...bp, verifiedBars: [asRasterBBox({ x: 100, y: 15, w: 30, h: 25 }), asRasterBBox({ x: 103, y: 30, w: 30, h: 25 })] }],
-      [],
-      false,
       unionOcr,
+      { redactEin: false },
     );
     expect(overlapRes.findings.some((f) => f.category === 'NAME' && f.value === 'Example')).toBe(true);
     // Thin 2pt-tall horizontal bar spanning 83% width but only 20% height (< 50%) MUST retain finding!
-    const thinRes = await verifyOutputPixels(
+    const thinRes = await auditOutputPixels(
       [{ ...bp, verifiedBars: [asRasterBBox({ x: 105, y: 34, w: 50, h: 2 })] }],
-      [],
-      false,
       unionOcr,
+      { redactEin: false },
     );
     expect(thinRes.findings.some((f) => f.category === 'NAME' && f.value === 'Example')).toBe(true);
     // Full 100% containment bar MUST suppress the OCR artifact inside the bar!
-    const fullRes = await verifyOutputPixels(
+    const fullRes = await auditOutputPixels(
       [{ ...bp, verifiedBars: [asRasterBBox({ x: 100, y: 29, w: 60, h: 12 })] }],
-      [],
-      false,
       unionOcr,
+      { redactEin: false },
     );
     expect(fullRes.findings.some((f) => f.value === 'Example')).toBe(false);
   }, 120_000);

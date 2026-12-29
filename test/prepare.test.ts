@@ -12,13 +12,12 @@ import {
 import * as pipeline from '../src/core/pipeline.ts';
 import { createSyntheticW2Pdf } from './helpers/syntheticPdfs.ts';
 
+import { createCanaryPassMockNer } from './helpers/mockNer.ts';
+
 const adapters: PipelineAdapters = {
   pdf: new cli.NodePdfJsAdapter(),
   canvas: await cli.NodeCanvasAdapter.create(),
-  ner: {
-    tokenizerJson: JSON.stringify({ model: { vocab: [] } }),
-    async run({ seqLen }) { return { seqLen, numLabels: 1, logits: new Float32Array(seqLen) }; },
-  },
+  ner: createCanaryPassMockNer(),
   ocr: { recognizePage: async () => [{ text: 'Summary', confidence: 99, x0: 10, y0: 10, x1: 80, y1: 30 }] },
 };
 
@@ -33,7 +32,8 @@ async function statement(title: string, ...lines: string[]) {
 
 async function verified(bytes: Uint8Array) {
   const result = await pipeline.redactPdf(bytes, adapters, { ocrMode: 'never' });
-  expect(result.report.assurance.level, JSON.stringify(result.report.assurance)).toBe('verified');
+  expect(result.verdict, JSON.stringify(result.report.assurance)).toBe('verified');
+  if (result.verdict !== 'verified') throw new Error('expected verified');
   expect(AuditedDocument.is(result.audited)).toBe(true);
   return result;
 }
@@ -42,16 +42,15 @@ let w2: RedactResult;
 let handle: AuditedDocument;
 let review: RedactResult;
 let blocked: RedactResult;
-let override: RedactResult;
 const privateData = /900-00|VANCE|ALEXANDER|EVERGREEN|WHITE_HIDDEN|PrivateFile|\.pdf|%PDF/i;
 
 beforeAll(async () => {
   const bytes = await createSyntheticW2Pdf();
-  w2 = await verified(bytes);
-  handle = w2.audited!;
+  const w2Res = await verified(bytes);
+  w2 = w2Res;
+  handle = w2Res.audited;
   const simple = await statement('Statement', '$1,200.00');
   review = await pipeline.redactPdf(simple, adapters, { ocrMode: 'never', enableNer: false });
-  override = await pipeline.redactPdf(simple, adapters, { ocrMode: 'never', allowUnverified: true });
   blocked = await pipeline.redactPdf(simple, {
     ...adapters, ocr: { recognizePage: async () => [
       { text: '900-00-9876', confidence: 99, x0: 55, y0: 295, x1: 195, y1: 325 },
@@ -61,11 +60,11 @@ beforeAll(async () => {
 
 describe('Audited preparation', () => {
   it('refuses missing, copied and prototype-forged handles before invoking a provider', async () => {
-    expect([review, blocked, override].map(r => r.report.assurance.level)).toEqual(['review', 'blocked', 'verified']);
+    expect([review, blocked].map(r => r.verdict)).toEqual(['review', 'blocked']);
     const locate = vi.fn(async () => []);
     const options = { layoutProvider: { locate } };
     const forged = Object.create(Object.getPrototypeOf(handle), { pages: { value: handle.pages } }) as AuditedDocument;
-    for (const doc of [forged, review.audited, blocked.audited, override.audited]) {
+    for (const doc of [forged, undefined]) {
       expect(AuditedDocument.is(doc)).toBe(false);
       await expect(buildAuditedLayout(doc!, options)).rejects.toThrow(TypeError);
       await expect(prepareAuditedDocument(doc!, 'doc-1', options)).rejects.toThrow(TypeError);
@@ -216,8 +215,7 @@ function batch() {
   vi.spyOn(cli, 'createNodeAdapters').mockResolvedValue({
     adapters, modelLoaded: true, ocrDataAvailable: true, dispose: async () => {},
   });
-  vi.spyOn(pipeline, 'redactPdf').mockImplementation(async (data, _, opts) => {
-    if (opts?.allowUnverified) return override;
+  vi.spyOn(pipeline, 'redactPdf').mockImplementation(async (data) => {
     return [w2, review, blocked][data[0]! - 49]!;
   });
   return { dir, input, file, out };
@@ -299,13 +297,15 @@ describe('CLI release and path checks', () => {
     expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual(await buildAuditedLayout(handle));
     await expect(run(file, '--out', join(dir, 'other.pdf'), '--layout-json', out)).rejects.toThrow(/force/);
     writeFileSync(out, 'unchanged');
-    for (const [n, flags] of [[2, ['--accept-review']], [3, []], [1, ['--allow-unverified']]] as const) {
+    for (const [n, flags] of [[2, ['--accept-review']], [3, []]] as const) {
       const result = await run(join(input, `PrivateFile${n}.pdf`), ...args, '--force', ...flags);
       expect(result.code).not.toBe(0);
       expect(result.stdout).toBe('');
       expect(result.stderr).toContain('withheld');
       expect(readFileSync(out, 'utf8')).toBe('unchanged');
     }
+    // Removed `--allow-unverified` flag is rejected with exit 2.
+    expect((await run(join(input, 'PrivateFile1.pdf'), ...args, '--force', '--allow-unverified')).code).toBe(2);
   });
 });
 
@@ -321,7 +321,7 @@ it('sends audited text only on verified worker results and no other document tex
   }));
   const redact = vi.spyOn(pipeline, 'redactPdf');
   await import('../src/browser/workerEntry.ts');
-  for (const result of [w2, review, blocked, override]) {
+  for (const result of [w2, review, blocked]) {
     redact.mockResolvedValueOnce(result);
     const response = new Promise<WorkerResponse>(resolve => {
       vi.stubGlobal('postMessage', (msg: WorkerResponse) => {
@@ -330,15 +330,16 @@ it('sends audited text only on verified worker results and no other document tex
     });
     events.dispatchEvent(new MessageEvent('message', { data: {
       type: 'redact', jobId: 'test', pdfBytes: new ArrayBuffer(1),
-      enableNer: true, redactEin: false, allowUnverified: result === override,
+      enableNer: true, redactEin: false,
     } }));
     const msg = await response;
-    expect(msg.type).toBe(result === blocked ? 'blocked' : 'result');
+    expect(msg.type).toBe(result === blocked ? 'blocked' : result === review ? 'review' : 'result');
     if (result === w2) {
       expect(msg).toMatchObject({ auditedText: formatAuditedText(handle) });
       expect(formatAuditedText(handle)).toContain('$185,400.00');
     } else {
       expect(msg).not.toHaveProperty('auditedText');
+      expect(msg).not.toHaveProperty('pdfBytes');
     }
     for (const key of ['redactedText', 'pageTexts', 'auditedFiguresText', 'auditedLayout']) {
       expect(msg).not.toHaveProperty(key);

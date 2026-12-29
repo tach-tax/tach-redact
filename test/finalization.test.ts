@@ -7,14 +7,11 @@ import { AuditedDocument } from '../src/core/finalize.ts';
 import * as core from '../src/core/index.ts';
 import type { OcrAdapter, OnnxNerAdapter, PageData, PageToken, PdfExtractorAdapter, RedactionSpan } from '../src/core/types.ts';
 
+import { createCanaryPassMockNer } from './helpers/mockNer.ts';
+
 const pdf = new NodePdfJsAdapter();
 const canvas = await NodeCanvasAdapter.create();
-const ner: OnnxNerAdapter = {
-  tokenizerJson: JSON.stringify({ model: { vocab: [] } }),
-  async run({ seqLen }) {
-    return { seqLen, numLabels: 1, logits: new Float32Array(seqLen) };
-  },
-};
+const ner: OnnxNerAdapter = createCanaryPassMockNer();
 const word = (text: string, x: number, y: number) => ({
   text, confidence: 99, x0: x * 200 / 72, y0: y * 200 / 72,
   x1: (x + 62) * 200 / 72, y1: (y + 10) * 200 / 72,
@@ -87,15 +84,17 @@ describe('Final document and raster ownership', () => {
 
   it('exports only audited lines in page order through the browser entry point', async () => {
     const result = await core.redactPdf(await fixture(2), { pdf, canvas, ocr, ner }, { ocrMode: 'never' });
+    expect(result.verdict).toBe('verified');
+    if (result.verdict !== 'verified') throw new Error('expected verified');
     const { formatAuditedText } = await import('../src/browser/index.ts');
-    const text = formatAuditedText(result.audited!);
+    const text = formatAuditedText(result.audited);
     expect(text.split('\n\n')).toEqual([1, 2].map(n => `Page ${n}\nSummary of earnings\nSSN:\n$1,250.00`));
     expect(text).not.toMatch(/900-00|INVISIBLE/);
     // @ts-expect-error Raw results cannot substitute for an audited document.
     expect(() => formatAuditedText(result)).toThrow(TypeError);
   });
 
-  it('issues a nominal, immutable, allowlisted handle only for verified runs without override', async () => {
+  it('issues a nominal, immutable, allowlisted handle only for verified runs and enforces sealed 3-way withholding', async () => {
     const bytes = await fixture();
     const source: PdfExtractorAdapter = {
       renderPageToSurface: pdf.renderPageToSurface.bind(pdf),
@@ -112,8 +111,9 @@ describe('Final document and raster ownership', () => {
     };
     const adapters = { pdf: source, canvas, ocr, ner };
     const result = await core.redactPdf(bytes, adapters, { ocrMode: 'never' });
-    expect(result.report.assurance.level, JSON.stringify(result.report.assurance)).toBe('verified');
-    const handle = result.audited!;
+    expect(result.verdict, JSON.stringify(result.report.assurance)).toBe('verified');
+    if (result.verdict !== 'verified') throw new Error('expected verified');
+    const handle = result.audited;
     expect(handle).toBeInstanceOf(AuditedDocument);
     expect(core).not.toHaveProperty('finalizeRedaction');
     expect(core).not.toHaveProperty('AuditedDocument');
@@ -144,30 +144,33 @@ describe('Final document and raster ownership', () => {
       expect(Object.keys(t.rect).sort()).toEqual(['h', 'w', 'x', 'y']);
       expect(Object.isFrozen(t.rect) && Object.isFrozen(t) && Object.isFrozen(page.tokens)).toBe(true);
     }
-    const override = await core.redactPdf(bytes, adapters, { ocrMode: 'never', allowUnverified: true });
-    expect(override.report.assurance.level).toBe('verified');
-    expect(override).not.toHaveProperty('audited');
     const unchecked = await core.redactPdf(bytes, adapters, { ocrMode: 'never', checkInk: false });
+    expect(unchecked.verdict).toBe('review');
+    expect(unchecked.withheld).toBe(true);
     expect(unchecked).not.toHaveProperty('audited');
     const review = await core.redactPdf(bytes, adapters, { ocrMode: 'never', enableNer: false });
-    expect(review.report.assurance.level).toBe('review');
+    expect(review.verdict).toBe('review');
+    expect(review.withheld).toBe(true);
+    expect(review.pdfBytes.byteLength).toBe(0);
+    expect(review.redactedText).toBe('');
     expect(review).not.toHaveProperty('audited');
   });
 
-  it.each([false, true])('keeps rejected pixel findings blocked with allowUnverified=%s', async (allowUnverified) => {
+  it('keeps rejected pixel findings blocked and withholds bytes unconditionally', async () => {
     const result = await core.redactPdf(await fixture(), {
       pdf, canvas, ner, ocr: { recognizePage: async () => [word('900-00-9876', 20, 101)] },
-    }, { ocrMode: 'never', allowUnverified });
+    }, { ocrMode: 'never' });
     expect(result.report.selfAudit.pixelReburnCount).toBe(0);
     expect(result.report.selfAudit.residualPixelFindings).toBeGreaterThan(0);
     expect(result.report.rejectedProtectedCount).toBeGreaterThan(0);
-    expect(result.report.assurance.level).toBe('blocked');
+    expect(result.verdict).toBe('blocked');
     expect(result.report.assurance.reasons.some((r) => r.code === 'RESIDUAL_PIXEL_FINDING')).toBe(true);
-    expect(result.pdfBytes.length > 0).toBe(allowUnverified);
+    expect(result.pdfBytes.length).toBe(0);
+    expect(result.withheld).toBe(true);
     expect(result).not.toHaveProperty('audited');
   });
 
-  it.each([false, true])('keeps ambiguous input blocked after pixel verification with allowUnverified=%s', async (allowUnverified) => {
+  it('keeps ambiguous input blocked after pixel verification and withholds bytes', async () => {
     let checks = 0;
     const result = await core.redactPdf(await fixture(), {
       pdf, canvas, ner,
@@ -179,15 +182,16 @@ describe('Final document and raster ownership', () => {
         },
         async dispose() {},
       },
-    }, { ocrMode: 'always', allowUnverified });
+    }, { ocrMode: 'always' });
 
-    expect(result.report.assurance.level).toBe('blocked');
+    expect(result.verdict).toBe('blocked');
     expect(result.report.assurance.reasons.some(r => r.code === 'AMBIGUOUS_OCR_FIELD')).toBe(true);
     expect(result.report.selfAudit.pixelVerificationRun).toBe(true);
-    expect(checks).toBe(allowUnverified ? 2 : 1);
-    expect(result.report.selfAudit.pixelReburnCount).toBe(allowUnverified ? 1 : 0);
-    expect(result.report.selfAudit.residualPixelFindings).toBe(allowUnverified ? 0 : 1);
-    expect(result.pdfBytes.length > 0).toBe(allowUnverified);
+    expect(checks).toBe(1);
+    expect(result.report.selfAudit.pixelReburnCount).toBe(0);
+    expect(result.report.selfAudit.residualPixelFindings).toBe(1);
+    expect(result.pdfBytes.length).toBe(0);
+    expect(result.withheld).toBe(true);
     expect(result).not.toHaveProperty('audited');
   });
 
@@ -225,8 +229,9 @@ describe('Final document and raster ownership', () => {
     const burned = await burnAndRebuildPdf(
       bytes, await pdf.extractPages(bytes), [mask(15, 55, 120, 18)], [], pdf, canvas, true,
     );
-    const audit = await core.runSelfAudit(
-      burned.pdfBytes, [{ ...mask(10, 10, 30, 12), value: '東京太郎' }], [], false, pdf,
+    const insp = await core.inspectOutputDocument(burned.pdfBytes, false, pdf);
+    const audit = core.reconcileOutputAudit(
+      insp, [{ ...mask(10, 10, 30, 12), value: '東京太郎' }], [],
       { redactedText: '東京太郎', pixelVerificationRun: true, visualBarsVerified: true, barStraddleClean: true },
     );
     expect(audit.residualPatternCount).toBe(0);

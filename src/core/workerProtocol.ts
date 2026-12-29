@@ -1,5 +1,5 @@
 import type { PaddleAssets } from './assets.ts';
-import type { OcrMode, RedactionReport } from './types.ts';
+import type { AssuranceReason, OcrMode, RedactionReport, RedactResult } from './types.ts';
 
 export type { PaddleAssets, PaddleVariant } from './assets.ts';
 
@@ -26,7 +26,6 @@ export interface RedactPdfRequest {
   readonly enableNer: boolean;
   readonly ocrMode?: OcrMode;
   readonly verifyOutputPixels?: boolean;
-  readonly allowUnverified?: boolean;
 }
 
 export interface RenderPageRequest {
@@ -58,15 +57,34 @@ export interface ProgressWorkerResponse {
   readonly detail: string;
 }
 
-export interface RedactPdfResponse {
+/** Sealed 3-way discriminated union matching core `RedactResult`. */
+export interface VerifiedWorkerResponse {
   readonly type: 'result';
+  readonly verdict: 'verified';
   readonly jobId: string;
   readonly pdfBytes: ArrayBuffer;
-  /**
-   * `formatAuditedText` of the finalization-issued `AuditedDocument`. Present only for
-   * `verified` runs without `allowUnverified`; no other text leaves the worker.
-   */
-  readonly auditedText?: string;
+  readonly auditedText: string;
+  readonly report: RedactionReport;
+  readonly beforePreviewPngs: readonly ArrayBuffer[];
+  readonly afterPreviewPngs: readonly ArrayBuffer[];
+}
+
+export interface PrivacyUncertainReviewWorkerResponse {
+  readonly type: 'review';
+  readonly verdict: 'review';
+  readonly privacyUncertain: true;
+  readonly jobId: string;
+  readonly reasons: readonly AssuranceReason[];
+  readonly report: RedactionReport;
+}
+
+export interface FidelityReviewWorkerResponse {
+  readonly type: 'review';
+  readonly verdict: 'review';
+  readonly privacyUncertain: false;
+  readonly jobId: string;
+  readonly reasons: readonly AssuranceReason[];
+  readonly previewPdfBytes: ArrayBuffer;
   readonly report: RedactionReport;
   readonly beforePreviewPngs: readonly ArrayBuffer[];
   readonly afterPreviewPngs: readonly ArrayBuffer[];
@@ -74,17 +92,24 @@ export interface RedactPdfResponse {
 
 export interface BlockedWorkerResponse {
   readonly type: 'blocked';
+  readonly verdict: 'blocked';
   readonly jobId: string;
+  readonly reasons: readonly AssuranceReason[];
   readonly report: RedactionReport;
-  readonly beforePreviewPngs: readonly ArrayBuffer[];
 }
+
+export type RedactWorkerOutcomeResponse =
+  | VerifiedWorkerResponse
+  | PrivacyUncertainReviewWorkerResponse
+  | FidelityReviewWorkerResponse
+  | BlockedWorkerResponse;
 
 export interface RenderPageResponse {
   readonly type: 'page_preview';
   readonly jobId: string;
   readonly pageIndex: number;
   readonly beforePreviewPng: ArrayBuffer;
-  readonly afterPreviewPng: ArrayBuffer;
+  readonly afterPreviewPng?: ArrayBuffer;
 }
 
 export interface ErrorWorkerResponse {
@@ -96,7 +121,85 @@ export interface ErrorWorkerResponse {
 export type WorkerResponse =
   | InitWorkerResponse
   | ProgressWorkerResponse
-  | RedactPdfResponse
-  | BlockedWorkerResponse
+  | RedactWorkerOutcomeResponse
   | RenderPageResponse
   | ErrorWorkerResponse;
+
+function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(copy).set(bytes);
+  return copy;
+}
+
+/**
+ * Single canonical builder translating a sealed core `RedactResult` into its exact sealed
+ * wire response plus Transferable buffer list. Guarantees zero PDF/text leakage on `blocked`
+ * or `privacyUncertain: true` review results.
+ */
+export function buildRedactWorkerResponse(
+  jobId: string,
+  result: RedactResult,
+  previews: {
+    readonly beforePreviewPngs: readonly ArrayBuffer[];
+    readonly afterPreviewPngs?: readonly ArrayBuffer[];
+  },
+): { readonly message: RedactWorkerOutcomeResponse; readonly transferables: ArrayBuffer[] } {
+  if (result.verdict === 'blocked') {
+    const message: BlockedWorkerResponse = {
+      type: 'blocked',
+      verdict: 'blocked',
+      jobId,
+      reasons: result.reasons,
+      report: result.report,
+    };
+    return { message, transferables: [] };
+  }
+
+  if (result.verdict === 'review') {
+    if (result.privacyUncertain) {
+      const message: PrivacyUncertainReviewWorkerResponse = {
+        type: 'review',
+        verdict: 'review',
+        privacyUncertain: true,
+        jobId,
+        reasons: result.reasons,
+        report: result.report,
+      };
+      return { message, transferables: [] };
+    }
+    const previewPdfBytes = toOwnedArrayBuffer(result.previewPdf);
+    const afterPreviewPngs = previews.afterPreviewPngs ?? [];
+    const message: FidelityReviewWorkerResponse = {
+      type: 'review',
+      verdict: 'review',
+      privacyUncertain: false,
+      jobId,
+      reasons: result.reasons,
+      previewPdfBytes,
+      report: result.report,
+      beforePreviewPngs: previews.beforePreviewPngs,
+      afterPreviewPngs,
+    };
+    return {
+      message,
+      transferables: [previewPdfBytes, ...previews.beforePreviewPngs, ...afterPreviewPngs],
+    };
+  }
+
+  const pdfBytes = toOwnedArrayBuffer(result.pdf);
+  const afterPreviewPngs = previews.afterPreviewPngs ?? [];
+  const message: VerifiedWorkerResponse = {
+    type: 'result',
+    verdict: 'verified',
+    jobId,
+    pdfBytes,
+    auditedText: result.auditedText,
+    report: result.report,
+    beforePreviewPngs: previews.beforePreviewPngs,
+    afterPreviewPngs,
+  };
+  return {
+    message,
+    transferables: [pdfBytes, ...previews.beforePreviewPngs, ...afterPreviewPngs],
+  };
+}

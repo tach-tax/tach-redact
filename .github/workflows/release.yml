@@ -31,28 +31,71 @@ jobs:
             echo "Tag v$TAG_VER does not match package.json version $PKG_VER" >&2
             exit 1
           fi
-      - name: Cache pinned tessdata_fast v4.1.0 eng.traineddata
+      - name: Cache pinned real-model assets (Tesseract, PP-OCRv6 Tiny, Mozilla NER)
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          path: ~/.cache/tach-redact/eng.traineddata
-          key: tessdata-fast-4.1.0-7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2
-      - name: Provision & verify pinned eng.traineddata (SHA-256)
+          path: ~/.cache/tach-redact
+          key: tach-redact-models-v040-7d4322bd-193bab7a-d4d7a4f9
+      - name: Provision & SHA-256 verify pinned eng.traineddata, PP-OCRv6 Tiny, and Mozilla NER
         run: |
-          mkdir -p "$HOME/.cache/tach-redact"
-          DEST="$HOME/.cache/tach-redact/eng.traineddata"
-          EXPECTED="7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"
-          if [ ! -f "$DEST" ]; then
-            curl -fsSL "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata" -o "$DEST"
-          fi
-          echo "$EXPECTED  $DEST" | sha256sum -c -
-          echo "TACH_REDACT_OCR_DATA=$DEST" >> "$GITHUB_ENV"
+          set -euo pipefail
+          CACHE="$HOME/.cache/tach-redact"
+          mkdir -p "$CACHE/ppocrv6/PP-OCRv6_tiny_det_onnx" \
+                   "$CACHE/ppocrv6/PP-OCRv6_tiny_rec_onnx" \
+                   "$CACHE/models/mozilla-smart-pii-v1/onnx"
+
+          fetch_and_verify() {
+            local url="$1" dest="$2" sha="$3"
+            if [ ! -f "$dest" ] || ! echo "$sha  $dest" | sha256sum -c - >/dev/null 2>&1; then
+              curl -fsSL "$url" -o "$dest"
+            fi
+            echo "$sha  $dest" | sha256sum -c -
+          }
+
+          fetch_and_verify \
+            "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata" \
+            "$CACHE/eng.traineddata" \
+            "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"
+
+          fetch_and_verify \
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/main/inference.onnx" \
+            "$CACHE/ppocrv6/PP-OCRv6_tiny_det_onnx/inference.onnx" \
+            "193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8"
+
+          fetch_and_verify \
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/main/inference.yml" \
+            "$CACHE/ppocrv6/PP-OCRv6_tiny_det_onnx/inference.yml" \
+            "3ac018be6f97499a08faa3bbdeb33640968d9307f6736d152902747a9f259593"
+
+          fetch_and_verify \
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.onnx" \
+            "$CACHE/ppocrv6/PP-OCRv6_tiny_rec_onnx/inference.onnx" \
+            "9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6"
+
+          fetch_and_verify \
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.yml" \
+            "$CACHE/ppocrv6/PP-OCRv6_tiny_rec_onnx/inference.yml" \
+            "66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1"
+
+          fetch_and_verify \
+            "https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx/resolve/main/onnx/model_q4.onnx" \
+            "$CACHE/models/mozilla-smart-pii-v1/onnx/model_q4.onnx" \
+            "d4d7a4f984bd57032bc9a8d4c642879d5b460b995a317082f22d6e5d964c0357"
+
+          fetch_and_verify \
+            "https://huggingface.co/Mozilla/smart-pii-redactor-v1-onnx/resolve/main/tokenizer.json" \
+            "$CACHE/models/mozilla-smart-pii-v1/tokenizer.json" \
+            "34db0a1703b637fb1be0fd0a16496d73a0ef728fb37f35bbcfa4936a8f331fe1"
+
+          echo "TACH_REDACT_OCR_DATA=$CACHE/eng.traineddata" >> "$GITHUB_ENV"
+          echo "TACH_REDACT_MODEL_DIR=$CACHE/models/mozilla-smart-pii-v1" >> "$GITHUB_ENV"
       - name: Install strace for zero-network syscall verification
         run: sudo apt-get update && sudo apt-get install -y strace
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      - run: npm test
-      - name: Pre-publish clean-room tarball CLI & strict TS consumer smoke
+      - run: npx vitest run --maxWorkers=2
+      - name: Pre-publish clean-room tarball CLI & strict non-DOM TS consumer smoke
         run: node scripts/smoke-tarball.mjs
       - name: Publish @tach-tax/redact to npm
         run: npm publish --provenance --access public

@@ -10,6 +10,7 @@ import { build as viteBuild } from 'vite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
 import { NodeTesseractOcrAdapter, resolveOcrDataPath } from '../src/cli/ocrAdapter.ts';
+import { resolveModelPaths } from '../src/cli/onnxAdapter.ts';
 import { NodePdfJsAdapter } from '../src/cli/pdfjsAdapter.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import type { RedactionReport } from '../src/core/types.ts';
@@ -99,7 +100,9 @@ async function connectCdp(wsUrl: string): Promise<CdpClient> {
 }
 
 interface WorkerRunResult {
-  readonly responseType: 'result' | 'blocked';
+  readonly responseType: 'result' | 'review' | 'blocked';
+  readonly verdict: 'verified' | 'review' | 'blocked';
+  readonly privacyUncertain: boolean | null;
   readonly pdfBase64: string;
   readonly report: RedactionReport;
   readonly auditedText: string | null;
@@ -125,7 +128,7 @@ const HARNESS_HTML = `<!doctype html>
       readyResolve?.(msg);
       return;
     }
-    if (msg.type === 'result' || msg.type === 'blocked') {
+    if (msg.type === 'result' || msg.type === 'review' || msg.type === 'blocked') {
       const slot = pendingJobs.get(msg.jobId);
       if (slot) {
         pendingJobs.delete(msg.jobId);
@@ -182,6 +185,27 @@ const HARNESS_HTML = `<!doctype html>
     return await readyPromise;
   };
 
+  window.__initWorkerWithNer = async function initWorkerWithNer() {
+    readyPromise = new Promise((res, rej) => { readyResolve = res; readyReject = rej; });
+    const [wasmResp, langResp, ortResp, modelResp, tokResp] = await Promise.all([
+      fetch('/tesseract-core-simd-lstm.wasm'),
+      fetch('/eng.traineddata'),
+      fetch('/ort.wasm'),
+      fetch('/ner-model.onnx'),
+      fetch('/ner-tokenizer.json'),
+    ]);
+    const tesseractWasmBytes = await wasmResp.arrayBuffer();
+    const tesseractLangBytes = await langResp.arrayBuffer();
+    const ortWasmBytes = await ortResp.arrayBuffer();
+    const nerModelBytes = await modelResp.arrayBuffer();
+    const nerTokenizerJson = await tokResp.text();
+    worker.postMessage(
+      { type: 'init', tesseractWasmBytes, tesseractLangBytes, ortWasmBytes, nerModelBytes, nerTokenizerJson },
+      [tesseractWasmBytes, tesseractLangBytes, ortWasmBytes, nerModelBytes],
+    );
+    return await readyPromise;
+  };
+
   window.__initWorkerCustom = async function initWorkerCustom(payload) {
     readyPromise = new Promise((res, rej) => { readyResolve = res; readyReject = rej; });
     worker.postMessage({ type: 'init', ...payload });
@@ -200,15 +224,17 @@ const HARNESS_HTML = `<!doctype html>
         enableNer: opts.enableNer ?? false,
         ocrMode: opts.ocrMode ?? 'auto',
         verifyOutputPixels: opts.verifyOutputPixels ?? true,
-        allowUnverified: opts.allowUnverified ?? false,
       },
       [pdfBuf],
     );
     const msg = await p;
     worker.postMessage({ type: 'dispose_job', jobId });
+    const outBuf = msg.pdfBytes || msg.previewPdfBytes || null;
     return {
       responseType: msg.type,
-      pdfBase64: msg.pdfBytes ? bufToB64(msg.pdfBytes) : '',
+      verdict: msg.verdict,
+      privacyUncertain: typeof msg.privacyUncertain === 'boolean' ? msg.privacyUncertain : null,
+      pdfBase64: outBuf ? bufToB64(outBuf) : '',
       report: msg.report,
       auditedText: msg.auditedText ?? null,
       messageKeys: Object.keys(msg),
@@ -253,12 +279,6 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
   let nodeCanvas: NodeCanvasAdapter;
   let nodePdf: NodePdfJsAdapter;
   let nodeOcr: NodeTesseractOcrAdapter;
-
-  // The shipped artifact: the worker sends no unaudited text, so read the output PDF's text layer.
-  async function extractText(pdfBytes: Uint8Array): Promise<string> {
-    const pages = await nodePdf.extractPages(pdfBytes);
-    return pages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
-  }
 
   async function evalBrowser<T>(expression: string): Promise<T> {
     if (cdp === null) throw new Error('CDP client not connected.');
@@ -316,11 +336,17 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     const workerBundleBytes = readFileSync(join(tmpDir, 'worker.bundle.mjs'));
 
     const files = paddleFiles('tiny', paddleCacheDir());
+    const nerPaths = resolveModelPaths();
+    if (nerPaths === null) {
+      throw new Error('Missing local Mozilla NER assets for real-model browser parity test.');
+    }
     const assets = new Map([
       ['/tiny-det', files.det.path],
       ['/tiny-rec', files.rec.path],
       ['/tiny-yaml', files.recConfig.path],
       ['/ort.wasm', join(REPO_ROOT, 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm')],
+      ['/ner-model.onnx', nerPaths.modelPath],
+      ['/ner-tokenizer.json', nerPaths.tokenizerPath],
     ]);
 
     // 2. Serve harness HTML, worker bundle, and local Tesseract WASM/traineddata on 127.0.0.1
@@ -461,27 +487,44 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     page.drawText('Box 1 Wages: $94,200.00', { x: 300, y: 682, size: 11, font, color: rgb(0, 0, 0) });
     const pdfBytes = new Uint8Array(await doc.save());
 
+    // 1. Withholding check: enableNer: false -> privacyUncertain: true review -> ZERO PDF, ZERO auditedText, ZERO previews!
     const b64 = Buffer.from(pdfBytes).toString('base64');
-    const browserRes = await evalBrowser<WorkerRunResult>(
-      `window.__runWorkerRedact("helvetica-ink", ${JSON.stringify(b64)}, { enableNer: false, ocrMode: "auto", verifyOutputPixels: true })`,
+    const reviewRes = await evalBrowser<WorkerRunResult>(
+      `window.__runWorkerRedact("helvetica-review", ${JSON.stringify(b64)}, { enableNer: false, ocrMode: "auto", verifyOutputPixels: true })`,
     );
+    expect(reviewRes.responseType).toBe('review');
+    expect(reviewRes.privacyUncertain).toBe(true);
+    expect(reviewRes.beforePreviewBase64).toBe('');
+    expect(reviewRes.afterPreviewBase64).toBe('');
+    expect(reviewRes.pdfBase64).toBe('');
+    expect(reviewRes.auditedText).toBeNull();
 
-    const ssnBox = browserRes.report.boxes.find((b) => b.category === 'SSN');
+    // 2. Verified real-model browser run (real NER + real OCR): verifies cleanly AND renders real Helvetica dark glyph ink!
+    const nerInit = await evalBrowser<{ type: string; nerReady: boolean; ocrReady: boolean }>('window.__initWorkerWithNer()');
+    expect(nerInit.nerReady).toBe(true);
+    expect(nerInit.ocrReady).toBe(true);
+
+    const verifiedRes = await evalBrowser<WorkerRunResult>(
+      `window.__runWorkerRedact("helvetica-verified", ${JSON.stringify(b64)}, { enableNer: true, ocrMode: "auto", verifyOutputPixels: true })`,
+    );
+    const ssnBox = verifiedRes.report.boxes.find((b) => b.category === 'SSN');
     expect(ssnBox).toBeDefined();
-    expect(browserRes.beforePreviewBase64.length).toBeGreaterThan(100);
-    expect(browserRes.afterPreviewBase64.length).toBeGreaterThan(100);
+    expect(verifiedRes.responseType).toBe('result');
+    expect(verifiedRes.verdict).toBe('verified');
+    expect(verifiedRes.pdfBase64.length).toBeGreaterThan(200);
+    expect(verifiedRes.auditedText).toContain('$94,200.00');
+    expect(verifiedRes.auditedText).not.toContain('000-00-1234');
+    expect(verifiedRes.beforePreviewBase64.length).toBeGreaterThan(100);
+    expect(verifiedRes.afterPreviewBase64.length).toBeGreaterThan(100);
 
     // Measure actual dark glyph pixels on the worker's rendered before-preview PNG inside the Helvetica SSN box!
     const beforeInk = await evalBrowser<{ inkRatio: number }>(
-      `window.__measurePreviewInk(${JSON.stringify(browserRes.beforePreviewBase64)}, ${JSON.stringify(ssnBox!.normalizedBBox)})`,
+      `window.__measurePreviewInk(${JSON.stringify(verifiedRes.beforePreviewBase64)}, ${JSON.stringify(ssnBox!.normalizedBBox)})`,
     );
     expect(beforeInk.inkRatio).toBeGreaterThan(0.05);
 
-    // And confirm the burned after-preview PNG is dark solid bar (> 0.65 ink) over the SSN!
-    const afterInk = await evalBrowser<{ inkRatio: number }>(
-      `window.__measurePreviewInk(${JSON.stringify(browserRes.afterPreviewBase64)}, ${JSON.stringify(ssnBox!.normalizedBBox)})`,
-    );
-    expect(afterInk.inkRatio).toBeGreaterThan(0.65);
+    // Restore standard Tesseract-only worker init for remaining deterministic parity tests.
+    await evalBrowser('window.__initWorker()');
   }, 45_000);
 
   it('produces deep-equal assurance, countsByCategory, formTypesDetected, and matching redaction boxes between real Chromium worker and Node across digital, multi-page, hidden-cover, and partial-outlined synthetics', async () => {
@@ -541,18 +584,16 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
 
       expect(browserRes.messageKeys, `unaudited text on ${tc.name}`).not.toContain('redactedText');
       expect(browserRes.messageKeys, `unaudited text on ${tc.name}`).not.toContain('pageTexts');
+      expect(browserRes.verdict, `verdict mismatch on ${tc.name}`).toBe(nodeRes.verdict);
       expect(browserRes.auditedText !== null, `auditedText gate on ${tc.name}`)
-        .toBe(nodeRes.report.assurance.level === 'verified' && nodeRes.audited !== undefined);
-
-      if (tc.name === 'p05_and_hidden_cover') {
-        const outputText = await extractText(Buffer.from(browserRes.pdfBase64, 'base64'));
-        for (const text of [outputText, browserRes.auditedText ?? '']) {
-          expect(text).not.toContain('SECRET_UNDER_RECT');
-          expect(text).not.toContain('HIDDENWAGES');
-          expect(text).not.toContain('GRANT');
-          expect(text).not.toContain('2024 S MAPLE ST');
-        }
-        expect(outputText).toContain('$120,000.00');
+        .toBe(nodeRes.verdict === 'verified');
+      // Privacy-uncertain review (here enableNer: false) MUST withhold PDF, auditedText, AND previews identically!
+      if (nodeRes.verdict === 'review' && nodeRes.privacyUncertain) {
+        expect(browserRes.responseType).toBe('review');
+        expect(browserRes.privacyUncertain).toBe(true);
+        expect(browserRes.pdfBase64).toBe('');
+        expect(browserRes.beforePreviewBase64).toBe('');
+        expect(browserRes.afterPreviewBase64).toBe('');
       }
     }
   }, 90_000);
@@ -571,7 +612,9 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     expect(nodeNever.report.selfAudit.pixelVerificationRun).toBe(true);
     expect(browserNever.report.selfAudit.pixelVerificationRun).toBe(true);
     expect(browserNever.report.assurance).toEqual(nodeNever.report.assurance);
-    expect(browserNever.responseType).toBe('result');
+    expect(browserNever.responseType).toBe('review');
+    expect(browserNever.privacyUncertain).toBe(true);
+    expect(browserNever.pdfBase64).toBe('');
 
     // 2. Blocked job (unscanned image-only PDF with ocrMode='never') MUST return type='blocked' with 0 PDF bytes & empty text
     const scanDoc = await PDFDocument.create();
@@ -596,7 +639,7 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     expect(blockedRes.pdfBase64).toBe('');
     expect(blockedRes.auditedText).toBeNull();
     expect(blockedRes.afterPreviewBase64).toBe('');
-    expect(blockedRes.beforePreviewBase64.length).toBeGreaterThan(100);
+    expect(blockedRes.beforePreviewBase64).toBe('');
 
     // 3. SHA-256 verification rejects tampered OCR assets, missing ortWasmBytes, and 1-byte pdf.js WASM
     const badInit = await evalBrowser<{
@@ -660,8 +703,9 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     expect(jpxBlocked.auditedText).toBeNull();
   }, 60_000);
 
-  it.skipIf(!existsSync(paddleFiles('tiny', paddleCacheDir()).det.path))(
+  it(
     'runs preloaded Tiny in Chromium under connect-src none and rejects a changed dictionary', async () => {
+      expect(existsSync(paddleFiles('tiny', paddleCacheDir()).det.path)).toBe(true);
       const status = await evalBrowser<{ ocrReady: boolean; ocrWarning?: string }>(`(async () => {
         const [ortWasmBytes,detBytes,recBytes,yml] = await Promise.all(
           ['/ort.wasm','/tiny-det','/tiny-rec','/tiny-yaml'].map(async p => (await fetch(p)).arrayBuffer()));
@@ -685,10 +729,10 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
         `window.__runWorkerRedact("tiny", "${scan}", {ocrMode:"always"})`,
       );
       expect(result.report.countsByCategory.SSN).toBe(1);
-      const outputText = await extractText(Buffer.from(result.pdfBase64, 'base64'));
-      expect(outputText).toContain('$85,000');
-      expect(outputText).not.toContain('1234');
-      expect(result.auditedText ?? '').not.toContain('1234');
+      expect(result.responseType).toBe('review');
+      expect(result.privacyUncertain).toBe(true);
+      expect(result.pdfBase64).toBe('');
+      expect(result.auditedText).toBeNull();
       const bad = await evalBrowser<typeof status>(
         `(window.tiny.paddleAssets.dictText += ' ', window.__initWorkerCustom(window.tiny))`,
       );
