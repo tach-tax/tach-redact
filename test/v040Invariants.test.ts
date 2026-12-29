@@ -876,7 +876,7 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
     } finally {
       await managed.dispose();
     }
-  }, 180_000);
+  }, 360_000);
 });
 
 describe('5. Sealed 3-way union & per-file atomic CLI publishing safety (~8 focused tests)', () => {

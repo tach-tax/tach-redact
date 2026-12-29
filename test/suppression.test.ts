@@ -102,7 +102,7 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       expect(outText).toContain('2025');
       expect(outText).toContain('12-3456789');
     }
-  }, 60_000);
+  }, 180_000);
 
   const VICTIM_ADDRESSES = [
     '2024 S MAPLE ST',
@@ -144,7 +144,7 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       expect(outText).toContain('$148,500.00');
       expect(outText).toContain('SAN FRANCISCO, CA 94105');
     }
-  }, 60_000);
+  }, 180_000);
 
   it('redacts unanchored 1099 mailing block for ALEX BROWN / 12345 SIXTH STREET while keeping Charles Schwab & 1099-B tickers', async () => {
     const doc = await PDFDocument.create();

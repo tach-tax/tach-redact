@@ -94,7 +94,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      - run: npm test
+      - run: npx vitest run --maxWorkers=2
       - name: Pre-publish clean-room tarball CLI & strict non-DOM TS consumer smoke
         run: node scripts/smoke-tarball.mjs
       - name: Publish @tach-tax/redact to npm
