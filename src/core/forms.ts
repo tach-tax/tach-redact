@@ -258,10 +258,10 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
               if (sig.boxCaptionRe.test(occSeg.slice(startI).map((t) => t.str).join(' '))) continue;
             }
           }
-          const sameColHits = rawHits.filter(
-            (h) => h.label === occ.label && Math.abs(h.x - occ.x) < (h.explicitCode !== occ.explicitCode ? 160 : 120),
-          );
-          if (sameColHits.some((h) => Math.abs(occ.y - h.y) < 16 || (!occ.explicitCode && Math.abs(occ.y - h.y) < 48))) {
+          const sameColHits = rawHits.filter((h) => h.label === occ.label && Math.abs(h.x - occ.x) < (h.explicitCode !== occ.explicitCode ? 160 : 120));
+          const dupHit = sameColHits.find((h) => Math.abs(occ.y - h.y) < 16 || ((!occ.explicitCode || !h.explicitCode) && Math.abs(occ.y - h.y) < 48));
+          if (dupHit !== undefined) {
+            if (occ.explicitCode && !dupHit.explicitCode) rawHits[rawHits.indexOf(dupHit)] = { ...dupHit, explicitCode: true };
             continue;
           }
           const lastSameCol = sameColHits[sameColHits.length - 1];
@@ -369,11 +369,14 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
         const instYMin = bands.length > 1 ? yMin : undefined;
         const instYMax = bands.length > 1 ? yMax : undefined;
 
-        const regLines = lines.filter((l) => {
-          const yOk = instYMin === undefined || instYMax === undefined ? true : l.y + l.h >= instYMin && l.y <= instYMax;
-          const xOk = xMin === undefined || xMax === undefined ? true : l.xEnd >= xMin && l.x <= xMax;
-          return yOk && xOk;
-        });
+        const regLines: TextLine[] = lines
+          .filter((l) => (instYMin === undefined || instYMax === undefined || (l.y + l.h >= instYMin && l.y <= instYMax)) && (xMin === undefined || xMax === undefined || (l.xEnd >= xMin && l.x <= xMax)))
+          .map((l) => {
+            if (xMin === undefined || xMax === undefined) return l;
+            const colToks = l.tokens.filter((t) => t.x + t.w * 0.5 >= xMin && t.x + t.w * 0.5 <= xMax);
+            return { ...l, tokens: colToks, text: colToks.map((t) => t.str).join(' ') };
+          })
+          .filter((l) => l.tokens.length > 0);
         const f1040Meta = hit.label === '1040' ? detect1040ExpectedPersonRows(regLines) : undefined;
         const minTins = f1040Meta?.isJoint ? 2 : undefined;
 

@@ -66,7 +66,7 @@ const UNIT_ALNUM_RE = /^(?:\d{1,3}[A-Za-z]|[A-Za-z]\d{1,3})$/;
 const EMPLOYER_EIN_CTX_RE = /\b(?:employer|payer|filer|lender)(?:'s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|id|identification|ein)\b|\bfed(?:eral)?\s*id\b|\bein\b/i;
 const KNOWN_ISSUER_INSTITUTION_RE = /^(?:edward\s+jones|charles\s+schwab|fidelity|vanguard|morgan\s+stanley|goldman\s+sachs|merrill\s+lynch|jpmorgan|wells\s+fargo|bank\s+of\s+america|citibank|e\*?trade|robinhood|betterment|wealthfront|raymond\s+james|ameriprise)(?:\s+[&a-z.,]+){0,3}$/i;
 const NON_EMPLOYER_ID_LABEL_RE =
-  /\b(?:(?:employee|participant|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security)(?:['’]s|s)?\s*(?:id|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)?|\b(?:ssn|tin|itin)\b)(?=\s|$|:)/i;
+  /\b(?:(?:employee|participant|worker|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security)(?:['’]s|s)?\s*(?:id|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)|(?:acct\.?|a\/c)\s*[:#]|\b(?:ssn|tin|itin)\b)(?=\s|$|:)/i;
 
 const WITNESS_INLINE_ROLE_NAME_RE =
   /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer|beneficiary|payee|borrower)(?:'s|s)?\s+name|spouse|preparer|beneficiary|dependent)\s*[:#]\s*([^\n]+)$/i;
@@ -76,7 +76,7 @@ const WITNESS_SALUTATION_RE =
 const ISSUER_HEADER_RE = /\b(?:employer(?:'s|s)?|payer(?:'s|s)?|filer(?:'s|s)?|lender(?:'s|s)?)\s+name\b/i;
 const IRS_TEMPLATE_TOKEN_RE = /^(?:www\.irs\.gov\/form[a-z0-9-]+|(?:1[0-2]|0?[1-9])-(?:19|20)\d{2}|199A|1250|1202|897|28%|2[a-f]|1[a-b])$/i;
 const IRS_TEMPLATE_LINE_RE =
-  /\b(?:unrecap\.?\s*sec\.?\s*1250\b|section\s+1202\b|collectibles\s*\(28%\)|section\s+897\b|section\s+199a\b|rev\.?\s*(?:january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2})[-/\s]+\d{4}\b|www\.irs\.gov\/form[a-z0-9-]*\b|cat\.?\s*no(?:\.|\b)|omb(?:\s+no(?:\.|\b))?\s*[:#]?\s*1545-\d{4}\b)/gi;
+  /\b(?:unrecap\.?\s*sec\.?\s*1250\b|section\s+1202\b|collectibles\s*\(28%\)|section\s+897\b|section\s+199a\b|rev\.?\s*(?:january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2})[-/\s]+\d{4}\b|www\.irs\.gov\/form[a-z0-9-]*\b|cat\.?\s*no(?:\.|\b)|omb(?:\s+(?:no(?:\.|\b)|number\b))?\s*[:#]?\s*1545-\d{4}(?:\s*,\s*1545-\d{4})*\b)/gi;
 
 function stripEdge(s: string): string {
   return s.trim().replace(/^[,;:()[\]"'‘’“”]+|[,;:()[\]"'‘’“”]+$/g, '');
@@ -360,11 +360,11 @@ export function scanOutputPageIndependently(
       const segTokStart = segTokens.slice(0, localIdx).reduce((acc, t) => acc + t.str.length + 1, 0);
       const segTokCs = segTokStart + tok.str.length - tok.str.replace(/^[\s,;:()[\]"'‘’“”]+/, '').length;
       const segTokCe = segTokStart + tok.str.replace(/[\s,;:()[\]"'‘’“”]+$/, '').length;
-      const tokInIrsTemplate = [...segText.matchAll(IRS_TEMPLATE_LINE_RE)].some((m) => segTokCs >= (m.index ?? 0) && segTokCe <= (m.index ?? 0) + m[0].length);
+      const tokInIrsTemplate = [...normalizeTextDashesAndMasks(segText).matchAll(IRS_TEMPLATE_LINE_RE)].some((m) => segTokCs >= (m.index ?? 0) && segTokCe <= (m.index ?? 0) + m[0].length);
       let prefixStart = 0;
       for (let k = localIdx - 1; k >= 0; k -= 1) {
         const ps = normalizeTextDashesAndMasks(stripEdge(segTokens[k]!.str));
-        if (!TAX_YEAR_RE.test(ps) && /\d{2}-\d{7}|\d{3}-\d{2}-\d{4}|\$|\d{4,}/.test(ps)) { prefixStart = k + 1; break; }
+        if (!TAX_YEAR_RE.test(ps) && /\d{2}-\d{7}|\d{3}-\d{2}-\d{4}|\$|\d{4,}|\d{1,3}(?:,\d{3})+|\d+\.\d+/.test(ps)) { prefixStart = k + 1; break; }
       }
       const prefixText = segTokens.slice(prefixStart, localIdx).map((t) => t.str).join(' ');
       const segHasBirthCue = BIRTH_CUE_RE.test(segText);
@@ -374,7 +374,7 @@ export function scanOutputPageIndependently(
       const hasEmployerEinCue =
         EMPLOYER_EIN_CTX_RE.test(prefixText) ||
         (EMPLOYER_EIN_CTX_RE.test(aboveCap) && !NON_EMPLOYER_ID_LABEL_RE.test(prefixText) && !aboveHasIdCue);
-      const sameLineIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (NON_EMPLOYER_ID_LABEL_RE.test(prefixText) || /\bending\b/i.test(segText));
+      const sameLineIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (NON_EMPLOYER_ID_LABEL_RE.test(prefixText) || /\bending\s+in\b/i.test(prefixText));
       const explicitIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (sameLineIdCue || aboveHasIdCue);
       const segHasIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (sameLineIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
 
@@ -401,7 +401,7 @@ export function scanOutputPageIndependently(
       }
 
       // F3 + Opus P1-1: Explicit non-employer ID label OVERRIDES EIN, decimal, comma-grouped, and trailing-dash shapes (bare digits stay ambiguous!).
-      if (explicitIdCue && /\d/.test(norm) && !/^\(?[-+]?\$/.test(raw) && !(ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, false))) {
+      if (explicitIdCue && /\d/.test(norm) && !/^\(?[-+]?\$/.test(raw) && !(localIdx > 0 && segTokens[localIdx - 1]!.str.trim() === '$') && !(ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, false))) {
         if (EIN_RE.test(norm) || DECIMAL_QTY_RE.test(clean) || /^\d+\.\d+[-−]?$/.test(clean) || /^\d{1,3}(?:,\d{3})+(?:\.\d+)?[-−]?$/.test(clean)) {
           const isTinCue = /\b(?:taxpayer\s+id|ssn|tin|itin|social\s+security)\b/i.test(`${prefixText} ${aboveCap}`);
           pushFinding(tok, isTinCue ? 'SSN' : 'ACCOUNT_NUMBER', 'witness_labelled_id'); continue;

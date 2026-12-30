@@ -617,8 +617,8 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       }
     }
 
-    // Round-10 Seam C regressions (Codex P0-1 & P1-1):
-    // 1. Codex P0-1: Detached '-' before already-signed "($500.00)" MUST NOT be silently discarded!
+    // Round-10 & Round-11 regressions (Codex P0-1, P0-2, P1-1 & Opus P2 #2):
+    // 1. Detached '-' before already-signed "($500.00)" or "(500.00)" -> unresolvedSign (NEVER silently positive AND never flips dash placeholder)!
     const beforeSignedPg: PageData = {
       pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
       tokens: [
@@ -629,10 +629,21 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
     };
     const bsReads = extractPageAmountReads(beforeSignedPg);
     expect(bsReads).toHaveLength(2);
-    expect(bsReads[0]?.kind === 'amount' ? bsReads[0].amount.cents : null).toBe(-8500000);
+    expect(bsReads[0]?.kind).toBe('unresolvedSign');
     expect(bsReads[1]?.kind === 'amount' ? bsReads[1].amount.cents : null).toBe(-50000);
 
-    // 2. Codex P1-1: Drawn trailing 5x1pt black minus stroke at 16pt gap (x=166, y=34.5 on 2x luma surface) -> unresolvedSign!
+    // 2. Codex P0-2: Detached Unicode figure dash U+2012 "‒" before "$1,250.00" -> -125000 (NEVER +125000)!
+    const figDashPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 12, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '\u2012', x: 92, y: 30, w: 5, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '$1,250.00', x: 100, y: 30, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+      ],
+    };
+    const fdReads = extractPageAmountReads(figDashPg);
+    expect(fdReads[0]?.kind === 'amount' ? fdReads[0].amount.cents : null).toBe(-125000);
+
+    // 3. Codex P1-1 & P0-1: Drawn trailing 5x1pt black minus stroke at 16pt gap — upright AND rotated 90°/270° -> unresolvedSign!
     const w2 = 400, h2 = 160;
     const d2 = new Uint8Array(w2 * h2).fill(255);
     for (let y = 69; y <= 70; y += 1) for (let x = 332; x <= 341; x += 1) d2[y * w2 + x] = 0;
@@ -641,7 +652,19 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       pageIndex: 0, width: 200, height: 80, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
       tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
     };
-    const dt16 = extractPageAmountReads(drawnTrail16Pg, luma2x);
-    expect(dt16[0]?.kind).toBe('unresolvedSign');
+    expect(extractPageAmountReads(drawnTrail16Pg, luma2x)[0]?.kind).toBe('unresolvedSign');
+
+    // Rotated 90° scan: raster 160x400 (scale 2, unrotated page 80x200), black vertical stroke x=69..70, y=58..67!
+    const rw90 = 160, rh90 = 400;
+    const d90 = new Uint8Array(rw90 * rh90).fill(255);
+    for (let y = 58; y <= 67; y += 1) for (let x = 69; x <= 70; x += 1) d90[y * rw90 + x] = 0;
+    const luma90 = buildSignZoneLumaContext({ data: d90, width: rw90, height: rh90 }, 2, 2, 80, 200, 90);
+    expect(extractPageAmountReads(drawnTrail16Pg, luma90)[0]?.kind).toBe('unresolvedSign');
+
+    // Rotated 270° scan: raster 160x400 (scale 2, unrotated page 80x200), black vertical stroke x=89..90, y=332..341!
+    const d270 = new Uint8Array(rw90 * rh90).fill(255);
+    for (let y = 332; y <= 341; y += 1) for (let x = 89; x <= 90; x += 1) d270[y * rw90 + x] = 0;
+    const luma270 = buildSignZoneLumaContext({ data: d270, width: rw90, height: rh90 }, 2, 2, 80, 200, 270);
+    expect(extractPageAmountReads(drawnTrail16Pg, luma270)[0]?.kind).toBe('unresolvedSign');
   });
 });

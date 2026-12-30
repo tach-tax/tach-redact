@@ -368,20 +368,22 @@ function extractPage(
     });
   }
 
-  // Seam A — Structural payroll-summary grammar (Opus P1-4 + Codex P0-4):
-  // Reject legal entities/funds/banks/brands; match any summary head paired with a payroll/tax/summary noun,
-  // catching arbitrary modifiers ("Total payroll taxes", "Total employee deductions", "Net direct deposit",
-  // "Total taxable wages", "Total Medicare tax") while NEVER blanking fund/employer/bank/control labels!
-  const ENTITY_OR_FUND_RE =
-    /\b(?:llc|inc|corp|corporation|ltd|lp|llp|co\.?|company|fund|index|market|stock|bond|bank|trust|credit\s+union|medical|group|logistics|athletics|wine|store|partners|holdings|services|solutions|technologies|systems|industries|association|foundation|properties|realty|mortgage|insurance)\b|&/i;
-  const SUMMARY_HEAD_RE =
-    /\b(?:total|subtotal|grand\s+total|net|gross|ytd|year\s+to\s+date|take\s+home|amount\s+due|summary|balance|deductions?|earnings?|contributions?|withholdings?|refund)\b/i;
-  const PAYROLL_NOUN_RE =
-    /\b(?:pay|payroll|wages?|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|deposit|fica|medicare|oasdi|social\s+security|401k|refund|due|period|ytd|grand\s+total|subtotal|take\s+home|year\s+to\s+date|amount\s+due|summary)\b/i;
+  // Tail-anchored entity/fund/org suffix exclusion + summary-prefix grammar (Opus P1-2/P1-3 + Codex P0-3):
+  // Never rejects "Total medical deductions"/"Total health insurance deductions"/"Total company contributions"/"Total wages & tips",
+  // catches "Total amount"/"Net amount"/"Current total", while protecting all fund/portfolio/REIT/employer/bank controls!
+  const ENTITY_TAIL_RE =
+    /\b(?:llc|inc|corp|corporation|ltd|lp|llp|co|company|fund|portfolio|reit|etf|bank|trust|credit\s+union|group|partners|holdings|logistics|athletics|administrators|processing|services|solutions|technologies|systems|industries|association|foundation|properties|realty|mortgage|insurance|more)\s*$/i;
+  const SUMMARY_PREFIX_RE =
+    /^(?:(?:current|prior|ytd|year\s+to\s+date|net|gross|total|subtotal|grand\s+total|take\s+home|amount\s+due|summary)\b|(?:balance|deductions?|earnings?|contributions?|withholdings?|refund)$)/i;
+  const SUMMARY_WORD_RE =
+    /\b(?:total|subtotal|grand\s+total|net|gross|ytd|year\s+to\s+date|take\s+home|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|deposit|fica|medicare|oasdi|social\s+security|401k|refund|period|current|prior|federal|state|local|year)\b/i;
   const isSummaryRowCaption = (label: string): boolean => {
-    const norm = label.replace(/401\s*\(\s*k\s*\)/gi, '401k').replace(/[():.,/-]+/g, ' ').trim();
-    if (norm.length === 0 || ENTITY_OR_FUND_RE.test(norm)) return false;
-    return /^(?:total|net|gross|balance)$/i.test(norm) || (SUMMARY_HEAD_RE.test(norm) && PAYROLL_NOUN_RE.test(norm));
+    const norm = label.replace(/401\s*\(\s*k\s*\)/gi, '401k').replace(/[():.,/&'-]+/g, ' ').trim();
+    if (norm.length === 0 || ENTITY_TAIL_RE.test(norm)) return false;
+    if (/^(?:take\s+home|year\s+to\s+date|amount\s+due)\b/i.test(norm)) return true;
+    const words = norm.split(/\s+/);
+    if (words.length === 1) return /^(?:total|subtotal|net|gross|ytd|summary|balance|deductions?|earnings?|contributions?|withholdings?|refund)$/i.test(norm);
+    return SUMMARY_PREFIX_RE.test(norm) && words.slice(1).some((w) => SUMMARY_WORD_RE.test(w));
   };
   const hasCompetingSummaryRow = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;

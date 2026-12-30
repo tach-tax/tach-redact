@@ -625,6 +625,26 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       'Net direct deposit',
       'Total taxable wages',
       'Total Medicare tax',
+      'Total medical deductions',
+      'Total health insurance deductions',
+      'Total deductions & taxes',
+      'Total stock compensation',
+      'Total company contributions',
+      'Total wages & tips',
+      'Total amount',
+      'Net amount',
+      'Current total',
+      'Gross amount',
+      'Total current',
+      'Total gross',
+      'Total net',
+      'Net total',
+      'Total federal',
+      'Total state',
+      'Net balance',
+      'Total year',
+      'Current gross',
+      'Total prior',
       'Net tax',
       'Take-home pay',
       'Take home',
@@ -697,15 +717,32 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     ]);
     expect(resolveDocumentCalendarYear([tightColGapRevPg])).toBe('2025');
 
-    // Positive control: non-core captions like "Home State" MUST NOT blank Box 2!
-    const homeStatePg = buildLayoutPage([
-      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
-      { text: '2 Federal income tax withheld', x: 300, y: 180, size: 8 },
-      { text: 'Home State', x: 40, y: 204, size: 10 },
-      { text: '$1,250.00', x: 300, y: 204, size: 10 },
+    // 4. Round-11 Codex P0-4: "(Rev. January, 2024)" with comma between "For calendar year" and "2025" -> '2025'!
+    const commaRevPg = buildLayoutPage([
+      { text: 'For calendar year', x: 40, y: 40, size: 10 },
+      { text: '(Rev. January, 2024)', x: 40, y: 54, size: 10 },
+      { text: '2025', x: 40, y: 68, size: 10 },
     ]);
-    const homeStateBox2 = extractFormBoxReads(homeStatePg).boxReads.find((b) => b.box === '2');
-    expect(homeStateBox2?.kind, '"Home State" MUST NOT blank Box 2!').toBe('read');
-    if (homeStateBox2?.kind === 'read') expect(homeStateBox2.value).toBe('$1,250.00');
+    expect(resolveDocumentCalendarYear([commaRevPg])).toBe('2025');
+
+    // Positive controls: portfolio/REIT/employer/admin names MUST NEVER blank real Box 1a / Box 2 amounts (Opus P1-3)!
+    for (const orgName of [
+      'Home State',
+      'Vanguard Total Income Portfolio',
+      'PIMCO Total Return Income Portfolio',
+      'Net Lease Income REIT',
+      'Total Benefits Administrators',
+      'Gross Payroll Processing',
+    ] as const) {
+      const orgPg = buildLayoutPage([
+        { text: 'Form 1099-DIV Dividends and Distributions 2025', x: 40, y: 40, size: 11 },
+        { text: '1a Total ordinary dividends', x: 300, y: 180, size: 8 },
+        { text: orgName, x: 40, y: 204, size: 10 },
+        { text: '$4,820.50', x: 300, y: 204, size: 10 },
+      ]);
+      const orgBox1a = extractFormBoxReads(orgPg).boxReads.find((b) => b.box === '1a');
+      expect(orgBox1a?.kind, `"${orgName}" MUST NOT blank Box 1a!`).toBe('read');
+      if (orgBox1a?.kind === 'read') expect(orgBox1a.value).toBe('$4,820.50');
+    }
   });
 });

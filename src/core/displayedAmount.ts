@@ -176,17 +176,85 @@ export function buildSignZoneLumaContext(
  */
 function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
   if (zone.w < 2 || zone.h < 2) return false;
+  const rotated90 = ctx.rotationDeg === 90 || ctx.rotationDeg === 270;
   const rasterZone = unrotateBBoxFromUpright(asUprightBBox(zone), ctx.pageWidth, ctx.pageHeight, ctx.rotationDeg);
   const x0 = Math.max(0, Math.floor(rasterZone.x * ctx.scaleX));
   const y0 = Math.max(0, Math.floor(rasterZone.y * ctx.scaleY));
-  // Trim 1px on the right edge so the dollar sign glyph itself cannot bleed into the sign zone.
-  const x1 = Math.min(ctx.luma.width, Math.ceil((rasterZone.x + rasterZone.w) * ctx.scaleX) - 1);
+  // Trim 1px on the upright-right edge so the dollar sign glyph itself cannot bleed into the sign zone.
+  const x1 = Math.min(ctx.luma.width, Math.ceil((rasterZone.x + rasterZone.w) * ctx.scaleX) - (rotated90 ? 0 : 1));
   const y1 = Math.min(ctx.luma.height, Math.ceil((rasterZone.y + rasterZone.h) * ctx.scaleY));
   const rw = x1 - x0;
   const rh = y1 - y0;
-  if (rw < 3 || rh < 2) return false;
+  if (rotated90 ? (rw < 2 || rh < 3) : (rw < 3 || rh < 2)) return false;
 
   const { data, width } = ctx.luma;
+  // Codex P0-1: On 90°/270° rotated scans, upright horizontal minus strokes are vertical in raster space (and parens horizontal).
+  if (rotated90) {
+    const isHorizBorderRow = (y: number): boolean => {
+      const ext = Math.max(2, Math.round(rw * 0.25));
+      const leftX = Math.max(0, x0 - ext);
+      const rightX = Math.min(width - 1, x1 + ext);
+      if (rightX - leftX < rw + 3) return false;
+      let covered = 0;
+      for (let x = leftX; x <= rightX; x += 1) {
+        if ((data[y * width + x] ?? 255) <= SIGN_CHECK_LUMA_THRESHOLD) covered += 1;
+      }
+      return covered >= (rightX - leftX + 1) * 0.85;
+    };
+    const borderRow = new Uint8Array(rh);
+    for (let y = y0; y < y1; y += 1) if (isHorizBorderRow(y)) borderRow[y - y0] = 1;
+    let bgSum = 0, bgCount = 0, bgMin = 255, bgMax = 0;
+    for (let y = y0; y < y1; y += 1) {
+      if (borderRow[y - y0] === 1) continue;
+      for (const bx of [x0, x1 - 1]) {
+        const v = data[y * width + bx] ?? 255;
+        bgSum += v; bgCount += 1;
+        if (v < bgMin) bgMin = v; if (v > bgMax) bgMax = v;
+      }
+    }
+    const bgLuma = bgCount > 0 ? bgSum / bgCount : 255;
+    const bgNoise = bgCount > 0 ? bgMax - bgMin : 0;
+    const contrastCutoff = Math.max(
+      140,
+      bgNoise <= 4 && bgLuma >= 250
+        ? Math.min(SIGN_CHECK_LUMA_THRESHOLD, Math.round(bgLuma - 10))
+        : Math.min(240, Math.round(bgLuma - Math.max(18, bgNoise * 1.5))),
+    );
+    const midX0 = x0 + Math.floor(rw * 0.15);
+    const midX1 = Math.max(midX0 + 1, x1 - Math.floor(rw * 0.15));
+    const minDashPx = Math.max(3, Math.round(2.0 * ctx.scaleY));
+    const bandW = midX1 - midX0;
+    const bandGrid = new Uint8Array(bandW * rh);
+    const rowHit = new Uint8Array(rh);
+    let totalSignPx = 0, maxColRun = 0, inkRowCount = 0;
+    for (let x = midX0; x < midX1; x += 1) {
+      let run = 0;
+      for (let y = y0; y < y1; y += 1) {
+        const idx = y * width + x;
+        const isInk = borderRow[y - y0] === 0 && ctx.ruleFreeMask[idx] === 1 && (data[idx] ?? 255) <= contrastCutoff;
+        if (isInk) {
+          totalSignPx += 1;
+          rowHit[y - y0] = 1;
+          bandGrid[(y - y0) * bandW + (x - midX0)] = 1;
+          if (++run > maxColRun) maxColRun = run;
+        } else {
+          run = 0;
+        }
+      }
+    }
+    for (let i = 0; i < rh; i += 1) if (rowHit[i] === 1) inkRowCount += 1;
+    if (totalSignPx >= 4 && maxColRun >= minDashPx && inkRowCount >= minDashPx) return true;
+    const minParenHoriz = Math.max(5, Math.round(rw * 0.45));
+    for (let ry = 0; ry < rh; ry += 1) {
+      let hRun = 0;
+      for (let dx = 0; dx < bandW; dx += 1) {
+        const o = ry * bandW + dx;
+        const hit = bandGrid[o] === 1 || (ry + 1 < rh && bandGrid[(ry + 1) * bandW + dx] === 1) || (ry + 2 < rh && bandGrid[(ry + 2) * bandW + dx] === 1);
+        if (hit) { if (++hRun >= minParenHoriz) return true; } else hRun = 0;
+      }
+    }
+    return false;
+  }
   // Exclude straight vertical form-box border columns FIRST (using raw threshold) BEFORE estimating background luma/noise,
   // so a dark cell border can NEVER inflate bgNoise and suppress real minus-sign ink (kills Codex P0-5)!
   const isVerticalBorderCol = (x: number): boolean => {
@@ -459,7 +527,7 @@ export function extractPageAmountReads(
         const maxAmbiguousGap = Math.max(tok.fontSize * 5.5, 55);
         if (prev !== undefined && !consumedSignTokens.has(prev.tokenIndex)) {
           const gap = leadTok.x - (prev.x + prev.w);
-          const prevTrim = prev.str.trim();
+          const prevTrim = normalizeTextDashesAndMasks(prev.str.trim());
           const isOpenParen = DETACHED_OPEN_PAREN_RE.test(prevTrim);
           // Opening '(' and currency-bearing '-$'/'$-' NEVER bind to an earlier word (kills Opus P1 & Codex P0-1)!
           const boundToEarlierWord =
@@ -513,7 +581,7 @@ export function extractPageAmountReads(
             ambiguousZone = bboxFromToken(prev);
           } else if (prevTrim === '$' && gap > maxSignGap && gap <= Math.max(tok.fontSize * 8, 80) && prev2 !== undefined && !consumedSignTokens.has(prev2.tokenIndex)) {
             // Opus P1 & Codex P0-4: "- $ [33..80pt] 1,250.00" or "( $ [33..80pt] 1,250.00" -> unresolvedSign!
-            const prev2Trim = prev2.str.trim();
+            const prev2Trim = normalizeTextDashesAndMasks(prev2.str.trim());
             const gapToDollar = prev.x - (prev2.x + prev2.w);
             if (gapToDollar >= -2 && gapToDollar <= maxSignGap && (DETACHED_MINUS_RE.test(prev2Trim) || DETACHED_OPEN_PAREN_RE.test(prev2Trim))) {
               glyphTokens.unshift(prev2, prev);
@@ -536,28 +604,34 @@ export function extractPageAmountReads(
             ambiguousZone = bboxFromToken(next);
           }
         }
-        // Check trailing detached minus (accounting style: "$1,250.00 -") with exclusive ownership (kills Codex P0-1, P0-4, P0-5, P1-4!):
+        // Check trailing detached minus (accounting style: "$1,250.00 -") with exclusive ownership (kills Codex P0-1, P0-2, P0-4, P0-5, P1-4 & Opus P2 #2!):
         if (signKind === 'none' && !ambiguousSignMark && i + 1 < line.tokens.length) {
           const next = line.tokens[i + 1]!;
           const nextGap = next.x - (tok.x + tok.w);
           const maxTrailGap = Math.max(tok.fontSize * 1.4, 14);
           const maxTrailAmbigGap = Math.max(tok.fontSize * 4.0, 40);
-          if (!consumedSignTokens.has(next.tokenIndex) && nextGap >= -2 && nextGap <= maxTrailAmbigGap && /^[-−–—]$/.test(next.str.trim())) {
+          if (!consumedSignTokens.has(next.tokenIndex) && nextGap >= -2 && nextGap <= maxTrailAmbigGap && /^-$/.test(normalizeTextDashesAndMasks(next.str.trim()))) {
             const afterLead = followingAmountLead(line.tokens, i + 2, page.ocrUsed);
             const gapToAfter = afterLead !== undefined ? afterLead.x - (next.x + next.w) : Infinity;
             const afterLeadInSignRange =
               afterLead !== undefined && gapToAfter <= Math.max(afterLead.fontSize * 4.0, 40);
+            const nextAnyTok = line.tokens[i + 2];
+            const afterSignedNear =
+              afterLead === undefined &&
+              nextAnyTok !== undefined &&
+              parseMoneyToken(nextAnyTok.str, page.ocrUsed) !== null &&
+              nextAnyTok.x - (next.x + next.w) <= Math.max(tok.fontSize * 4.0, 40);
             const tightlyBoundTrailing =
               nextGap <= Math.max(tok.fontSize * 0.4, 4) && gapToAfter >= Math.max(nextGap * 3, 8);
             if (!afterLeadInSignRange || tightlyBoundTrailing) {
-              if (nextGap <= maxTrailGap) {
+              if (nextGap <= maxTrailGap && (!afterSignedNear || tightlyBoundTrailing)) {
                 signKind = 'negative';
                 signStyle = 'minus';
                 glyphTokens.push(next);
                 consumedSignTokens.add(next.tokenIndex);
                 signMarkKeys.push(tokKey(page.pageIndex, next.tokenIndex));
               } else {
-                // Detached trailing '-' in (14pt, 40pt] with no following amount in sign range -> unresolvedSign (NEVER silently positive)!
+                // Detached trailing '-' in (14pt, 40pt] OR dash placeholder between two amounts before a signed amount -> unresolvedSign!
                 glyphTokens.push(next);
                 consumedSignTokens.add(next.tokenIndex);
                 ambiguousSignMark = true;

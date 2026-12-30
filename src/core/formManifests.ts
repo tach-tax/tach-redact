@@ -157,7 +157,7 @@ function mintRevisionDate(raw: string): RevisionDate {
 }
 
 const REVISION_SPAN_RE =
-  /\(?\b(?:rev\.?|revised|revision)\s*(?:[a-z]+\.?\s+)?(?:\d{1,2}[-/])?(?:19|20)\d{2}\s*\)?/gi;
+  /\(?\b(?:rev\.?|revised|revision)\s*(?:[a-z]+[.,]?\s+)?(?:\d{1,2}[-/])?(?:19|20)\d{2}\s*\)?/gi;
 const NON_CALENDAR_YEAR_CTX_RE =
   /\b(?:rev\.?|revised|revision|omb\s+no\.?|cat\.?\s*no\.?|copyright|©|printed|effective|expires?)\b/i;
 const EXPLICIT_CALENDAR_LABEL_RE = /\b(?:for\s+calendar\s+year|calendar\s+year|tax\s+year)\b/i;
@@ -207,7 +207,7 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
   // Pass 1: Identify ALL RevisionDate spans (single-line AND cross-line wrapped "(Rev. January" / "2024)")
   // and reserve their token IDs so they can NEVER mint a CalendarYear!
   const OPEN_REV_RE =
-    /\(?\b(?:rev\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?)?(?=\s|$)/gi;
+    /\(?\b(?:rev\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.,]?)?(?=\s|$)/gi;
   const MONTH_WORD_RE =
     /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?$/i;
 

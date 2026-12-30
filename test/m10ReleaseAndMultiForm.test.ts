@@ -410,6 +410,32 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       tokens: splitBannerW2.tokens.map((t) => (t.tokenIndex === 1 ? { ...t, y: 52 } : t)),
     };
     expect(detectPageFormInstances([splitBannerCrossRowW2])).toHaveLength(1);
+
+    // Round-11 Codex P1-6: Reversed split banner ("Wage and Tax Statement 2025" at (170,40) + "Form W-2" at (40,60)) -> 1 instance!
+    const reversedBannerW2: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 80, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Wage and Tax Statement 2025', x: 170, y: 40, w: 150, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: 'Form W-2', x: 40, y: 60, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '1 Wages: $85,000.00', x: 170, y: 100, w: 100, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    expect(detectPageFormInstances([reversedBannerW2])).toHaveLength(1);
+
+    // Round-11 Codex P1-7: Side-by-side Form 1040s (left MFJ, right Single) MUST NOT share filing-status minTins across columns!
+    const sideBySide1040: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 120, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form 1040', x: 40, y: 40, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: 'Form 1040', x: 340, y: 40, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'Filing status: Married filing jointly', x: 40, y: 70, w: 160, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: 'Filing status: Single', x: 340, y: 70, w: 100, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    const sbsInsts = detectPageFormInstances([sideBySide1040]);
+    expect(sbsInsts).toHaveLength(2);
+    expect(sbsInsts[0]?.minTins).toBe(2);
+    expect(sbsInsts[1]?.minTins).toBeUndefined();
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

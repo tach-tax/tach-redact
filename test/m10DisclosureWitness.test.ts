@@ -542,16 +542,49 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount, `witness missed ${target}!`).toBeGreaterThanOrEqual(1);
       }
 
-      // 3. End-to-end W-2 with Employee ID 48,213 and Participant ID 8421.90 verifies cleanly with BOTH IDs scrubbed (Opus P1-1 + Codex P1-2)!
+      // 3. End-to-end W-2 with Employee ID 48,213, Worker ID 48,213, and Participant ID 8421.90 + real K-1/W-2/5498 non-'$' amounts verifies cleanly!
       const labelledNumericIdsPdf = await buildW2WithEmployeeAndExtra('ALEXANDER J VANCE', [
-        { text: 'Employee ID 48,213', x: 40, y: 390 },
+        { text: 'Employee ID 48,213 Wages 85,000.00', x: 40, y: 390 },
         { text: 'Participant ID 8421.90', x: 40, y: 406 },
+        { text: 'Worker ID 91,204', x: 40, y: 422 },
+        { text: 'Beginning capital account 47,213', x: 40, y: 438 },
+        { text: 'Ending capital account 52,100', x: 40, y: 454 },
+        { text: 'Employer contributions to health savings account 4,150.00', x: 40, y: 470 },
+        { text: 'Ending balance 12,500.00', x: 40, y: 486 },
+        { text: '5 Fair market value of account', x: 40, y: 502 },
+        { text: '28,431.10', x: 40, y: 516 },
+        { text: 'OMB No. 1545-0110, 1545-0115', x: 300, y: 502 },
       ]);
       const rLabNum = await redactPdf(labelledNumericIdsPdf, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
-      expect(rLabNum.verdict, `Labelled numeric IDs should scrub and verify: ${JSON.stringify(rLabNum.report.assurance)}`).toBe('verified');
+      expect(rLabNum.verdict, `Labelled numeric IDs + real non-$ amounts should verify: ${JSON.stringify(rLabNum.report.assurance)}`).toBe('verified');
       if (rLabNum.verdict === 'verified') {
         expect(rLabNum.auditedText).not.toContain('48,213');
         expect(rLabNum.auditedText).not.toContain('8421.90');
+        expect(rLabNum.auditedText).not.toContain('91,204');
+        expect(rLabNum.auditedText).toContain('85,000.00');
+        expect(rLabNum.auditedText).toContain('47,213');
+        expect(rLabNum.auditedText).toContain('52,100');
+        expect(rLabNum.auditedText).toContain('4,150.00');
+        expect(rLabNum.auditedText).toContain('12,500.00');
+        expect(rLabNum.auditedText).toContain('28,431.10');
+      }
+
+      // 4. Opus P2 #1: En-dash OMB No. 1545–0008 and OMB Number 1545-0008 classify as structural omb_number!
+      for (const ombToks of [
+        [
+          { str: 'OMB', x: 40, y: 40, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'No.', x: 66, y: 40, w: 14, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1545\u20130008', x: 84, y: 40, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ],
+        [
+          { str: 'OMB', x: 40, y: 40, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'Number', x: 66, y: 40, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1545-0008', x: 104, y: 40, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ],
+      ] as const) {
+        const pg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false, tokens: ombToks };
+        expect(classifyPageTokens(pg, { redactEin: false })[2]?.tokenClass).toBe('structural');
+        expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount).toBe(0);
       }
 
       // 4. Opus P2 (2nd row of Participant ID decimal column): BOTH row 1 and row 2 MUST classify as identifier!
