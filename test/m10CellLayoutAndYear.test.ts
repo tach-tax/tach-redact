@@ -736,12 +736,14 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     ]);
     expect(resolveDocumentCalendarYear([tightColGapRevPg])).toBe('2025');
 
-    // 4. Round-11 & Round-12 Codex P0-4 / Opus P2 #2: Comma/abbreviated/day revision dates between "For calendar year" and "2025" -> '2025'!
+    // 4. Round-11, Round-12 & Round-13 Codex P0-4 / Opus P2 #2: Comma/abbreviated/day & split "(Rev . January 2024)" revision dates -> '2025'!
     for (const revLine of [
       '(Rev. January, 2024)',
       '(Rev. Jan., 2024)',
       '(Rev. January , 2024)',
       '(Rev. January 1, 2024)',
+      '(Rev . January 2024)',
+      '(Rev . January 1, 2024)',
     ] as const) {
       const commaRevPg = buildLayoutPage([
         { text: 'For calendar year', x: 40, y: 40, size: 10 },
@@ -750,10 +752,38 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       ]);
       expect(resolveDocumentCalendarYear([commaRevPg]), `"${revLine}" reversed calendar year!`).toBe('2025');
     }
+    const splitWrappedRevPg = buildLayoutPage([
+      { text: 'For calendar year', x: 40, y: 40, size: 10 },
+      { text: '(Rev . January', x: 180, y: 40, size: 10 },
+      { text: '2025', x: 40, y: 54, size: 10 },
+      { text: '2024) Form 1099-DIV', x: 180, y: 54, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([splitWrappedRevPg])).toBe('2025');
+
+    // Round-13 Opus P1 + Codex P0-3: Payroll summary captions with Current/Prior/Pretax/Medical/Taxes/Withheld -> 'unresolved' (competingLabels)!
+    for (const payCaption of [
+      'Current wages',
+      'Prior year wages',
+      'Pretax deductions',
+      'Medical deductions',
+      'Taxes withheld',
+      'Payroll taxes',
+    ] as const) {
+      const payPg = buildLayoutPage([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+        { text: '2 Federal income tax withheld', x: 300, y: 180, size: 8 },
+        { text: payCaption, x: 40, y: 204, size: 10 },
+        { text: '$1,250.00', x: 300, y: 204, size: 10 },
+      ]);
+      const r = extractFormBoxReads(payPg).boxReads.find((b) => b.box === '2');
+      expect(r?.kind, `"${payCaption}" leaked into blank Box 2!`).toBe('unresolved');
+      if (r?.kind === 'unresolved') expect(r.why).toBe('competingLabels');
+    }
 
     // Positive controls: portfolio/REIT/employer/admin names MUST NEVER blank real Box 1a / Box 2 amounts (Opus P1-3)!
     for (const orgName of [
       'Home State',
+      'Acme Medical Center',
       'Vanguard Total Income Portfolio',
       'PIMCO Total Return Income Portfolio',
       'Net Lease Income REIT',

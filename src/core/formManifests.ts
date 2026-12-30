@@ -30,12 +30,12 @@ export const FORM_MANIFESTS: Readonly<Record<PreparedFormType, FormManifest>> = 
   'W-2': {
     formType: 'W-2',
     boxes: [
-      { box: 'a', label: "Employee's social security number", pattern: /^employee(?:'s|s)?\s+social\s+security\s+(?:number|no\.?)$/i, extract: false },
+      { box: 'a', label: "Employee's social security number", pattern: /^employee(?:['’]s|s)?\s+social\s+security\s+(?:number|no\.?)$/i, extract: false },
       { box: 'b', label: 'Employer identification number (EIN)', pattern: /^employer\s+(?:identification|id)\s+number(?:\s*\(ein\))?$/i, extract: false },
-      { box: 'c', label: "Employer's name, address, and ZIP code", pattern: /^employer(?:'s|s)?\s+name/i, extract: false },
+      { box: 'c', label: "Employer's name, address, and ZIP code", pattern: /^employer(?:['’]s|s)?\s+name/i, extract: false },
       { box: 'd', label: 'Control number', pattern: /^control\s+number$/i, extract: false },
-      { box: 'e', label: "Employee's first name and initial", pattern: /^employee(?:'s|s)?\s+(?:first\s+)?name/i, extract: false },
-      { box: 'f', label: "Employee's address and ZIP code", pattern: /^employee(?:'s|s)?\s+address/i, extract: false },
+      { box: 'e', label: "Employee's first name and initial", pattern: /^employee(?:['’]s|s)?\s+(?:first\s+)?name/i, extract: false },
+      { box: 'f', label: "Employee's address and ZIP code", pattern: /^employee(?:['’]s|s)?\s+address/i, extract: false },
       { box: '1', label: 'Wages, tips, other compensation', pattern: /^wages(?:,?\s*tips,?\s*other\s+comp(?:ensation)?\.?)?$/i, extract: true },
       { box: '2', label: 'Federal income tax withheld', pattern: /^federal\s+(?:income\s+)?tax\s+(?:withheld|withholding)$/i, extract: true },
       { box: '3', label: 'Social security wages', pattern: /^social\s+security\s+wages$/i, extract: false },
@@ -52,7 +52,7 @@ export const FORM_MANIFESTS: Readonly<Record<PreparedFormType, FormManifest>> = 
       { box: '12d', label: 'Code 12d', pattern: /^(?:code\b.*)?$/i, extract: false },
       { box: '13', label: 'Statutory employee / Retirement plan / Third-party sick pay', pattern: /^(?:statutory\s+employee|retirement\s+plan)/i, extract: false },
       { box: '14', label: 'Other', pattern: /^other$/i, extract: false },
-      { box: '15', label: 'State', pattern: /^state(?:\s+employer(?:'s|s)?\s+state\s+id.*)?$/i, extract: false },
+      { box: '15', label: 'State', pattern: /^state(?:\s+employer(?:['’]s|s)?\s+state\s+id.*)?$/i, extract: false },
       { box: '16', label: 'State wages, tips, etc.', pattern: /^state\s+wages(?:,?\s*tips,?\s*etc\.?)?$/i, extract: false },
       { box: '17', label: 'State income tax', pattern: /^state\s+(?:income\s+)?tax(?:\s+withheld)?$/i, extract: false },
       { box: '18', label: 'Local wages, tips, etc.', pattern: /^local\s+wages(?:,?\s*tips,?\s*etc\.?)?$/i, extract: false },
@@ -116,7 +116,7 @@ export const FORM_MANIFESTS: Readonly<Record<PreparedFormType, FormManifest>> = 
       { box: '2', label: 'Payer made direct sales totaling $5,000 or more', pattern: /^payer\s+made\s+direct\s+sales/i, extract: false },
       { box: '4', label: 'Federal income tax withheld', pattern: /^federal\s+income\s+tax\s+withheld$/i, extract: false },
       { box: '5', label: 'State tax withheld', pattern: /^state\s+tax\s+withheld$/i, extract: false },
-      { box: '6', label: "State/Payer's state no.", pattern: /^state\/payer(?:'s|s)?\s+state\s+no\.?$/i, extract: false },
+      { box: '6', label: "State/Payer's state no.", pattern: /^state\/payer(?:['’]s|s)?\s+state\s+no\.?$/i, extract: false },
       { box: '7', label: 'State income', pattern: /^state\s+income$/i, extract: false },
     ],
   },
@@ -157,9 +157,9 @@ function mintRevisionDate(raw: string): RevisionDate {
 }
 
 const REVISION_SPAN_RE =
-  /\(?\b(?:rev\.?|revised|revision)\s*(?:[a-z]+[.,]*(?:\s*,)?\s+(?:\d{1,2}\s*,?\s+)?)?(?:\d{1,2}[-/])?(?:19|20)\d{2}\s*\)?/gi;
+  /\(?\b(?:rev\s*\.?|revised|revision)\s*(?:[a-z]+[.,]*(?:\s*,)?\s+(?:\d{1,2}\s*,?\s+)?)?(?:\d{1,2}[-/])?(?:19|20)\d{2}\s*\)?/gi;
 const NON_CALENDAR_YEAR_CTX_RE =
-  /\b(?:rev\.?|revised|revision|omb\s+no\.?|cat\.?\s*no\.?|copyright|©|printed|effective|expires?)\b/i;
+  /\b(?:rev\s*\.?|revised|revision|omb\s+no\.?|cat\.?\s*no\.?|copyright|©|printed|effective|expires?)\b/i;
 const EXPLICIT_CALENDAR_LABEL_RE = /\b(?:for\s+calendar\s+year|calendar\s+year|tax\s+year)\b/i;
 const FORM_TITLE_RE = /\b(?:form\s+)?(?:w\s*[-–]?\s*2|1099\s*[-–]?\s*[a-z]+)\b/i;
 const YEAR_TOKEN_RE = /^(20\d{2})$/;
@@ -207,7 +207,7 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
   // Pass 1: Identify ALL RevisionDate spans (single-line AND cross-line wrapped "(Rev. January" / "2024)")
   // and reserve their token IDs so they can NEVER mint a CalendarYear!
   const OPEN_REV_RE =
-    /\(?\b(?:rev\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.,]*(?:\s*,)?(?:\s+\d{1,2}\s*,?)?)?(?=\s|$)/gi;
+    /\(?\b(?:rev\s*\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.,]*(?:\s*,)?(?:\s+\d{1,2}\s*,?)?)?(?=\s|$)/gi;
   const MONTH_WORD_RE =
     /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?$/i;
 

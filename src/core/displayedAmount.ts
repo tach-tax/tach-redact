@@ -169,6 +169,22 @@ export function buildSignZoneLumaContext(
   return { luma, ruleFreeMask, scaleX, scaleY, pageWidth, pageHeight, rotationDeg };
 }
 
+function computeContrastCutoff(bgSamples: number[]): number {
+  if (bgSamples.length === 0) return Math.min(SIGN_CHECK_LUMA_THRESHOLD, 245);
+  bgSamples.sort((a, b) => a - b);
+  const n = bgSamples.length;
+  const median = bgSamples[Math.floor(n * 0.5)]!;
+  const p10Idx = n >= 5 ? Math.max(1, Math.floor(n * 0.1)) : Math.floor(n * 0.1);
+  const p90Idx = n >= 5 ? Math.min(n - 2, Math.floor(n * 0.9)) : n - 1;
+  const bgNoise = bgSamples[p90Idx]! - bgSamples[p10Idx]!;
+  return Math.max(
+    140,
+    bgNoise <= 4 && median >= 250
+      ? Math.min(SIGN_CHECK_LUMA_THRESHOLD, Math.round(median - 10))
+      : Math.min(240, Math.round(median - Math.max(18, bgNoise * 1.5))),
+  );
+}
+
 /**
  * Checks the horizontal sign zone immediately to the left of an unsigned monetary token
  * for any unexplained sign-like ink (black or faint minus dash, or opening parenthesis)
@@ -217,28 +233,13 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
     };
     const leftBgOk = !isVertRuleCol(x0);
     const rightBgOk = !isVertRuleCol(x1 - 1);
-    let bgSum = 0, bgCount = 0, bgMin = 255, bgMax = 0;
+    const bgSamples: number[] = [];
     for (let y = y0; y < y1; y += 1) {
       if (borderRow[y - y0] === 1) continue;
-      if (leftBgOk) {
-        const l = data[y * width + x0] ?? 255;
-        bgSum += l; bgCount += 1;
-        if (l < bgMin) bgMin = l; if (l > bgMax) bgMax = l;
-      }
-      if (rightBgOk) {
-        const r = data[y * width + (x1 - 1)] ?? 255;
-        bgSum += r; bgCount += 1;
-        if (r < bgMin) bgMin = r; if (r > bgMax) bgMax = r;
-      }
+      if (leftBgOk) bgSamples.push(data[y * width + x0] ?? 255);
+      if (rightBgOk) bgSamples.push(data[y * width + (x1 - 1)] ?? 255);
     }
-    const bgLuma = bgCount > 0 ? bgSum / bgCount : 255;
-    const bgNoise = bgCount > 0 ? bgMax - bgMin : 0;
-    const contrastCutoff = Math.max(
-      140,
-      bgNoise <= 4 && bgLuma >= 250
-        ? Math.min(SIGN_CHECK_LUMA_THRESHOLD, Math.round(bgLuma - 10))
-        : Math.min(240, Math.round(bgLuma - Math.max(18, bgNoise * 1.5))),
-    );
+    const contrastCutoff = computeContrastCutoff(bgSamples);
     const midX0 = x0 + Math.floor(rw * 0.15);
     const midX1 = Math.max(midX0 + 1, x1 - Math.floor(rw * 0.15));
     const minDashPx = Math.max(3, Math.round(2.0 * ctx.scaleY));
@@ -307,31 +308,15 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
   const topBgOk = !isHorizRuleRow(y0);
   const botBgOk = !isHorizRuleRow(y1 - 1);
 
-  // Adaptive background + noise check over clean non-border paper pixels:
-  // catches faint gray-0.94 minus signs (~240) on white paper while rejecting 2x2 scan speckle noise,
-  // and floors contrastCutoff >= 140 so solid black minus ink is NEVER blinded by scan variance.
-  let bgSum = 0, bgCount = 0, bgMin = 255, bgMax = 0;
+  // Adaptive background + noise check over clean non-border paper pixels using p10..p90 trimmed noise + median luma:
+  // a single black speckle pixel never collapses contrastCutoff to 140, while rejecting 2x2 scan speckle noise.
+  const bgSamples: number[] = [];
   for (let x = x0; x < x1; x += 1) {
     if (borderCol[x - x0] === 1) continue;
-    if (topBgOk) {
-      const t = data[y0 * width + x] ?? 255;
-      bgSum += t; bgCount += 1;
-      if (t < bgMin) bgMin = t; if (t > bgMax) bgMax = t;
-    }
-    if (botBgOk) {
-      const b = data[(y1 - 1) * width + x] ?? 255;
-      bgSum += b; bgCount += 1;
-      if (b < bgMin) bgMin = b; if (b > bgMax) bgMax = b;
-    }
+    if (topBgOk) bgSamples.push(data[y0 * width + x] ?? 255);
+    if (botBgOk) bgSamples.push(data[(y1 - 1) * width + x] ?? 255);
   }
-  const bgLuma = bgCount > 0 ? bgSum / bgCount : 255;
-  const bgNoise = bgCount > 0 ? bgMax - bgMin : 0;
-  const contrastCutoff = Math.max(
-    140,
-    bgNoise <= 4 && bgLuma >= 250
-      ? Math.min(SIGN_CHECK_LUMA_THRESHOLD, Math.round(bgLuma - 10))
-      : Math.min(240, Math.round(bgLuma - Math.max(18, bgNoise * 1.5))),
-  );
+  const contrastCutoff = computeContrastCutoff(bgSamples);
 
   // Scan the vertical middle band (where minus signs and parens live) for a contiguous sign stroke.
   const midY0 = y0 + Math.floor(rh * 0.15);
@@ -404,6 +389,39 @@ function buildCanonicalSignedText(
     return style === 'paren' ? `(${core})` : `-${core}`;
   }
   return trimmed;
+}
+
+function isAmountOrPartialParenAmount(raw: string, ocrUsed: boolean): boolean {
+  if (parseMoneyToken(raw, ocrUsed) !== null) return true;
+  const s = normalizeTextDashesAndMasks(raw.trim());
+  const mOpen = /^(?:\(\$?|\$\()(.+)$/.exec(s);
+  if (mOpen?.[1] !== undefined && !s.endsWith(')')) {
+    return parseMoneyToken(s.startsWith('$(') || s.startsWith('($') ? `$${mOpen[1]}` : mOpen[1], ocrUsed) !== null;
+  }
+  if (s.endsWith(')') && !s.startsWith('(') && !s.startsWith('$(')) {
+    return parseMoneyToken(s.slice(0, -1), ocrUsed) !== null;
+  }
+  return false;
+}
+
+function hasFollowingAmountWithin3(tokens: readonly PageToken[], startIdx: number, ocrUsed: boolean): boolean {
+  let sawSignOrCurrency = false;
+  for (let offset = 0; offset < 3 && startIdx + offset < tokens.length; offset += 1) {
+    const cur = tokens[startIdx + offset]!;
+    if (offset > 0) {
+      const prev = tokens[startIdx + offset - 1]!;
+      if (cur.x - (prev.x + prev.w) > Math.max(prev.fontSize * 3.0, 32)) return false;
+    }
+    if (isAmountOrPartialParenAmount(cur.str, ocrUsed)) return true;
+    if (sawSignOrCurrency && /\d/.test(cur.str)) return true;
+    const s = normalizeTextDashesAndMasks(cur.str.trim());
+    if (s === '$' || DETACHED_OPEN_PAREN_RE.test(s) || DETACHED_MINUS_RE.test(s) || DETACHED_PLUS_RE.test(s)) {
+      sawSignOrCurrency = true;
+      continue;
+    }
+    return false;
+  }
+  return false;
 }
 
 function followingAmountLead(tokens: readonly PageToken[], startIdx: number, ocrUsed: boolean): PageToken | undefined {
@@ -635,17 +653,18 @@ export function extractPageAmountReads(
             const afterLeadInSignRange =
               afterLead !== undefined && gapToAfter <= Math.max(afterLead.fontSize * 4.0, 40);
             const nextAnyTok = line.tokens[i + 2];
-            const nextAnyIsAmount =
-              nextAnyTok !== undefined &&
-              (parseMoneyToken(nextAnyTok.str, page.ocrUsed) !== null ||
-                ((nextAnyTok.str.trim() === '$' || DETACHED_OPEN_PAREN_RE.test(nextAnyTok.str.trim())) &&
-                  line.tokens[i + 3] !== undefined &&
-                  (parseMoneyToken(line.tokens[i + 3]!.str, page.ocrUsed) !== null || /\d/.test(line.tokens[i + 3]!.str))));
+            const nextAnyIsAmount = hasFollowingAmountWithin3(line.tokens, i + 2, page.ocrUsed);
             const gapToNextAny = nextAnyIsAmount && nextAnyTok !== undefined ? nextAnyTok.x - (next.x + next.w) : Infinity;
+            const nextIsProseWord =
+              !nextAnyIsAmount &&
+              nextAnyTok !== undefined &&
+              nextGap > 2 &&
+              /^\p{L}/u.test(nextAnyTok.str.trim()) &&
+              nextAnyTok.x - (next.x + next.w) <= Math.max(tok.fontSize * 2.5, 25);
             const afterSignedNear = afterLead === undefined && nextAnyIsAmount && gapToNextAny <= Math.max(tok.fontSize * 4.0, 40);
             const tightlyBoundTrailing =
               nextGap <= Math.max(tok.fontSize * 0.4, 4) && gapToNextAny >= Math.max(nextGap * 3, 8);
-            if (!afterLeadInSignRange || tightlyBoundTrailing) {
+            if (!nextIsProseWord && (!afterLeadInSignRange || tightlyBoundTrailing)) {
               if (nextGap <= maxTrailGap && (!afterSignedNear || tightlyBoundTrailing)) {
                 signKind = 'negative';
                 signStyle = 'minus';

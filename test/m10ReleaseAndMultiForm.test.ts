@@ -464,6 +464,65 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       ],
     };
     expect(detectPageFormInstances([captionBefore1099Int])).toHaveLength(1);
+
+    // Round-13 Opus P0 (2-up 1099-INT where Form 1's "1 Interest income" is within 48pt of Form 2's "Form 1099-INT"):
+    // captionHits MUST stay out of rawHits/dedupe so Form 2 is NEVER absorbed -> 2 instances!
+    const twoUp1099IntBoxCaption: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 100, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form', x: 40, y: 40, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1099-INT', x: 66, y: 40, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '1', x: 40, y: 170, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: 'Interest', x: 50, y: 170, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        { str: 'income', x: 88, y: 170, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        { str: 'Form', x: 40, y: 200, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        { str: '1099-INT', x: 66, y: 200, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 6 },
+        { str: 'WEI', x: 40, y: 230, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 7 },
+        { str: 'LI', x: 64, y: 230, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 8 },
+      ],
+    };
+    expect(detectPageFormInstances([twoUp1099IntBoxCaption])).toHaveLength(2);
+
+    // Caption-only fallback: when zero real headers exist for 1099-INT, "1 Interest income" still registers 1 instance.
+    const captionOnly1099Int: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '1', x: 40, y: 120, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: 'Interest', x: 50, y: 120, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'income', x: 88, y: 120, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: '$912.40', x: 130, y: 120, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    expect(detectPageFormInstances([captionOnly1099Int])).toHaveLength(1);
+
+    // Round-13 Opus P1 (Official IRS 1099-INT/NEC/DIV top-right header x~460 + bottom-left footer x~45, zero trailing body lines):
+    // MUST yield EXACTLY 1 instance (never a phantom 2nd empty instance)!
+    for (const [code, label] of [
+      ['1099-INT', '1099-INT'],
+      ['1099-NEC', '1099-NEC'],
+      ['1099-DIV', '1099-DIV'],
+    ] as const) {
+      const officialFooterPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 120, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'PAYER\u2019S', x: 54, y: 38, w: 36, h: 8, fontSize: 8, page: 0, tokenIndex: 0 },
+          { str: 'name', x: 94, y: 38, w: 22, h: 8, fontSize: 8, page: 0, tokenIndex: 1 },
+          { str: 'Form', x: 412, y: 53, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: code, x: 438, y: 53, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: 'PAYER\u2019S', x: 54, y: 132, w: 36, h: 8, fontSize: 8, page: 0, tokenIndex: 4 },
+          { str: 'TIN', x: 94, y: 132, w: 16, h: 8, fontSize: 8, page: 0, tokenIndex: 5 },
+          { str: 'RECIPIENT\u2019S', x: 180, y: 132, w: 50, h: 8, fontSize: 8, page: 0, tokenIndex: 6 },
+          { str: 'TIN', x: 234, y: 132, w: 16, h: 8, fontSize: 8, page: 0, tokenIndex: 7 },
+          { str: 'Form', x: 50, y: 360, w: 22, h: 9, fontSize: 9, page: 0, tokenIndex: 8 },
+          { str: code, x: 76, y: 360, w: 44, h: 9, fontSize: 9, page: 0, tokenIndex: 9 },
+          { str: '(Rev.', x: 124, y: 360, w: 20, h: 9, fontSize: 9, page: 0, tokenIndex: 10 },
+          { str: '1-2024)', x: 148, y: 360, w: 32, h: 9, fontSize: 9, page: 0, tokenIndex: 11 },
+        ],
+      };
+      const offInsts = detectPageFormInstances([officialFooterPg]);
+      expect(offInsts, `Official ${code} top-right + bottom-left footer MUST emit 1 instance`).toHaveLength(1);
+      expect(offInsts[0]?.formTypes).toEqual([label]);
+    }
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

@@ -372,9 +372,9 @@ function extractPage(
   const ENTITY_TAIL_RE =
     /\b(?:llc|inc|corp|corporation|ltd|lp|llp|co|company|fund|portfolio|reit|etf|bank|trust|credit\s+union|group|partners|holdings|logistics|athletics|administrators|processing|services|solutions|technologies|systems|industries|association|foundation|properties|realty|mortgage|more)\s*$/i;
   const SUMMARY_HEAD_RE =
-    /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund)\b/i;
+    /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund|current|prior|taxes?|withheld|pretax|pre_tax)\b/i;
   const SUMMARY_NOUN_RE =
-    /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|deposit|fica|medicare|oasdi|social_security|health_insurance|pre_tax|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer)$/i;
+    /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|deposit|fica|medicare|oasdi|social_security|health_insurance|pretax|pre_tax|medical|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer)$/i;
   const isSummaryRowCaption = (label: string): boolean => {
     const clean = label.replace(/401\s*\(\s*k\s*\)/gi, '401k').replace(/[():.,/&'-]+/g, ' ').trim();
     if (clean.length === 0 || ENTITY_TAIL_RE.test(clean)) return false;

@@ -353,7 +353,7 @@ function extractInlineLabeledSpans(
     const prevRaw = i > 0 ? (tokens[i - 1]?.str.trim() ?? '') : '';
     const isMultiTokenNameLabel =
       /^name:$/i.test(raw) &&
-      /^(?:employee(?:'s|s)?|recipient(?:'s|s)?|taxpayer(?:'s|s)?|spouse(?:'s|s)?|dependent(?:'s|s)?|child(?:'s|s)?|co-?applicant(?:'s|s)?|co-?borrower(?:'s|s)?|joint|payee(?:'s|s)?|borrower(?:'s|s)?|student(?:'s|s)?|participant(?:'s|s)?|beneficiary(?:'s|s)?|holder(?:'s|s)?|owner(?:'s|s)?|partner(?:'s|s)?|shareholder(?:'s|s)?|full|member(?:'s|s)?|customer(?:'s|s)?|applicant(?:'s|s)?|insured(?:'s|s)?)$/i.test(prevRaw);
+      /^(?:employee|recipient|taxpayer|spouse|dependent|child|co-?applicant|co-?borrower|payee|borrower|student|participant|beneficiary|holder|owner|partner|shareholder|member|customer|applicant|insured)(?:['’]s|s)?$|^(?:joint|full)$/i.test(prevRaw);
     const isNameLabel = INLINE_NAME_LABEL_RE.test(raw) || isMultiTokenNameLabel;
     const isAddrLabel = INLINE_ADDR_LABEL_RE.test(raw);
     if (!isNameLabel && !isAddrLabel) continue;
@@ -604,7 +604,7 @@ function resolveAnchorValue(
       // Never treat numbered tax lines ("1a Wages, salaries, tips", "35a Refund") or form field headers as person names!
       if (
         /^\s*\d{1,2}[a-z]?\s+[A-Za-z]/i.test(trimmedB) ||
-        /\b(?:wages|salaries|tips|refund|taxable\s+income|total\s+income|other\s+income|adjusted\s+gross|standard\s+deduction|federal\s+income\s+tax|interest\s+income|dividends|withheld|total\s+tax|amount\s+you\s+owe|overpaid|attach\s+form|routing\s+number|filing\s+status|first\s*name|last\s*name|middle\s*initial|if\s+joint\s+return|digital\s+assets|presidential\s+election|capital\s+gain|estimated\s+tax|schedule\s+[a-z0-9]|third\s+party\s+designee|child\s+tax\s+credit|occupation\b|employee(?:'s|s)?\s+(?:ssn|social\s+security|address)|recipient(?:'s|s)?\s+address|street\s+address|mailing\s+address|social\s+security\s+number|home\s+address|city,\s*town|sign\s+here)\b/i.test(
+        /\b(?:wages|salaries|tips|refund|taxable\s+income|total\s+income|other\s+income|adjusted\s+gross|standard\s+deduction|federal\s+income\s+tax|interest\s+income|dividends|withheld|total\s+tax|amount\s+you\s+owe|overpaid|attach\s+form|routing\s+number|filing\s+status|first\s*name|last\s*name|middle\s*initial|if\s+joint\s+return|digital\s+assets|presidential\s+election|capital\s+gain|estimated\s+tax|schedule\s+[a-z0-9]|third\s+party\s+designee|child\s+tax\s+credit|occupation\b|employee(?:['’]s|s)?\s+(?:ssn|social\s+security|address)|recipient(?:['’]s|s)?\s+address|street\s+address|mailing\s+address|social\s+security\s+number|home\s+address|city,\s*town|sign\s+here)\b/i.test(
           trimmedB,
         )
       ) {
@@ -1167,7 +1167,7 @@ function recipientStreets(
   }
 }
 
-const ID_HEADER = /^(?:(?:recipient|employee|taxpayer|payee|participant)(?:'s|s)?\s+)?(?:ssn|tin|social security number)[:#]?$/i;
+const ID_HEADER = /^(?:(?:recipient|employee|taxpayer|payee|participant)(?:['’]s|s)?\s+)?(?:ssn|tin|social security number)[:#]?$/i;
 
 // Follow the ID column through the table, irrespective of the presence of
 // currency in sibling columns. Short or overlong OCR runs are unsafe cuts.

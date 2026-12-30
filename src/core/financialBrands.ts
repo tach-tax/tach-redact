@@ -476,7 +476,7 @@ const PERSONAL_CREDENTIAL_RE =
   /,\s*(?:cpa|md|phd|esq\.?|dds|do|rn|jd|cfa|cfp|jr\.?|sr\.?|ii|iii|iv)\s*$/i;
 
 export function hasLegalEntitySuffix(segmentText: string, isRecipientAnchored = false): boolean {
-  const trimmed = segmentText.trim().replace(/\s+(?:EIN|FEIN|TIN|Tax\s+ID|Employer\s+ID|Payer(?:'s)?\s+TIN)\b.*$/i, '').replace(/[;:]+$/, '').trim();
+  const trimmed = segmentText.trim().replace(/\s+(?:EIN|FEIN|TIN|Tax\s+ID|Employer\s+ID|Payer(?:['’]s)?\s+TIN)\b.*$/i, '').replace(/[;:]+$/, '').trim();
   if (trimmed.split(/\s+/).filter(Boolean).length < 2) return false;
   if (PERSONAL_TRUST_OR_ESTATE_RE.test(trimmed)) return false;
   if (PERSONAL_CREDENTIAL_RE.test(trimmed)) return false;

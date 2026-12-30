@@ -124,7 +124,7 @@ function detect1040ExpectedPersonRows(
       if (isPopulatedDataLine(next)) {
         rows.push({ role: 'taxpayer', yMin: next!.y - 2, yMax: next!.y + next!.h + 2, requireTin: true });
       }
-    } else if (/\btaxpayer(?:'s|s)?\s+name\s*:/i.test(txt)) {
+    } else if (/\btaxpayer(?:['’]s|s)?\s+name\s*:/i.test(txt)) {
       const nextLine = lines[i + 1];
       const nextIsTaxpayerTin =
         nextLine !== undefined &&
@@ -135,15 +135,15 @@ function detect1040ExpectedPersonRows(
       rows.push({ role: 'taxpayer', yMin: line.y - 2, yMax, requireTin: true });
     }
 
-    if (/\bspouse(?:'s|s)?\s+(?:first\s+name|name)\b/i.test(txt)) {
-      if (/\bspouse(?:'s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
+    if (/\bspouse(?:['’]s|s)?\s+(?:first\s+name|name)\b/i.test(txt)) {
+      if (/\bspouse(?:['’]s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
         isJoint = true;
         const nextLine = lines[i + 1];
         const nextIsSpouseTin =
           nextLine !== undefined &&
           nextLine.y - (line.y + line.h) <= 28 &&
           !/\b(?:dependent|taxpayer|home\s+address|1a\s+wages|wages)\b/i.test(nextLine.text) &&
-          (/\bspouse(?:'s|s)?\s+(?:ssn|social\s+security|tin)\b/i.test(nextLine.text) ||
+          (/\bspouse(?:['’]s|s)?\s+(?:ssn|social\s+security|tin)\b/i.test(nextLine.text) ||
             /^\s*(?:ssn|social\s+security(?:\s+(?:no\.?|number))?|tin)\s*[:#]/i.test(nextLine.text));
         let yMax = nextIsSpouseTin ? nextLine!.y + nextLine!.h + 2 : line.y + line.h + 2;
         if (nextIsSpouseTin && !/\d{4,}/.test(nextLine!.text)) {
@@ -176,10 +176,10 @@ function detect1040ExpectedPersonRows(
       isJoint = true;
     }
 
-    if (/\bdependent(?:'s|s)?\s+(?:ssn|social\s+security(?:\s+(?:no\.?|number))?|tin)\s*[:#]/i.test(txt)) {
+    if (/\bdependent(?:['’]s|s)?\s+(?:ssn|social\s+security(?:\s+(?:no\.?|number))?|tin)\s*[:#]/i.test(txt)) {
       rows.push({ role: 'dependent', yMin: line.y - 2, yMax: line.y + line.h + 2, requireTin: false, requireName: false });
-    } else if (/\bdependents?\s*:/i.test(txt) || /\bdependent(?:'s|s)?\s+name\s*:/i.test(txt)) {
-      if (/\bdependent(?:'s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
+    } else if (/\bdependents?\s*:/i.test(txt) || /\bdependent(?:['’]s|s)?\s+name\s*:/i.test(txt)) {
+      if (/\bdependent(?:['’]s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
         rows.push({ role: 'dependent', yMin: line.y - 2, yMax: line.y + line.h + 2, requireTin: false });
       } else {
         for (let k = i + 1; k < Math.min(lines.length, i + 6); k += 1) {
@@ -202,28 +202,36 @@ interface HeaderOccurrence {
   readonly y: number;
   readonly explicitCode: boolean;
   readonly bodyStartY?: number;
-  readonly isBoxCaption?: boolean;
 }
 
-function findHeaderOccurrencesOnLine(line: TextLine, sig: FormSignature): HeaderOccurrence[] {
+function findHeaderOccurrencesOnLine(line: TextLine, sig: FormSignature): { readonly real: HeaderOccurrence[]; readonly captions: HeaderOccurrence[] } {
   const globalRe = new RegExp(sig.re.source, sig.re.flags.includes('g') ? sig.re.flags : `${sig.re.flags}g`);
-  const hits: HeaderOccurrence[] = [];
+  const real: HeaderOccurrence[] = [];
+  const captions: HeaderOccurrence[] = [];
+  let lineSegs: ReturnType<typeof splitLineIntoSegments> | undefined;
   for (const m of line.text.matchAll(globalRe)) {
     const start = m.index ?? 0;
     const tokIdx = line.tokenCharRanges.findIndex((r) => r.end > start);
     if (tokIdx < 0) continue;
     const x = line.tokens[tokIdx]!.x;
-    const matchedStr = m[0];
-    const explicitCode = sig.explicitCodeRe.test(matchedStr);
-    // Keep distinct horizontal occurrences separated by >= 120pt (160pt when pairing an explicit form code with its split title banner).
-    const existing = hits.find((h) => Math.abs(h.x - x) < (h.explicitCode !== explicitCode ? 160 : 120));
-    if (existing === undefined) {
-      hits.push({ label: sig.label, x, y: line.y, explicitCode });
-    } else if (explicitCode && !existing.explicitCode) {
-      hits[hits.indexOf(existing)] = { ...existing, explicitCode: true };
+    const explicitCode = sig.explicitCodeRe.test(m[0]);
+    if (!explicitCode && sig.boxCaptionRe !== undefined) {
+      lineSegs ??= splitLineIntoSegments(line);
+      const occSeg = lineSegs.find((s) => x >= s[0]!.x - 2 && x <= s[s.length - 1]!.x + s[s.length - 1]!.w + 2);
+      if (occSeg !== undefined) {
+        const ti = occSeg.findIndex((t) => t.x >= x - 2);
+        const startI = ti > 0 && /^(?:box|\d{1,2}[a-z]?)[.:]?$/i.test(occSeg[ti - 1]!.str) ? ti - 1 : Math.max(0, ti);
+        if (sig.boxCaptionRe.test(occSeg.slice(startI).map((t) => t.str).join(' '))) {
+          if (!captions.some((h) => Math.abs(h.x - x) < 120)) captions.push({ label: sig.label, x, y: line.y, explicitCode: false });
+          continue;
+        }
+      }
     }
+    const existing = real.find((h) => Math.abs(h.x - x) < (h.explicitCode !== explicitCode ? 160 : 120));
+    if (existing === undefined) real.push({ label: sig.label, x, y: line.y, explicitCode });
+    else if (explicitCode && !existing.explicitCode) real[real.indexOf(existing)] = { ...existing, explicitCode: true };
   }
-  return hits;
+  return { real, captions };
 }
 
 export function detectPageFormInstances(pages: readonly PageData[]): PageFormInstance[] {
@@ -236,46 +244,39 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
     const has1040OnPage = FORM_SIGNATURES.some((s) => s.label === '1040' && s.re.test(pageText));
 
     const rawHits: HeaderOccurrence[] = [];
+    const captionHits: HeaderOccurrence[] = [];
     for (let li = 0; li < lines.length; li += 1) {
       const line = lines[li]!;
       for (const sig of FORM_SIGNATURES) {
         if (!sig.re.test(line.text)) continue;
-        if (
-          /\b(?:attach\s+(?:copy|form)|retain\s+copy|copy\s+[a-z0-9]\s+of\s+form|form\(s\)\s*w-?2|total\s+amount\s+from\s+form|see\s+instructions\s+for\s+form)\b/i.test(
-            line.text,
-          )
-        ) {
-          continue;
+        if (/\b(?:attach\s+(?:copy|form)|retain\s+copy|copy\s+[a-z0-9]\s+of\s+form|form\(s\)\s*w-?2|total\s+amount\s+from\s+form|see\s+instructions\s+for\s+form)\b/i.test(line.text)) continue;
+        const { real: occs, captions: capOccs } = findHeaderOccurrencesOnLine(line, sig);
+        for (const c of capOccs) {
+          if (!captionHits.some((h) => h.label === c.label && Math.abs(h.x - c.x) < 120 && Math.abs(h.y - c.y) < 16)) captionHits.push(c);
         }
-        const occs = findHeaderOccurrencesOnLine(line, sig);
         for (const rawOcc of occs) {
           let occ = rawOcc;
-          // Codex P1-1..P1-4: Tag boxCaptionRe matches regardless of order so post-pass drops them whenever an explicit hit exists on the page.
-          if (!occ.explicitCode && sig.boxCaptionRe !== undefined) {
-            const occSeg = splitLineIntoSegments(line).find((s) => occ.x >= s[0]!.x - 2 && occ.x <= s[s.length - 1]!.x + s[s.length - 1]!.w + 2);
-            if (occSeg !== undefined) {
-              const ti = occSeg.findIndex((t) => t.x >= occ.x - 2);
-              const startI = ti > 0 && /^(?:box|\d{1,2}[a-z]?)[.:]?$/i.test(occSeg[ti - 1]!.str) ? ti - 1 : Math.max(0, ti);
-              if (sig.boxCaptionRe.test(occSeg.slice(startI).map((t) => t.str).join(' '))) occ = { ...occ, isBoxCaption: true };
-            }
-          }
           const sameColHits = rawHits.filter((h) => h.label === occ.label && Math.abs(h.x - occ.x) < (h.explicitCode !== occ.explicitCode ? 160 : 120));
           const dupHit = sameColHits.find((h) => Math.abs(occ.y - h.y) < 16 || ((!occ.explicitCode || !h.explicitCode) && Math.abs(occ.y - h.y) < 48));
           if (dupHit !== undefined) {
-            if (occ.explicitCode && !dupHit.explicitCode) rawHits[rawHits.indexOf(dupHit)] = { ...dupHit, x: Math.min(dupHit.x, occ.x), explicitCode: true, isBoxCaption: false };
+            if (occ.explicitCode && !dupHit.explicitCode) rawHits[rawHits.indexOf(dupHit)] = { ...dupHit, x: Math.min(dupHit.x, occ.x), explicitCode: true };
             continue;
           }
-          const lastSameCol = sameColHits[sameColHits.length - 1];
-          if (lastSameCol !== undefined) {
-            const firstInCol = sameColHits[0]!;
-            const multiCol = rawHits.some((h) => Math.abs(h.x - occ.x) >= 120) || occs.length > 1;
+          const sameLabelHits = rawHits.filter((h) => h.label === occ.label);
+          const pageHasMultiCol = occs.length > 1 || rawHits.some((a, ai) => rawHits.slice(ai + 1).some((b) => Math.abs(a.y - b.y) < 55 && Math.abs(a.x - b.x) >= 120));
+          const refHits = sameColHits.length > 0 ? sameColHits : !pageHasMultiCol && sameLabelHits.length > 0 ? sameLabelHits : [];
+          const lastRef = refHits[refHits.length - 1];
+          if (lastRef !== undefined) {
+            const firstRef = refHits[0]!;
+            const crossColSinglePage = sameColHits.length === 0;
+            const multiCol = !crossColSinglePage && (rawHits.some((h) => Math.abs(h.x - occ.x) >= 120) || occs.length > 1);
             const segInCol = (l: TextLine, refX: number): string[] =>
               splitLineIntoSegments(l).filter((s) => !multiCol || Math.abs(s[0]!.x - refX) < 160).map((s) => s.map((t) => t.str).join(' ').trim()).filter((t) => t.length > 0);
             const trailingBodyLines = lines.slice(li + 1).filter((nl) => segInCol(nl, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)));
-            if (trailingBodyLines.length === 0) {
-              const aboveFirst = lines.filter((ml) => ml.y < firstInCol.y - 16 && segInCol(ml, firstInCol.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t) && !sig.re.test(t)));
-              const bottomTitledCol = aboveFirst.length >= 2 || aboveFirst.some((ml) => segInCol(ml, firstInCol.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t)));
-              const inBetween = lines.filter((ml) => ml.y > lastSameCol.y + 6 && ml.y < occ.y - 8);
+            if (trailingBodyLines.length === 0 && (!crossColSinglePage || occ.y > lastRef.y + 40)) {
+              const aboveFirst = lines.filter((ml) => ml.y < firstRef.y - 16 && segInCol(ml, firstRef.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t) && !sig.re.test(t)));
+              const bottomTitledCol = (!crossColSinglePage || firstRef.y > 120) && (aboveFirst.length >= 2 || aboveFirst.some((ml) => segInCol(ml, firstRef.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t))));
+              const inBetween = lines.filter((ml) => ml.y > lastRef.y + 6 && ml.y < occ.y - 8);
               const betweenSsn = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b(?:ssn\b|social\s+security\s+(?:number\b|no(?:\.|\b)|#)|recipient['’]?s?\s+tin\b|borrower['’]?s?\s+tin\b)/i.test(t)));
               const betweenWages = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b1[.:]?\s+wages\b/i.test(t)));
               const ssnSplit = betweenSsn.length >= 2 && betweenSsn[betweenSsn.length - 1]!.y - betweenSsn[0]!.y >= 80;
@@ -283,7 +284,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
               const hasPanelContentBetween = inBetween.some((ml) => segInCol(ml, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)));
               if ((!bottomTitledCol || !hasPanelContentBetween) && !ssnSplit && !wageSplit) continue;
               if (!bottomTitledCol && (ssnSplit || wageSplit)) {
-                const splitY = ssnSplit ? betweenSsn[betweenSsn.length - 1]!.y - 8 : Math.max(lastSameCol.y + 80, betweenWages[betweenWages.length - 1]!.y - 60);
+                const splitY = ssnSplit ? betweenSsn[betweenSsn.length - 1]!.y - 8 : Math.max(lastRef.y + 80, betweenWages[betweenWages.length - 1]!.y - 60);
                 occ = { ...occ, bodyStartY: splitY };
               }
             }
@@ -293,10 +294,10 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       }
     }
 
-    const hits = rawHits.filter((h) => {
-      if (h.isBoxCaption === true && rawHits.some((o) => o.label === h.label && o.isBoxCaption !== true)) return false;
+    const mergedHits = [...rawHits, ...captionHits.filter((c) => !rawHits.some((h) => h.label === c.label))];
+    const hits = mergedHits.filter((h) => {
       if (h.label !== 'BROKERAGE_STATEMENT') return true;
-      return !rawHits.some((o) => o.label !== 'BROKERAGE_STATEMENT' && Math.abs(o.y - h.y) <= 24 && Math.abs(o.x - h.x) < 160);
+      return !mergedHits.some((o) => o.label !== 'BROKERAGE_STATEMENT' && Math.abs(o.y - h.y) <= 24 && Math.abs(o.x - h.x) < 160);
     });
 
     for (const label of detectFormTypesForPage(page)) {

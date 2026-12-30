@@ -598,7 +598,9 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount).toBe(0);
       }
 
-      // 5. Round-12 Opus #2 ("Account: 48,213") & Codex P1-1 (multi-row comma-grouped ID column + populated ID row above Wages):
+      // 5. Round-12 & Round-13: Anchored "Account: 48,213" -> identifier, while "Value of your account: 125,000.00" &
+      // "Total cash in account: 1,250.00" stay financial values; U+2019 PAYER’S TIN / PAYER’S name recognized;
+      // Florida "Miami, FL 33101" stays zip_after_state (never street_house_number); "(Rev. January 1, 2024)" clean when !pageHasBirthCue!
       const acctColonPg: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
         tokens: [
@@ -608,6 +610,101 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       };
       expect(classifyPageTokens(acctColonPg, { redactEin: false }).find((c) => c.text === '48,213')?.tokenClass).toBe('identifier');
       expect(scanOutputPageIndependently(acctColonPg, { redactEin: false }).findings.some((f) => f.token.str === '48,213')).toBe(true);
+
+      for (const [words, amt] of [
+        [['Value', 'of', 'your', 'account:'], '125,000.00'],
+        [['Total', 'cash', 'in', 'account:'], '1,250.00'],
+      ] as const) {
+        const valPg: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 35, isImageOnly: false, ocrUsed: false,
+          tokens: [
+            ...words.map((str, idx) => ({ str, x: 40 + idx * 36, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
+            { str: amt, x: 40 + words.length * 36, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: words.length },
+          ],
+        };
+        expect(classifyPageTokens(valPg, { redactEin: false }).find((c) => c.text === amt)?.tokenClass).toBe('value');
+        expect(scanOutputPageIndependently(valPg, { redactEin: false }).findings).toHaveLength(0);
+      }
+
+      // Curly apostrophe U+2019 in PAYER’S TIN & PAYER’S name (official IRS PDFs)
+      const curlyPayerPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 80, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'PAYER\u2019S', x: 40, y: 40, w: 38, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'name', x: 82, y: 40, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'FIRST', x: 40, y: 54, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'BANK', x: 72, y: 54, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: 'CORP', x: 102, y: 54, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+          { str: '100', x: 40, y: 68, w: 18, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+          { str: 'MAIN', x: 62, y: 68, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 6 },
+          { str: 'ST', x: 92, y: 68, w: 14, h: 10, fontSize: 10, page: 0, tokenIndex: 7 },
+          { str: 'PAYER\u2019S', x: 300, y: 40, w: 38, h: 10, fontSize: 10, page: 0, tokenIndex: 8 },
+          { str: 'TIN', x: 342, y: 40, w: 18, h: 10, fontSize: 10, page: 0, tokenIndex: 9 },
+          { str: '23-1945930', x: 300, y: 54, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 10 },
+        ],
+      };
+      const curlyCls = classifyPageTokens(curlyPayerPg, { redactEin: false });
+      expect(curlyCls.find((c) => c.text === '23-1945930')?.tokenClass).toBe('structural');
+      expect(curlyCls.find((c) => c.text === '100')?.tokenClass).toBe('structural');
+      const curlyWit = scanOutputPageIndependently(curlyPayerPg, { redactEin: false });
+      expect(curlyWit.findings).toHaveLength(0);
+      expect(curlyWit.ambiguousCount).toBe(0);
+
+      // Florida state code "Miami, FL 33101" -> zip_after_state (structural), NEVER street_house_number!
+      // While "100 Main St Fl 12" STILL flags "12" as STREET_ADDRESS!
+      const miamiFlPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Miami,', x: 40, y: 100, w: 30, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'FL', x: 74, y: 100, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '33101', x: 90, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ],
+      };
+      expect(classifyPageTokens(miamiFlPg, { redactEin: false }).find((c) => c.text === '33101')?.tokenClass).toBe('structural');
+      expect(scanOutputPageIndependently(miamiFlPg, { redactEin: false }).findings).toHaveLength(0);
+      expect(scanOutputPageIndependently(miamiFlPg, { redactEin: false }).ambiguousCount).toBe(0);
+
+      const floorUnitPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Fl', x: 40, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '12', x: 54, y: 100, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        ],
+      };
+      expect(classifyPageTokens(floorUnitPg, { redactEin: false }).find((c) => c.text === '12')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(floorUnitPg, { redactEin: false }).findings.some((f) => f.token.str === '12')).toBe(true);
+
+      // "(Rev. January 1, 2024)" and "(Rev . January 1, 2024)" MUST NOT trigger textual_date_component when !pageHasBirthCue
+      for (const revToks of [
+        [
+          { str: '(Rev.', x: 40, y: 40, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'January', x: 68, y: 40, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1,', x: 108, y: 40, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '2024)', x: 122, y: 40, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        ],
+        [
+          { str: '(Rev', x: 40, y: 40, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '.', x: 62, y: 40, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'January', x: 70, y: 40, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '1,', x: 110, y: 40, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: '2024)', x: 124, y: 40, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        ],
+      ] as const) {
+        const revDayPg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false, tokens: revToks };
+        expect(classifyPageTokens(revDayPg, { redactEin: false }).filter((c) => c.tokenClass === 'ambiguous')).toEqual([]);
+        expect(scanOutputPageIndependently(revDayPg, { redactEin: false }).ambiguousCount).toBe(0);
+      }
+      // Without Rev. prefix, "January 1, 2024" MUST STILL flag textual_date_component!
+      const bareDatePg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'January', x: 40, y: 40, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '1,', x: 80, y: 40, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '2024', x: 94, y: 40, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ],
+      };
+      expect(classifyPageTokens(bareDatePg, { redactEin: false }).some((c) => c.reason === 'textual_date_component')).toBe(true);
+      expect(scanOutputPageIndependently(bareDatePg, { redactEin: false }).ambiguousReasons).toContain('textual_date_component');
 
       const multiRowCommaIdPg: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
@@ -816,4 +913,129 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       await managed.dispose();
     }
   }, 60_000);
+
+  it('Round-13 official IRS Copy B positive controls (1099-INT, 1099-NEC, 1099-DIV with U+2019 PAYER\u2019S TIN, top-right header + bottom-left footer, FL ZIP)', async () => {
+    const managed = await createNodeAdapters({
+      enableNer: true,
+      ocrMode: 'auto',
+      ocrEngine: 'tesseract',
+      verifyOutputPixels: true,
+    });
+    try {
+      // 1. Official-layout 1099-INT Copy B (top-right Form 1099-INT, bottom-left footer, U+2019 apostrophes, Miami FL ZIP, Boxes 12/13 Bond premium)
+      const intCopyB = await buildLinesPdf([
+        { text: 'PAYER\u2019S name, street address, city or town, state or province, country, ZIP', x: 40, y: 40, size: 7 },
+        { text: 'OMB No. 1545-0112', x: 415, y: 40, size: 8 },
+        { text: 'FIRST NATIONAL BANK CORP', x: 40, y: 54, size: 9 },
+        { text: '100 BANK PLAZA', x: 40, y: 66, size: 9 },
+        { text: 'MIAMI, FL 33101', x: 40, y: 78, size: 9 },
+        { text: 'Form 1099-INT Interest Income', x: 415, y: 54, size: 10 },
+        { text: '(Rev. January 2024)', x: 415, y: 70, size: 8 },
+        { text: 'For calendar year', x: 415, y: 86, size: 8 },
+        { text: '2025', x: 415, y: 100, size: 11 },
+        { text: 'Copy B For Recipient', x: 415, y: 118, size: 8 },
+        { text: 'PAYER\u2019S TIN', x: 40, y: 120, size: 7 },
+        { text: '23-1945930', x: 40, y: 134, size: 10 },
+        { text: 'RECIPIENT\u2019S TIN', x: 180, y: 120, size: 7 },
+        { text: '666-12-3456', x: 180, y: 134, size: 10 },
+        { text: 'RECIPIENT\u2019S name', x: 40, y: 158, size: 7 },
+        { text: 'MARIA ELENA VASQUEZ', x: 40, y: 172, size: 10 },
+        { text: '418 CEDAR CREEK ROAD', x: 40, y: 186, size: 10 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 200, size: 10 },
+        { text: '1 Interest income', x: 300, y: 158, size: 8 },
+        { text: '$912.40', x: 300, y: 172, size: 10 },
+        { text: '12 Bond premium on Treasury obligations', x: 300, y: 218, size: 8 },
+        { text: '$0.00', x: 300, y: 232, size: 10 },
+        { text: '13 Bond premium on tax-exempt bond', x: 300, y: 256, size: 8 },
+        { text: '$0.00', x: 300, y: 270, size: 10 },
+        { text: 'Form 1099-INT (Rev. 1-2024) (keep for your records) www.irs.gov/Form1099INT Department of the Treasury - Internal Revenue Service', x: 40, y: 360, size: 7 },
+      ]);
+      const intRes = await redactPdf(intCopyB, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(intRes.verdict, `Official 1099-INT Copy B MUST verify: ${JSON.stringify(intRes.report.assurance)}`).toBe('verified');
+      if (intRes.verdict !== 'verified') throw new Error('expected 1099-INT verified');
+      expect(intRes.auditedText).toContain('23-1945930');
+      expect(intRes.auditedText).not.toContain('666-12-3456');
+      expect(intRes.auditedText).not.toContain('VASQUEZ');
+      const intPrep = await prepareAuditedDocument(intRes.audited, 'official-1099int');
+      expect(intPrep.taxYear).toBe('2025');
+      expect(intPrep.fields.find((f) => f.box === '1')?.value).toBe('$912.40');
+
+      // 2. Official-layout 1099-NEC Copy B (top-right Form 1099-NEC, bottom-left footer, U+2019 apostrophes)
+      const necCopyB = await buildLinesPdf([
+        { text: 'PAYER\u2019S name, street address, city or town, state or province, country, ZIP', x: 40, y: 40, size: 7 },
+        { text: 'OMB No. 1545-0116', x: 415, y: 40, size: 8 },
+        { text: 'ACME CONSULTING CORP', x: 40, y: 54, size: 9 },
+        { text: '200 MARKET STREET', x: 40, y: 66, size: 9 },
+        { text: 'MIAMI, FL 33131', x: 40, y: 78, size: 9 },
+        { text: 'Form 1099-NEC Nonemployee Compensation', x: 400, y: 54, size: 9 },
+        { text: '(Rev. January 2024)', x: 415, y: 70, size: 8 },
+        { text: 'For calendar year', x: 415, y: 86, size: 8 },
+        { text: '2025', x: 415, y: 100, size: 11 },
+        { text: 'Copy B For Recipient', x: 415, y: 118, size: 8 },
+        { text: 'PAYER\u2019S TIN', x: 40, y: 120, size: 7 },
+        { text: '23-1945930', x: 40, y: 134, size: 10 },
+        { text: 'RECIPIENT\u2019S TIN', x: 180, y: 120, size: 7 },
+        { text: '666-12-3456', x: 180, y: 134, size: 10 },
+        { text: 'RECIPIENT\u2019S name', x: 40, y: 158, size: 7 },
+        { text: 'MARIA ELENA VASQUEZ', x: 40, y: 172, size: 10 },
+        { text: '418 CEDAR CREEK ROAD', x: 40, y: 186, size: 10 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 200, size: 10 },
+        { text: '1 Nonemployee compensation', x: 300, y: 158, size: 8 },
+        { text: '$12,450.00', x: 300, y: 172, size: 10 },
+        { text: '4 Federal income tax withheld', x: 300, y: 204, size: 8 },
+        { text: '$0.00', x: 300, y: 218, size: 10 },
+        { text: 'Form 1099-NEC (Rev. 1-2024) (keep for your records) www.irs.gov/Form1099NEC Department of the Treasury - Internal Revenue Service', x: 40, y: 270, size: 7 },
+      ]);
+      const necRes = await redactPdf(necCopyB, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(necRes.verdict, `Official 1099-NEC Copy B MUST verify: ${JSON.stringify(necRes.report.assurance)}`).toBe('verified');
+      if (necRes.verdict !== 'verified') throw new Error('expected 1099-NEC verified');
+      expect(necRes.auditedText).toContain('23-1945930');
+      expect(necRes.auditedText).not.toContain('666-12-3456');
+      expect(necRes.auditedText).not.toContain('VASQUEZ');
+      const necPrep = await prepareAuditedDocument(necRes.audited, 'official-1099nec');
+      expect(necPrep.taxYear).toBe('2025');
+      expect(necPrep.fields.find((f) => f.box === '1')?.value).toBe('$12,450.00');
+
+      // 3. Official-layout 1099-DIV Copy B (top-right Form 1099-DIV, bottom-left footer, U+2019 apostrophes, Box 12 Exempt-interest dividends)
+      const divCopyB = await buildLinesPdf([
+        { text: 'PAYER\u2019S name, street address, city or town, state or province, country, ZIP', x: 40, y: 40, size: 7 },
+        { text: 'OMB No. 1545-0110', x: 415, y: 40, size: 8 },
+        { text: 'VANGUARD MARKETING CORPORATION', x: 40, y: 54, size: 9 },
+        { text: '100 VANGUARD BLVD', x: 40, y: 66, size: 9 },
+        { text: 'MALVERN, PA 19355', x: 40, y: 78, size: 9 },
+        { text: 'Form 1099-DIV Dividends and Distributions', x: 400, y: 54, size: 9 },
+        { text: '(Rev. January 2024)', x: 415, y: 70, size: 8 },
+        { text: 'For calendar year', x: 415, y: 86, size: 8 },
+        { text: '2025', x: 415, y: 100, size: 11 },
+        { text: 'Copy B For Recipient', x: 415, y: 118, size: 8 },
+        { text: 'PAYER\u2019S TIN', x: 40, y: 120, size: 7 },
+        { text: '23-1945930', x: 40, y: 134, size: 10 },
+        { text: 'RECIPIENT\u2019S TIN', x: 180, y: 120, size: 7 },
+        { text: '666-12-3456', x: 180, y: 134, size: 10 },
+        { text: 'RECIPIENT\u2019S name', x: 40, y: 158, size: 7 },
+        { text: 'MARIA ELENA VASQUEZ', x: 40, y: 172, size: 10 },
+        { text: '418 CEDAR CREEK ROAD', x: 40, y: 186, size: 10 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 200, size: 10 },
+        { text: '1a Total ordinary dividends', x: 300, y: 158, size: 8 },
+        { text: '$4,820.50', x: 300, y: 172, size: 10 },
+        { text: '1b Qualified dividends', x: 300, y: 196, size: 8 },
+        { text: '$3,910.00', x: 300, y: 210, size: 10 },
+        { text: '12 Exempt-interest dividends', x: 300, y: 234, size: 8 },
+        { text: '$0.00', x: 300, y: 248, size: 10 },
+        { text: 'Form 1099-DIV (Rev. 1-2024) (keep for your records) www.irs.gov/Form1099DIV Department of the Treasury - Internal Revenue Service', x: 40, y: 360, size: 7 },
+      ]);
+      const divRes = await redactPdf(divCopyB, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(divRes.verdict, `Official 1099-DIV Copy B MUST verify: ${JSON.stringify(divRes.report.assurance)}`).toBe('verified');
+      if (divRes.verdict !== 'verified') throw new Error('expected 1099-DIV verified');
+      expect(divRes.auditedText).toContain('23-1945930');
+      expect(divRes.auditedText).not.toContain('666-12-3456');
+      expect(divRes.auditedText).not.toContain('VASQUEZ');
+      const divPrep = await prepareAuditedDocument(divRes.audited, 'official-1099div');
+      expect(divPrep.taxYear).toBe('2025');
+      expect(divPrep.fields.find((f) => f.box === '1a')?.value).toBe('$4,820.50');
+      expect(divPrep.fields.find((f) => f.box === '1b')?.value).toBe('$3,910.00');
+    } finally {
+      await managed.dispose();
+    }
+  }, 90_000);
 });
