@@ -184,7 +184,9 @@ export function findOutputIssuerBlockTokens(lines: readonly TextLine[]): Readonl
         const colToks = cand.tokens.filter((t) => t.x >= colMinX && t.x <= colMaxX);
         if (colToks.length === 0) continue;
         const colText = colToks.map((t) => t.str).join(' ');
-        if (/^\s*\d{1,2}[a-z]?[.:]?\s+[A-Za-z]/.test(colText) || /\b(?:employee|recipient|borrower|taxpayer|spouse|dependent|box\s*\d+|property\s+address|address\s+of\s+property|property\s+securing)\b/i.test(colText)) break;
+        if (/^\s*\d{1,2}[a-z]?[.:]?\s+[A-Za-z]/.test(colText) ||
+          /\b(?:employee|recipient|borrower|taxpayer|spouse|dependent|beneficiary|payee|member|participant|student|box\s*\d+|(?:home|mailing|property|residential)\s+address|address\s+of\s+property|property\s+securing)\b/i.test(colText) ||
+          (sawCorporate && /\bstreet\s+address\b/i.test(colText))) break;
         if (hasLegalEntitySuffixSimple(colText) || (j === i + 1 && KNOWN_ISSUER_INSTITUTION_RE.test(colText.trim()))) sawCorporate = true;
         if (sawCorporate) { for (const t of colToks) allowed.add(t.tokenIndex); }
         lastY = cand.y + cand.h;
@@ -365,19 +367,20 @@ export function scanOutputPageIndependently(
 
       const { segTokens, localIdx } = localSegment(line.tokens, i);
       const segText = segTokens.map((t) => t.str).join(' ');
-      const prefixText = segTokens.slice(0, localIdx).map((t) => t.str).join(' ');
+      let prefixStart = 0;
+      for (let k = localIdx - 1; k >= 0; k -= 1) {
+        const ps = normalizeTextDashesAndMasks(stripEdge(segTokens[k]!.str));
+        if (!TAX_YEAR_RE.test(ps) && /\d{2}-\d{7}|\d{3}-\d{2}-\d{4}|\$|\d{4,}/.test(ps)) { prefixStart = k + 1; break; }
+      }
+      const prefixText = segTokens.slice(prefixStart, localIdx).map((t) => t.str).join(' ');
       const segHasBirthCue = BIRTH_CUE_RE.test(segText);
-      const aboveCap = EIN_RE.test(norm) ? columnCaptionAbove(lines, li, tok) : '';
+      const aboveCap = /\d/.test(norm) ? columnCaptionAbove(lines, li, tok) : '';
       const hasEmployerEinCue =
-        EMPLOYER_EIN_CTX_RE.test(prefixText) ||
-        (EMPLOYER_EIN_CTX_RE.test(aboveCap) && !NON_EMPLOYER_ID_LABEL_RE.test(prefixText));
+        EMPLOYER_EIN_CTX_RE.test(prefixText) || (EMPLOYER_EIN_CTX_RE.test(aboveCap) && !NON_EMPLOYER_ID_LABEL_RE.test(prefixText));
       const aboveHasIdCue = !EMPLOYER_EIN_CTX_RE.test(aboveCap) && NON_EMPLOYER_ID_LABEL_RE.test(aboveCap);
-      const explicitIdCue =
-        !(hasEmployerEinCue && EIN_RE.test(norm)) &&
-        (NON_EMPLOYER_ID_LABEL_RE.test(prefixText) || aboveHasIdCue || /\bending\b/i.test(segText));
-      const segHasIdCue =
-        !(hasEmployerEinCue && EIN_RE.test(norm)) &&
-        (explicitIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
+      const sameLineIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (NON_EMPLOYER_ID_LABEL_RE.test(prefixText) || /\bending\b/i.test(segText));
+      const explicitIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (sameLineIdCue || aboveHasIdCue);
+      const segHasIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (sameLineIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
 
       // Hard identifier shapes first
       if (SSN_RE.test(norm) || /(?:^|[^\d])\d{3}-\d{2}-\d{4}(?=[^\d]|$)/.test(norm)) {
@@ -401,9 +404,9 @@ export function scanOutputPageIndependently(
         continue;
       }
 
-      // F3: Explicit non-employer ID label OVERRIDES EIN shape AND decimal shape (never W-2 wages/tax!).
+      // F3: Explicit non-employer ID label OVERRIDES EIN shape AND decimal shape (bare digits already fall through to ambiguous!).
       if (explicitIdCue && /\d/.test(norm) && !/^\(?[-+]?\$/.test(raw) && !(ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, false))) {
-        if (EIN_RE.test(norm) || DECIMAL_QTY_RE.test(clean) || /^\d+\.\d+$/.test(clean) || /^\d{4,}$/.test(clean)) {
+        if (EIN_RE.test(norm) || DECIMAL_QTY_RE.test(clean) || /^\d+\.\d+$/.test(clean)) {
           const isTinCue = /\b(?:taxpayer\s+id|ssn|tin|itin|social\s+security)\b/i.test(`${prefixText} ${aboveCap}`);
           pushFinding(tok, isTinCue ? 'SSN' : 'ACCOUNT_NUMBER', 'witness_labelled_id'); continue;
         }

@@ -98,10 +98,68 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       });
       expect(btRes.verdict, 'Bottom-titled 2-up W-2 MUST NOT borrow Form 1 masks to verify incomplete Form 2!').not.toBe('verified');
       expect(btRes.withheld).toBe(true);
+
+      // Round-2 regressions (Opus P0-1, Codex P0-3, Opus P1-5, Codex P1-10):
+      // 1. Opus P0-1: 2x2 bottom-titled 4-up W-2 where bottom-right panel 4 has only "WEI LI" + "1 Wages" -> MUST NOT verify!
+      const fourUpBottomTitled = await buildLinesPdf([
+        // Panel 1 (top-left, complete)
+        { text: "a Employee's social security number: 900-00-1234", x: 24, y: 40, size: 8 },
+        { text: "e Employee's name: ALEXANDER J VANCE", x: 24, y: 56, size: 8 },
+        { text: '742 EVERGREEN TERRACE, SAN FRANCISCO, CA 94105', x: 24, y: 72, size: 8 },
+        { text: '1 Wages $120,000.00', x: 24, y: 90, size: 8 },
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 24, y: 200, size: 9 },
+        // Panel 2 (top-right, complete)
+        { text: "a Employee's social security number: 900-00-2345", x: 320, y: 40, size: 8 },
+        { text: "e Employee's name: MARIA ELENA VASQUEZ", x: 320, y: 56, size: 8 },
+        { text: '418 CEDAR CREEK ROAD, AUSTIN, TX 78701', x: 320, y: 72, size: 8 },
+        { text: '1 Wages $110,000.00', x: 320, y: 90, size: 8 },
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 320, y: 200, size: 9 },
+        // Panel 3 (bottom-left, complete)
+        { text: "a Employee's social security number: 900-00-3456", x: 24, y: 280, size: 8 },
+        { text: "e Employee's name: JORDAN RIVERA", x: 24, y: 296, size: 8 },
+        { text: '100 OAK STREET, SEATTLE, WA 98101', x: 24, y: 312, size: 8 },
+        { text: '1 Wages $105,000.00', x: 24, y: 330, size: 8 },
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 24, y: 440, size: 9 },
+        // Panel 4 (bottom-right, INCOMPLETE: only WEI LI + 1 Wages, NO SSN/address!)
+        { text: 'WEI LI', x: 320, y: 296, size: 8 },
+        { text: '1 Wages $95,000.00', x: 320, y: 330, size: 8 },
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 320, y: 440, size: 9 },
+      ]);
+      const fourUpRes = await redactPdf(fourUpBottomTitled, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(fourUpRes.verdict, '2x2 bottom-titled 4-up W-2 with incomplete panel 4 MUST NOT verify!').not.toBe('verified');
+      expect(fourUpRes.withheld).toBe(true);
+
+      // 2. Codex P0-3: Bottom-titled 2-up W-2 with abbreviated "a Employee's SSN" -> MUST detect 2 instances & withhold!
+      const abbrevSsn2Up = await buildLinesPdf([
+        { text: "a Employee's SSN: 900-00-1234", x: 40, y: 50, size: 9 },
+        { text: "e Employee's name: ALEXANDER J VANCE", x: 40, y: 70, size: 9 },
+        { text: '742 EVERGREEN TERRACE, SAN FRANCISCO, CA 94105', x: 40, y: 86, size: 9 },
+        { text: '1 Wages $120,000.00', x: 40, y: 110, size: 9 },
+        { text: 'Form W-2 2025', x: 40, y: 220, size: 10 },
+        { text: "a Employee's SSN", x: 40, y: 280, size: 9 },
+        { text: 'WEI LI', x: 40, y: 310, size: 9 },
+        { text: '1 Wages $95,000.00', x: 40, y: 340, size: 9 },
+        { text: 'Form W-2 2025', x: 40, y: 460, size: 10 },
+      ]);
+      const abbrevRes = await redactPdf(abbrevSsn2Up, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(abbrevRes.verdict, 'Bottom-titled 2-up W-2 with abbreviated SSN MUST NOT verify!').not.toBe('verified');
+      expect(abbrevRes.withheld).toBe(true);
+
+      // 3. Opus P1-5: Single top-titled W-2 with repeated bottom footer "Form W-2 (2025)" MUST verify cleanly (1 instance)!
+      const topTitledWithFooter = await buildLinesPdf([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 42, size: 11 },
+        { text: "a Employee's social security number: 900-00-1234", x: 40, y: 80, size: 10 },
+        { text: "e Employee's name: ALEXANDER J VANCE", x: 40, y: 100, size: 10 },
+        { text: '742 EVERGREEN TERRACE, SAN FRANCISCO, CA 94105', x: 40, y: 116, size: 10 },
+        { text: '1 Wages, tips, other comp. $120,000.00', x: 40, y: 150, size: 10 },
+        { text: 'Form W-2 (2025)', x: 40, y: 700, size: 9 },
+      ]);
+      const footerRes = await redactPdf(topTitledWithFooter, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(footerRes.verdict, `Top-titled W-2 with footer MUST verify: ${JSON.stringify(footerRes.report.assurance)}`).toBe('verified');
     } finally {
       await managed.dispose();
     }
-  }, 90_000);
+  }, 120_000);
 
   it('P1-02 sentinel & exhaustive FORM_FLOORS: moving Box 1 caption keeps 1 form instance and every form type has a floor', () => {
     const tokens: PageToken[] = [
@@ -119,6 +177,21 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     const instances = detectPageFormInstances([page]);
     expect(instances).toHaveLength(1);
     expect(FORM_FLOORS['BROKERAGE_STATEMENT']).toBeDefined();
+
+    // Codex P1-10: Form 1098-T and Form 1098-E MUST each emit 1 instance (NEVER a duplicate generic '1098')!
+    for (const [code, label] of [['1098-T', '1098-T'], ['1098-E', '1098-E']] as const) {
+      const p: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Form', x: 40, y: 40, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: code, x: 70, y: 40, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '2025', x: 114, y: 40, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ],
+      };
+      const insts = detectPageFormInstances([p]);
+      expect(insts).toHaveLength(1);
+      expect(insts[0]?.formTypes).toEqual([label]);
+    }
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

@@ -247,10 +247,24 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
     // Zero signals + zero proofs -> unresolved (NEVER silently kept!).
     expect(decide([], [], { redactEin: false }).kind).toBe('unresolved');
 
-    // Astra P1-8: Hard non-EIN shape (SSN) ALWAYS beats person signal + issuerBlock!
+    // Astra P1-8 & Codex P1-7: Hard shapes (SSN, and EIN when redactEin=true or no employerIdLabel) ALWAYS beat person+issuerBlock!
     expect(
       decide(
         [{ kind: 'shape', category: 'SSN', reason: 'ssn_shape' }, { kind: 'label', role: 'person', reason: 'name' }],
+        [{ kind: 'issuerBlock', label: 'issuer_header' }],
+        { redactEin: false },
+      ).kind,
+    ).toBe('identifier');
+    expect(
+      decide(
+        [{ kind: 'shape', category: 'EIN', reason: 'ein_shape' }, { kind: 'label', role: 'person', reason: 'name' }],
+        [{ kind: 'issuerBlock', label: 'issuer_header' }],
+        { redactEin: true },
+      ).kind,
+    ).toBe('identifier');
+    expect(
+      decide(
+        [{ kind: 'shape', category: 'EIN', reason: 'ein_shape' }, { kind: 'label', role: 'person', reason: 'name' }],
         [{ kind: 'issuerBlock', label: 'issuer_header' }],
         { redactEin: false },
       ).kind,
@@ -308,10 +322,61 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       ]);
       const r4 = await redactPdf(validW2Lines, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
       expect(r4.verdict, `Valid W-2 amounts MUST verify: ${JSON.stringify(r4.report.assurance)}`).toBe('verified');
+
+      // Round-2 regressions (Codex P0-1, Opus P0-2, Codex P0-2):
+      // 1. Participant ID directly above decimal ID 8421.9034 -> NEVER survives in verified output!
+      const decAbove = await buildW2WithEmployeeAndExtra('ALEXANDER J VANCE', [
+        { text: 'Participant ID', x: 40, y: 390 },
+        { text: '8421.9034', x: 40, y: 404 },
+      ]);
+      const r5 = await redactPdf(decAbove, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (r5.verdict === 'verified') expect(r5.auditedText).not.toContain('8421.9034');
+
+      // 2. Same-line Payer TIN 12-3456789 followed by Case ID 98-7654321 -> 98-7654321 NEVER survives!
+      const sameLineCase = await buildW2WithEmployeeAndExtra('ALEXANDER J VANCE', [
+        { text: 'Payer TIN 12-3456789 Case ID 98-7654321', x: 40, y: 390 },
+      ]);
+      const r6 = await redactPdf(sameLineCase, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (r6.verdict === 'verified') expect(r6.auditedText).not.toContain('98-7654321');
+
+      // 3. Adjacent PAYER'S TIN / RECIPIENT'S TIN (14pt apart) above 12-3456789 / 98-7654321 -> 98-7654321 NEVER survives!
+      const tightHeaders = await buildW2WithEmployeeAndExtra('ALEXANDER J VANCE', [
+        { text: "PAYER'S TIN", x: 40, y: 390, },
+        { text: "RECIPIENT'S TIN", x: 112, y: 390 },
+        { text: '12-3456789', x: 40, y: 406 },
+        { text: '98-7654321', x: 112, y: 406 },
+      ]);
+      const r7 = await redactPdf(tightHeaders, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (r7.verdict === 'verified') expect(r7.auditedText).not.toContain('98-7654321');
+
+      // 4. Employer's EIN 12-3456789 above bare 98-7654321 -> 98-7654321 NEVER inherits Employer's EIN!
+      const einValueAbove = await buildW2WithEmployeeAndExtra('ALEXANDER J VANCE', [
+        { text: "Employer's EIN 12-3456789", x: 40, y: 390 },
+        { text: '98-7654321', x: 40, y: 406 },
+      ]);
+      const r8 = await redactPdf(einValueAbove, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (r8.verdict === 'verified') expect(r8.auditedText).not.toContain('98-7654321');
+
+      // 5. PAYER'S name -> Fidelity -> Beneficiary's address -> 2100 N Lamar Blvd MUST terminate issuerBlock!
+      const benAddr = await buildLinesPdf([
+        { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 42, size: 12 },
+        { text: "PAYER'S name", x: 40, y: 80, size: 8 },
+        { text: 'Fidelity', x: 40, y: 94, size: 10 },
+        { text: "Beneficiary's address", x: 40, y: 112, size: 8 },
+        { text: '2100 N Lamar Blvd', x: 40, y: 126, size: 10 },
+        { text: "BORROWER'S name", x: 40, y: 160, size: 8 },
+        { text: 'MARIA ELENA VASQUEZ', x: 40, y: 176, size: 10 },
+        { text: '418 CEDAR CREEK ROAD', x: 40, y: 192, size: 10 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 208, size: 10 },
+        { text: "BORROWER'S TIN: 666-12-3456", x: 300, y: 160, size: 10 },
+        { text: '1 Mortgage interest received $18,450.00', x: 40, y: 240, size: 10 },
+      ]);
+      const r9 = await redactPdf(benAddr, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (r9.verdict === 'verified') expect(r9.auditedText).not.toContain('2100 N Lamar Blvd');
     } finally {
       await managed.dispose();
     }
-  }, 90_000);
+  }, 120_000);
 
   it('F6 positive control: official IRS 1099-DIV Copy B phrasing + (Rev. January 2024) verifies cleanly with NO blanket hold', async () => {
     const managed = await createNodeAdapters({

@@ -388,5 +388,45 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       ]);
       expect(resolveDocumentCalendarYear([withoutCal]), `Leaked rev year on ${rev}`).toBeUndefined();
     }
+
+    // Round-2 regressions:
+    // 1. Codex P1-8: Blank Box 2 (x=40, unbounded right) MUST NOT steal right-column "Total $1,250.00" (x=420, next row)!
+    const openRightPg = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '2 Federal income tax withheld', x: 40, y: 180, size: 8 },
+      { text: 'Total $1,250.00', x: 420, y: 200, size: 10 },
+    ]);
+    const openRightBox2 = extractFormBoxReads(openRightPg).boxReads.find((r) => r.box === '2');
+    expect(openRightBox2?.kind, 'Blank Box 2 stole right-column Total $1,250.00!').toBe('blank');
+
+    // 2. Opus P1-3 in prepare.ts: wide-gap '-' (40pt) and unclosed '( 912.40' inside Box 1 -> unresolvedSign, NEVER positive read!
+    const wideMinusBox1 = buildLayoutPage([
+      { text: 'Form 1099-INT Interest Income 2025', x: 40, y: 40, size: 11 },
+      { text: '1 Interest income', x: 40, y: 180, size: 9 },
+      { text: '-', x: 40, y: 196, size: 10 },
+      { text: '912.40', x: 84, y: 196, size: 10 },
+    ]);
+    expect(extractFormBoxReads(wideMinusBox1).boxReads.find((r) => r.box === '1')?.kind).toBe('unresolved');
+    const unclosedParenBox1 = buildLayoutPage([
+      { text: 'Form 1099-INT Interest Income 2025', x: 40, y: 40, size: 11 },
+      { text: '1 Interest income', x: 40, y: 180, size: 9 },
+      { text: '( 912.40', x: 40, y: 196, size: 10 },
+    ]);
+    expect(extractFormBoxReads(unclosedParenBox1).boxReads.find((r) => r.box === '1')?.kind).toBe('unresolved');
+
+    // 3. Opus P1-4 & Codex P1-9: Wrapped "(Rev. January" / "2024)" MUST NOT eat neighboring "Form 1099-INT 2025" or next-line "For calendar year 2025"!
+    const wrappedRevWithRightYear = buildLayoutPage([
+      { text: '(Rev. January', x: 40, y: 40, size: 10 },
+      { text: '2024)', x: 40, y: 54, size: 10 },
+      { text: 'Form 1099-INT 2025', x: 240, y: 54, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([wrappedRevWithRightYear])).toBe('2025');
+
+    const wrappedRevThenCal = buildLayoutPage([
+      { text: 'Form 1099-DIV (Rev. January', x: 40, y: 40, size: 10 },
+      { text: '2024)', x: 40, y: 54, size: 10 },
+      { text: 'For calendar year 2025', x: 40, y: 68, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([wrappedRevThenCal])).toBe('2025');
   });
 });

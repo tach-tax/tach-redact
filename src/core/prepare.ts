@@ -137,6 +137,7 @@ interface PartitionedCell {
   cell: BBox;
   readonly amounts: AtomicAmount[];
   crossingConflict: boolean;
+  unresolvedSignConflict: boolean;
 }
 
 const BOX_CODE_TOKEN_RE = /^(?:box|[a-f]|\d{1,2}[a-g]?)[.:]?$/i;
@@ -258,6 +259,7 @@ function partitionPageIntoCells(anchors: readonly ManifestAnchor[], pageWidth: n
     cell: { x: c.left, y: c.top, w: Math.max(1, c.right - c.left), h: Math.max(1, c.bottom - c.top) },
     amounts: [],
     crossingConflict: false,
+    unresolvedSignConflict: false,
   }));
 }
 
@@ -304,15 +306,50 @@ function extractPage(
   const nonLabelTokens = page.tokens.filter((t) => !allLabelIds.has(t.id));
   const canonicalReads = extractSurvivingAmountReads(nonLabelTokens, page.pageIndex, page.width, page.height);
   const parsedTokenIds = new Set<number>();
-  const allAmounts: AtomicAmount[] = canonicalReads.map(({ read, tokens }) => {
-    for (const t of tokens) parsedTokenIds.add(t.id);
-    return {
-      read,
-      tokens,
-      text: tokens.map((t) => t.text).join(' '),
-      bounds: tokens.length === 1 ? tokens[0]!.rect : bboxUnion(tokens.map((t) => t.rect)),
-    };
-  });
+  const allAmounts: AtomicAmount[] = [];
+  const unresolvedSignBounds: BBox[] = [];
+  for (const entry of canonicalReads) {
+    for (const t of entry.tokens) parsedTokenIds.add(t.id);
+    if (entry.kind === 'unresolvedSign') {
+      unresolvedSignBounds.push(entry.unresolved.bbox);
+      continue;
+    }
+    allAmounts.push({
+      read: entry.read,
+      tokens: entry.tokens,
+      text: entry.tokens.map((t) => t.text).join(' '),
+      bounds: entry.tokens.length === 1 ? entry.tokens[0]!.rect : bboxUnion(entry.tokens.map((t) => t.rect)),
+    });
+  }
+
+  // Codex P1-8: An open right edge (`cell.x + cell.w >= page.width - 1`) must NOT absorb an amount
+  // sitting far to the right under an unrelated right-column caption (e.g. `Total $1,250.00` at x=420 below blank Box 2 at x=40).
+  const isForeignRightColumnAmount = (amt: AtomicAmount, c: PartitionedCell): boolean => {
+    if (c.cell.x + c.cell.w < page.width - 1) return false;
+    const farRight = amt.bounds.x > c.anchor.labelRight + 30;
+    if (!farRight) return false;
+    const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;
+    const hasInterveningCaption = nonLabelTokens.some(
+      (t) =>
+        !parsedTokenIds.has(t.id) &&
+        /\p{L}{2}/u.test(t.text) &&
+        !/^(?:usd|dollars?)$/i.test(t.text.trim()) &&
+        Math.abs(t.rect.y + t.rect.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) &&
+        t.rect.x >= c.anchor.labelRight + 12 &&
+        t.rect.x + t.rect.w <= amt.bounds.x + 4,
+    );
+    if (hasInterveningCaption) return true;
+    const strictlyBelow = amt.bounds.y > c.anchor.labelBottom + 2;
+    return strictlyBelow && amt.bounds.x > Math.max(c.anchor.labelRight + 80, c.anchor.x + 180);
+  };
+
+  for (const b of unresolvedSignBounds) {
+    const area = Math.max(1, b.w * b.h);
+    const cx = b.x + b.w * 0.5;
+    const cy = b.y + b.h * 0.5;
+    const hits = cells.filter((c) => bboxOverlapArea(b, c.cell) / area >= 0.15 || pointInBox(cx, cy, c.cell));
+    for (const c of hits) c.unresolvedSignConflict = true;
+  }
 
   for (const amt of allAmounts) {
     const area = Math.max(1, amt.bounds.w * amt.bounds.h);
@@ -324,11 +361,12 @@ function extractPage(
       continue;
     }
     if (overlapping.length === 1) {
-      overlapping[0]!.amounts.push(amt);
+      const owner = overlapping[0]!;
+      if (!isForeignRightColumnAmount(amt, owner)) owner.amounts.push(amt);
       continue;
     }
     const owner = cells.find((c) => pointInBox(cx, cy, c.cell));
-    if (owner !== undefined) owner.amounts.push(amt);
+    if (owner !== undefined && !isForeignRightColumnAmount(amt, owner)) owner.amounts.push(amt);
   }
 
   const targetSpecs = manifest.boxes.filter((b) => b.extract);
@@ -345,6 +383,10 @@ function extractPage(
     const cell = matching[0]!;
     if (cell.crossingConflict) {
       boxReads.push({ kind: 'unresolved', formType, box: spec.box, label: spec.label, cell: cell.cell, page: page.pageIndex + 1, why: 'crossesCells' });
+      continue;
+    }
+    if (cell.unresolvedSignConflict) {
+      boxReads.push({ kind: 'unresolved', formType, box: spec.box, label: spec.label, cell: cell.cell, page: page.pageIndex + 1, why: 'unresolvedSign' });
       continue;
     }
     if (cell.amounts.length === 0) {

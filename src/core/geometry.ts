@@ -613,21 +613,44 @@ export function splitLineIntoSegments(line: TextLine): readonly (readonly PageTo
   return segs;
 }
 
-/** Returns the caption text in the horizontal column segment directly above `tok` (within 28pt), if any. */
+/**
+ * Returns the caption text in the horizontal header column directly above `tok` (within 28pt), if any.
+ * - Splits header lines on tight column gaps (>= 11pt) so adjacent headers like `PAYER'S TIN` and
+ *   `RECIPIENT'S TIN` 14pt apart NEVER merge into one caption (Opus P0-2).
+ * - Skips any segment above that ALREADY carries a populated numeric/ID value (e.g. `Employer's EIN 12-3456789`
+ *   above `98-7654321`) so a value row above never authorizes an unrelated ID on the row below (Opus P0-2).
+ */
 export function columnCaptionAbove(lines: readonly TextLine[], lineIdx: number, tok: PageToken): string {
   const maxDy = Math.max(tok.h * 3.0, 28);
+  const tokCx = tok.x + tok.w * 0.5;
   for (let k = lineIdx - 1; k >= Math.max(0, lineIdx - 2); k -= 1) {
     const prev = lines[k]!;
     const dy = tok.y - (prev.y + prev.h);
     if (dy < -4) continue;
     if (dy > maxDy) break;
-    for (const seg of splitLineIntoSegments(prev)) {
+    // Split on tighter header-column gap so 14pt-separated column captions remain distinct.
+    const hdrSegs: PageToken[][] = prev.tokens.length > 0 ? [[prev.tokens[0]!]] : [];
+    for (let i = 1; i < prev.tokens.length; i += 1) {
+      const a = prev.tokens[i - 1]!;
+      const b = prev.tokens[i]!;
+      if (readingGapBetweenTokens(a, b) > Math.max(a.fontSize * 1.4, 11)) hdrSegs.push([b]);
+      else hdrSegs[hdrSegs.length - 1]!.push(b);
+    }
+    let bestSeg: PageToken[] | undefined;
+    let bestDist = Infinity;
+    for (const seg of hdrSegs) {
       const sMin = seg[0]!.x;
       const sMax = seg[seg.length - 1]!.x + seg[seg.length - 1]!.w;
-      if (sMin <= tok.x + tok.w + 16 && sMax >= tok.x - 16) {
-        return seg.map((t) => t.str).join(' ');
-      }
+      if (sMin > tok.x + tok.w + 10 || sMax < tok.x - 10) continue;
+      const sCx = (sMin + sMax) * 0.5;
+      const dist = Math.min(Math.abs(sMin - tok.x), Math.abs(sCx - tokCx));
+      if (dist < bestDist) { bestDist = dist; bestSeg = seg; }
     }
+    if (bestSeg === undefined) continue;
+    const text = bestSeg.map((t) => t.str).join(' ');
+    // If the segment directly above already contains a value/ID (e.g. "Employer's EIN 12-3456789"), stop — it is NOT a caption!
+    if (/\d{2}-\d{7}|\d{3}-\d{2}-\d{4}|\$\d|\d{4,}/.test(text)) return '';
+    return text;
   }
   return '';
 }

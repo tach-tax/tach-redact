@@ -70,13 +70,20 @@ export function decide(
       return { kind: 'identifier', category: cat, reason: idLabel.kind === 'label' ? idLabel.reason : 'id_label', signals: nonEmptySignals };
     }
 
-    // 3. Non-EIN hard identifier shapes (SSN, ITIN, EMAIL, PHONE, DOB, ACCOUNT_NUMBER) ALWAYS win —
-    // even if a person/address signal + issuerBlock also appear on the same token (strict monotonicity!).
-    const nonEinShapes = nonEmptySignals.filter(
-      (s): s is Extract<Signal, { readonly kind: 'shape' }> => s.kind === 'shape' && s.category !== 'EIN',
+    // 3. Hard identifier shapes ALWAYS win over person/address + issuerBlock:
+    //    - Non-EIN shapes (SSN, ITIN, EMAIL, PHONE, DOB, ACCOUNT_NUMBER) -> ALWAYS identifier.
+    //    - EIN shapes -> identifier whenever redactEin is true OR employerIdLabel proof is absent (Codex P1-7).
+    const shapeSignals = nonEmptySignals.filter(
+      (s): s is Extract<Signal, { readonly kind: 'shape' }> => s.kind === 'shape',
     );
+    const nonEinShapes = shapeSignals.filter((s) => s.category !== 'EIN');
     if (nonEinShapes.length > 0) {
       const primary = nonEinShapes[0]!;
+      return { kind: 'identifier', category: primary.category, reason: primary.reason, signals: nonEmptySignals };
+    }
+    const einShapes = shapeSignals.filter((s) => s.category === 'EIN');
+    if (einShapes.length > 0 && (options.redactEin || employerIdProof === undefined)) {
+      const primary = einShapes[0]!;
       return { kind: 'identifier', category: primary.category, reason: primary.reason, signals: nonEmptySignals };
     }
 
@@ -112,16 +119,9 @@ export function decide(
       return { kind: 'identifier', category: 'STREET_ADDRESS', reason, signals: nonEmptySignals };
     }
 
-    // 6. EIN shape signal: kept ONLY when !redactEin AND explicit employerIdLabel proof is present.
-    const einShapes = nonEmptySignals.filter(
-      (s): s is Extract<Signal, { readonly kind: 'shape' }> => s.kind === 'shape' && s.category === 'EIN',
-    );
-    if (einShapes.length > 0) {
-      if (!options.redactEin && employerIdProof !== undefined) {
-        return { kind: 'keep', proof: employerIdProof };
-      }
-      const primary = einShapes[0]!;
-      return { kind: 'identifier', category: primary.category, reason: primary.reason, signals: nonEmptySignals };
+    // 6. Authorized EIN shape (!redactEin && employerIdProof present).
+    if (einShapes.length > 0 && employerIdProof !== undefined) {
+      return { kind: 'keep', proof: employerIdProof };
     }
 
     // Weak model signal below threshold with no proof -> unresolved.

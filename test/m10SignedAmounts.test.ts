@@ -2,10 +2,10 @@ import { createCanvas } from '@napi-rs/canvas';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
 import { createNodeAdapters } from '../src/cli/index.ts';
-import { extractPageAmountReads, reconcileDisplayedAmounts } from '../src/core/displayedAmount.ts';
+import { buildSignZoneLumaContext, extractPageAmountReads, reconcileDisplayedAmounts } from '../src/core/displayedAmount.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { prepareAuditedDocument } from '../src/core/prepare.ts';
-import type { PageData } from '../src/core/types.ts';
+import type { PageData, PageToken } from '../src/core/types.ts';
 
 async function buildForm8949NativePdf(opts: {
   readonly signStyle: 'attached' | 'detached' | 'paren';
@@ -263,4 +263,83 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       await managed.dispose();
     }
   }, 60_000);
+
+  it('Round-2 regressions: exclusive sign ownership (Codex P0-4), boxed-grid border noise (Codex P0-5), swapped magnitudes (Codex P0-6) & wide/unpaired sign marks (Opus P1-3)', async () => {
+    // 1. Codex P0-4: "$100.00" (10pt) "-" (2pt) "$20.00" -> +10000 and -2000 (NEVER double-claim '-')!
+    const twoAmtLine: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$100.00', x: 100, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 150, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$20.00', x: 156, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    const twoReads = extractPageAmountReads(twoAmtLine);
+    expect(twoReads).toHaveLength(2);
+    expect(twoReads[0]?.kind === 'amount' ? twoReads[0].amount.cents : null).toBe(10000);
+    expect(twoReads[1]?.kind === 'amount' ? twoReads[1].amount.cents : null).toBe(-2000);
+
+    // Reverse spacing: "$100.00" (1pt) "-" (12pt) "$20.00" -> -10000 and +2000 (exclusive ownership!)
+    const trailLine: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$100.00', x: 100, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 141, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$20.00', x: 157, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    const trailReads = extractPageAmountReads(trailLine);
+    expect(trailReads[0]?.kind === 'amount' ? trailReads[0].amount.cents : null).toBe(-10000);
+    expect(trailReads[1]?.kind === 'amount' ? trailReads[1].amount.cents : null).toBe(2000);
+
+    // 2. Codex P0-5: Solid black minus inside tightly boxed grid cell MUST still trigger unexplained_sign_ink!
+    const w = 300, h = 100;
+    const data = new Uint8Array(w * h).fill(255);
+    // Vertical grid border at x=82 (full height y=10..80) + horizontal cell borders at y=30 and y=42!
+    for (let y = 10; y <= 80; y += 1) data[y * w + 82] = 0;
+    for (let x = 20; x <= 260; x += 1) { data[30 * w + x] = 0; data[42 * w + x] = 0; }
+    // Solid black minus dash at x=90..97, y=35..36 (inside the sign zone left of "$1,250.00" at x=100, y=30, h=12)
+    for (let y = 35; y <= 36; y += 1) for (let x = 90; x <= 97; x += 1) data[y * w + x] = 0;
+    const lumaCtx = buildSignZoneLumaContext({ data, width: w, height: h }, 1, 1, w, h, 0);
+    const boxedPage: PageData = {
+      pageIndex: 0, width: w, height: h, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+      tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 0 }],
+    };
+    const boxedReads = extractPageAmountReads(boxedPage, lumaCtx);
+    expect(boxedReads[0]?.kind).toBe('unresolvedSign');
+
+    // 3. Codex P0-6: +$100 (y=100, h=14) and -$200 (y=120, h=14) swapped to +$200 (y=100) and -$100 (y=120) -> 0 preserved, 2 mismatches!
+    const swapIn: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$100.00', x: 200, y: 100, w: 40, h: 14, fontSize: 12, page: 0, tokenIndex: 0 },
+        { str: '-$200.00', x: 200, y: 120, w: 44, h: 14, fontSize: 12, page: 0, tokenIndex: 1 },
+      ],
+    };
+    const swapOut: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$200.00', x: 200, y: 100, w: 40, h: 14, fontSize: 12, page: 0, tokenIndex: 0 },
+        { str: '-$100.00', x: 200, y: 120, w: 44, h: 14, fontSize: 12, page: 0, tokenIndex: 1 },
+      ],
+    };
+    const swapRecon = reconcileDisplayedAmounts(extractPageAmountReads(swapIn), extractPageAmountReads(swapOut), new Set());
+    expect(swapRecon.preserved).toBe(0);
+    expect(swapRecon.mismatches).toHaveLength(2);
+
+    // 4. Opus P1-3: Wide-gap '-' (40pt), wide-gap '-$' (40pt), unclosed '( 912.40', and '(912.40' -> unresolvedSign (ambiguous_sign_mark)!
+    const ambigCases: readonly PageToken[][] = [
+      [{ str: '-', x: 100, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }, { str: '912.40', x: 144, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 1 }],
+      [{ str: '-$', x: 100, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }, { str: '912.40', x: 150, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 1 }],
+      [{ str: '(', x: 100, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }, { str: '912.40', x: 108, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 1 }],
+      [{ str: '(912.40', x: 100, y: 100, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
+    ];
+    for (const toks of ambigCases) {
+      const pg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 10, isImageOnly: false, ocrUsed: false, tokens: toks };
+      const r = extractPageAmountReads(pg);
+      expect(r, `Expected unresolvedSign for ${toks.map((t) => t.str).join(' ')}`).toHaveLength(1);
+      expect(r[0]?.kind).toBe('unresolvedSign');
+      if (r[0]?.kind === 'unresolvedSign') expect(r[0].reason).toBe('ambiguous_sign_mark');
+    }
+  });
 });

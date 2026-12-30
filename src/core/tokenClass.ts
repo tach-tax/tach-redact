@@ -135,7 +135,9 @@ function findIssuerBlockTokenIndices(lines: readonly TextLine[]): ReadonlySet<nu
         const colToks = cand.tokens.filter((t) => t.x >= minX && t.x <= maxX);
         if (colToks.length === 0) continue;
         const colText = colToks.map((t) => t.str).join(' ');
-        if (/^\s*\d{1,2}[a-z]?[.:]?\s+[A-Za-z]/.test(colText) || /\b(?:employee|recipient|borrower|taxpayer|spouse|dependent|box\s*\d+|property\s+address|address\s+of\s+property|property\s+securing)\b/i.test(colText)) break;
+        if (/^\s*\d{1,2}[a-z]?[.:]?\s+[A-Za-z]/.test(colText) ||
+          /\b(?:employee|recipient|borrower|taxpayer|spouse|dependent|beneficiary|payee|member|participant|student|box\s*\d+|(?:home|mailing|property|residential)\s+address|address\s+of\s+property|property\s+securing)\b/i.test(colText) ||
+          (sawCorp && /\bstreet\s+address\b/i.test(colText))) break;
         if (hasLegalEntitySuffixSimple(colText) || (j === i + 1 && KNOWN_ISSUER_INSTITUTION_RE.test(colText.trim()))) sawCorp = true;
         if (sawCorp) for (const t of colToks) out.add(t.tokenIndex);
         lastY = cand.y + cand.h;
@@ -304,18 +306,19 @@ function classifySingleToken(
   const proofs: KeepProof[] = [];
 
   const segText = segTokens.map((t) => t.str).join(' ');
-  const prefixText = segTokens.slice(0, localIdx).map((t) => t.str).join(' ');
+  let prefixStart = 0;
+  for (let k = localIdx - 1; k >= 0; k -= 1) {
+    const ps = normalizeTextDashesAndMasks(stripEdgePunct(segTokens[k]!.str));
+    if (!TAX_YEAR_RE.test(ps) && /\d{2}-\d{7}|\d{3}-\d{2}-\d{4}|\$|\d{4,}/.test(ps)) { prefixStart = k + 1; break; }
+  }
+  const prefixText = segTokens.slice(prefixStart, localIdx).map((t) => t.str).join(' ');
   const segHasBirthCue = BIRTH_CUE_RE.test(segText);
   const hasEmployerEinCue =
-    EMPLOYER_EIN_CTX_RE.test(prefixText) ||
-    (EMPLOYER_EIN_CTX_RE.test(aboveCaption) && !NON_EMPLOYER_ID_LABEL_RE.test(prefixText));
+    EMPLOYER_EIN_CTX_RE.test(prefixText) || (EMPLOYER_EIN_CTX_RE.test(aboveCaption) && !NON_EMPLOYER_ID_LABEL_RE.test(prefixText));
   const aboveHasIdCue = !EMPLOYER_EIN_CTX_RE.test(aboveCaption) && NON_EMPLOYER_ID_LABEL_RE.test(aboveCaption);
-  const explicitIdCue =
-    !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) &&
-    (NON_EMPLOYER_ID_LABEL_RE.test(prefixText) || aboveHasIdCue || /\bending\b/i.test(segText));
-  const segHasIdCue =
-    !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) &&
-    (explicitIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
+  const sameLineIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (NON_EMPLOYER_ID_LABEL_RE.test(prefixText) || /\bending\b/i.test(segText));
+  const explicitIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (sameLineIdCue || aboveHasIdCue);
+  const segHasIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (sameLineIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
   const segHasIdOrBirthCue = segHasIdCue || segHasBirthCue;
   const lineIsIrsTemplate = IRS_TEMPLATE_LINE_RE.test(line.text);
 
@@ -359,8 +362,9 @@ function classifySingleToken(
     signals.push({ kind: 'shape', category: 'ACCOUNT_NUMBER', reason: 'alpha_account_shape' });
   }
 
-  // F3: Explicit non-employer ID label signal on EIN-shaped or decimal-shaped values (never W-2 wages/tax!).
-  if (explicitIdCue && /\d/.test(norm) && (EIN_TOKEN_RE.test(norm) || DECIMAL_QTY_RE.test(clean) || /^\d+\.\d+$/.test(clean))) {
+  // F3: Explicit non-employer ID label signal on EIN/decimal values (bare digits already fall through to ambiguous!).
+  if (explicitIdCue && /\d/.test(norm) && !/^\(?[-+]?\$/.test(raw) && !(ZIP5_RE.test(clean) && isPrecededByUsState(segTokens, localIdx, false)) &&
+      (EIN_TOKEN_RE.test(norm) || DECIMAL_QTY_RE.test(clean) || /^\d+\.\d+$/.test(clean))) {
     signals.push({ kind: 'label', role: 'id', reason: 'labelled_id_value' });
   }
 
@@ -474,20 +478,13 @@ export function classifyPageTokens(
 
     for (let i = 0; i < line.tokens.length; i += 1) {
       const tok = line.tokens[i]!;
-      const aboveCap = EIN_TOKEN_RE.test(normalizeTextDashesAndMasks(stripEdgePunct(tok.str))) ? columnCaptionAbove(lines, li, tok) : '';
+      const aboveCap = /\d/.test(tok.str) ? columnCaptionAbove(lines, li, tok) : '';
       const cls = classifySingleToken(
         tok, i, line, options.redactEin, page.ocrUsed, pageHasBirthCue,
-        issuerTokens.has(tok.tokenIndex),
-        aboveCap,
-        inlineTags.get(tok.tokenIndex),
-        ambiguousRuns.get(tok.tokenIndex),
+        issuerTokens.has(tok.tokenIndex), aboveCap, inlineTags.get(tok.tokenIndex), ambiguousRuns.get(tok.tokenIndex),
       );
       results.push({
-        page: page.pageIndex,
-        tokenIndex: tok.tokenIndex,
-        text: tok.str,
-        tokenClass: cls.tokenClass,
-        reason: cls.reason,
+        page: page.pageIndex, tokenIndex: tok.tokenIndex, text: tok.str, tokenClass: cls.tokenClass, reason: cls.reason,
         ...(cls.valueKind !== undefined ? { valueKind: cls.valueKind } : {}),
         ...(cls.identifierKind !== undefined ? { identifierKind: cls.identifierKind } : {}),
       });

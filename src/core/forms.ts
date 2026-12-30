@@ -1,4 +1,4 @@
-import { groupTokensIntoLines, type TextLine } from './geometry.ts';
+import { groupTokensIntoLines, splitLineIntoSegments, type TextLine } from './geometry.ts';
 import type {
   ExpectedPersonRow,
   FormFloorMiss,
@@ -62,7 +62,7 @@ const FORM_SIGNATURES: readonly FormSignature[] = [
   { label: '1099-DA', re: /\b1099-?da\b|digital\s+asset\s+proceeds/i, explicitCodeRe: /\b1099-?da\b/i },
   { label: '1098-T', re: /\b1098-?t\b|tuition\s+statement/i, explicitCodeRe: /\b1098-?t\b/i },
   { label: '1098-E', re: /\b1098-?e\b|student\s+loan\s+interest/i, explicitCodeRe: /\b1098-?e\b/i },
-  { label: '1098', re: /\bform\s+1098\b|mortgage\s+interest\s+statement/i, explicitCodeRe: /\bform\s+1098\b/i },
+  { label: '1098', re: /\bform\s+1098(?![-\s]?[te]\b)\b|mortgage\s+interest\s+statement/i, explicitCodeRe: /\bform\s+1098(?![-\s]?[te]\b)\b/i },
   { label: '1095-A', re: /\b1095-?a\b|health\s+insurance\s+marketplace\s+statement/i, explicitCodeRe: /\b1095-?a\b/i },
   { label: 'K-1', re: /\bschedule\s+k-?1\b/i, explicitCodeRe: /\bschedule\s+k-?1\b/i },
   { label: 'RSU supplement', re: /\b(?:rsu|restricted stock unit)\s+(?:tax\s+)?(?:supplement|statement)\b/i, explicitCodeRe: /\brsu\b/i },
@@ -73,7 +73,9 @@ const FORM_SIGNATURES: readonly FormSignature[] = [
 const EXPLICIT_CONTINUATION_RE =
   /\b(?:form\s+[a-z0-9-]+\s*\(?\s*continued\s*\)?|continuation\s+(?:sheet|page|statement)|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
 const FULL_FORM_START_HEADER_RE =
-  /\b(?:wage\s+and\s+tax\s+statement|employee(?:'s|s)?\s+social\s+security\s+number|recipient(?:'s|s)?\s+tin|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
+  /\b(?:wage\s+and\s+tax\s+statement|(?:a\s+)?employee(?:'s|s)?\s+(?:social\s+security(?:\s+(?:number|no\.?))?|ssn)|(?:e\s+)?employee(?:'s|s)?\s+(?:first\s+)?name|1\s+wages,\s*tips|recipient(?:'s|s)?\s+(?:tin|ssn|name)|borrower(?:'s|s)?\s+(?:tin|ssn|name)|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
+const FOOTER_BOILERPLATE_RE =
+  /^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act)/i;
 
 function isKnownFormType(label: string): label is FormType {
   return Object.prototype.hasOwnProperty.call(FORM_FLOORS, label);
@@ -261,24 +263,29 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
           }
           const lastSameCol = sameColHits[sameColHits.length - 1];
           if (lastSameCol !== undefined) {
-            // Opus P0-1: Only treat a trailing form title as a non-instance footer if there are NO trailing body lines
-            // AND no new form-body anchor appeared between the previous title and this one (bottom-titled 2-up/3-up W-2s
-            // HAVE a full form body between prior title and bottom title!).
-            const trailingBodyLines = lines.slice(li + 1).filter(
-              (nl) =>
-                nl.text.trim().length > 0 &&
-                !/^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act)/i.test(
-                  nl.text,
-                ),
+            const firstInCol = sameColHits[0]!;
+            const multiCol = rawHits.some((h) => Math.abs(h.x - occ.x) >= 120) || occs.length > 1;
+            const segInCol = (l: TextLine, refX: number): string[] =>
+              splitLineIntoSegments(l)
+                .filter((s) => !multiCol || Math.abs(s[0]!.x - refX) < 160)
+                .map((s) => s.map((t) => t.str).join(' ').trim())
+                .filter((t) => t.length > 0);
+            const trailingBodyLines = lines.slice(li + 1).filter((nl) =>
+              segInCol(nl, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)),
             );
-            const hasNewFormBodyBetween = lines.some(
-              (ml) =>
-                ml.y > lastSameCol.y + 12 &&
-                ml.y < occ.y - 8 &&
-                Math.abs(ml.x - occ.x) < 260 &&
-                FULL_FORM_START_HEADER_RE.test(ml.text),
-            );
-            if (trailingBodyLines.length === 0 && !hasNewFormBodyBetween) continue;
+            if (trailingBodyLines.length === 0) {
+              // Separate top-titled form + footer (drop footer) from bottom-titled multi-up panels (keep panel!).
+              const bottomTitledCol = lines.some(
+                (ml) => ml.y < firstInCol.y - 16 && segInCol(ml, firstInCol.x).some((t) => FULL_FORM_START_HEADER_RE.test(t)),
+              );
+              const hasPanelContentBetween = lines.some(
+                (ml) =>
+                  ml.y > lastSameCol.y + 12 &&
+                  ml.y < occ.y - 8 &&
+                  segInCol(ml, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)),
+              );
+              if (!bottomTitledCol || !hasPanelContentBetween) continue;
+            }
           }
           rawHits.push(occ);
         }
@@ -336,12 +343,10 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       EXPLICIT_CONTINUATION_RE.test(pageText) &&
       !FULL_FORM_START_HEADER_RE.test(pageText);
 
-    // Opus P0-1: Detect bottom-titled multi-up forms (official IRS W-2 prints "Form W-2 Wage and Tax Statement"
-    // at the BOTTOM of each panel!). When form-body anchors appear strictly above the first band's title,
-    // each band owns the vertical panel ABOVE its bottom title instead of below it!
+    // Bottom-titled multi-up forms (e.g. official IRS W-2) print the form title at the BOTTOM of each panel.
     const bottomTitled =
       bands.length > 1 &&
-      lines.some((l) => l.y < bands[0]!.yMin - 24 && FULL_FORM_START_HEADER_RE.test(l.text));
+      lines.some((l) => l.y < bands[0]!.yMin - 16 && FULL_FORM_START_HEADER_RE.test(l.text));
 
     for (let bi = 0; bi < bands.length; bi += 1) {
       const band = bands[bi]!;

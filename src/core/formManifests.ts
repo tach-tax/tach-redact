@@ -221,17 +221,23 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
     }
 
     // Wrapped cross-line revision date: e.g. "(Rev. January" on row ri and "2024)" on row ri+1 (or ri+2).
+    // Require horizontal alignment with headRect AND break both loops once matched (kills Opus P1-4 & Codex P1-9!).
     const openMatch = OPEN_REV_TAIL_RE.exec(line.text);
     if (openMatch !== null) {
       const mStart = openMatch.index;
       const headToks = ranges.filter((r) => r.end > mStart).map((r) => r.token);
       const headRect = headToks.length > 0 ? lineBounds(headToks) : line.bounds;
-      for (let k = ri + 1; k < Math.min(rows.length, ri + 3); k += 1) {
+      revWrap: for (let k = ri + 1; k < Math.min(rows.length, ri + 3); k += 1) {
         const nextRow = rows[k]!;
+        if (EXPLICIT_CALENDAR_LABEL_RE.test(nextRow.line.text)) break;
         for (const nt of nextRow.tokens) {
           if (consumedTokenIds.has(nt.id)) continue;
           const dy = nt.rect.y - (headRect.y + headRect.h);
           if (dy < -4 || dy > Math.max(headRect.h * 3, 28)) continue;
+          const horizAligned =
+            nt.rect.x + nt.rect.w >= Math.min(headRect.x, line.bounds.x) - 16 &&
+            nt.rect.x <= headRect.x + headRect.w + 40;
+          if (!horizAligned) continue;
           const clean = nt.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
           if (YEAR_TOKEN_RE.test(clean) || /^(?:\d{1,2}[-/])?(?:19|20)\d{2}$/.test(clean)) {
             const combined = [...headToks, nt];
@@ -243,7 +249,7 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
               tokenIds: combined.map((t) => t.id),
               bounds: lineBounds(combined),
             });
-            break;
+            break revWrap;
           }
         }
       }
