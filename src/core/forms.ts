@@ -1,3 +1,13 @@
+import {
+  EXPLICIT_CONTINUATION_RE,
+  EXPLICIT_FORM_FOOTER_RE,
+  FORM_REFERENCE_LINE_RE,
+  FULL_FORM_START_HEADER_RE,
+  hasIndependentColumnBodyEvidence,
+  FORM_SIGNATURES,
+  isFooterBoilerplateSegment,
+  type FormSignature,
+} from './formFooters.ts';
 import { groupTokensIntoLines, splitLineIntoSegments, type TextLine } from './geometry.ts';
 import type {
   ExpectedPersonRow,
@@ -39,49 +49,20 @@ export const FORM_FLOORS: Readonly<Record<FormType, FormIdentifierFloor>> = {
   'BROKERAGE_STATEMENT': floorSpec('BROKERAGE_STATEMENT', false),
 };
 
-interface FormSignature {
-  readonly label: FormType;
-  readonly re: RegExp;
-  readonly explicitCodeRe: RegExp;
-  readonly boxCaptionRe?: RegExp;
-}
-
-const FORM_SIGNATURES: readonly FormSignature[] = [
-  { label: 'W-2', re: /\bform\s+w[-.\s]?2\b|\bw[-.]?2\b|wage\s+and\s+tax\s+statement|wage\s+and\s+tax\b[\s\S]{0,120}\bstatement/i, explicitCodeRe: /\b(?:form\s+)?w[-.\s]?2\b/i },
-  { label: '1099-B', re: /\b1099-?b\b|proceeds\s+from\s+broker\s+and\s+barter/i, explicitCodeRe: /\b1099-?b\b/i },
-  { label: '1099-DIV', re: /\b1099-?div\b|dividends\s+and\s+distributions/i, explicitCodeRe: /\b1099-?div\b/i },
-  { label: '1099-INT', re: /\b1099-?int\b|interest\s+income/i, explicitCodeRe: /\b1099-?int\b/i, boxCaptionRe: /^\s*(?:box\s+)?1[a-z]?[.:]?\s+interest\s+income\b/i },
-  { label: '1099-NEC', re: /\b1099-?nec\b|nonemployee\s+compensation/i, explicitCodeRe: /\b1099-?nec\b/i, boxCaptionRe: /^\s*(?:box\s+)?1[a-z]?[.:]?\s+non[- ]?employee\s+compensation\b/i },
-  { label: '1099-MISC', re: /\b1099-?misc\b|miscellaneous\s+information/i, explicitCodeRe: /\b1099-?misc\b/i },
-  { label: '1099-R', re: /\b1099-?r\b|distributions\s+from\s+pensions/i, explicitCodeRe: /\b1099-?r\b/i },
-  { label: '1099-SA', re: /\b1099-?sa\b|distributions\s+from\s+an\s+hsa/i, explicitCodeRe: /\b1099-?sa\b/i },
-  { label: '1099-G', re: /\b1099-?g\b|certain\s+government\s+payments/i, explicitCodeRe: /\b1099-?g\b/i },
-  { label: '1099-K', re: /\b1099-?k\b|payment\s+card\s+and\s+third\s+party/i, explicitCodeRe: /\b1099-?k\b/i },
-  { label: '1099-DA', re: /\b1099-?da\b|digital\s+asset\s+proceeds/i, explicitCodeRe: /\b1099-?da\b/i },
-  { label: '1098-T', re: /\b1098[-\s]?t\b|tuition\s+statement/i, explicitCodeRe: /\b1098[-\s]?t\b/i },
-  { label: '1098-E', re: /\b1098[-\s]?e\b|student\s+loan\s+interest/i, explicitCodeRe: /\b1098[-\s]?e\b/i },
-  { label: '1098', re: /\bform\s+1098(?![-\s]?[te]\b)\b|mortgage\s+interest\s+statement/i, explicitCodeRe: /\bform\s+1098(?![-\s]?[te]\b)\b/i },
-  { label: '1095-A', re: /\b1095-?a\b|health\s+insurance\s+marketplace\s+statement/i, explicitCodeRe: /\b1095-?a\b/i },
-  { label: 'K-1', re: /\bschedule\s+k-?1\b/i, explicitCodeRe: /\bschedule\s+k-?1\b/i },
-  { label: 'RSU supplement', re: /\b(?:rsu|restricted stock unit)\s+(?:tax\s+)?(?:supplement|statement)\b/i, explicitCodeRe: /\brsu\b/i },
-  { label: '1040', re: /\bform\s+1040\b|u\.?s\.?\s+individual\s+income\s+tax\s+return/i, explicitCodeRe: /\bform\s+1040\b/i },
-  { label: 'BROKERAGE_STATEMENT', re: /\b(?:consolidated|composite)\s+(?:tax\s+)?statement\b|\bbrokerage\s+statement\b/i, explicitCodeRe: /\bbrokerage\s+statement\b/i },
-];
-
-const EXPLICIT_CONTINUATION_RE = /\b(?:form\s+[a-z0-9-]+\s*\(?\s*continued\s*\)?|continuation\s+(?:sheet|page|statement)|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
-const FULL_FORM_START_HEADER_RE = /\b(?:wage\s+and\s+tax\s+statement|(?:a\s+)?employee(?:['’]s|s)?\s+(?:social\s+security(?:\s+(?:number|no\.?))?|ssn)|(?:e\s+)?employee(?:['’]s|s)?\s+(?:first\s+)?name|1\s+wages,\s*tips|recipient(?:['’]s|s)?\s+(?:tin|ssn|name)|borrower(?:['’]s|s)?\s+(?:tin|ssn|name)|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
-const FOOTER_BOILERPLATE_RE = /^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|do\s+not\s+(?:file|cut)|see\s+instructions|important\s+tax\s+return\s+document|notice\s+to\s+(?:employee|recipient))/i;
-const EXPLICIT_FORM_FOOTER_RE = /\b(?:(?:rev\s*\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[.,]*(?:\s+\d{1,2}\s*,?)?\s+|\d{1,2}\s*[-/\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]\s*)?(?:19|20)\d{2}|cat\.?\s*no\.?|www\.irs\.gov\/form[a-z0-9-]*|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|do\s+not\s+cut)\b/i;
-
 function isKnownFormType(label: string): label is FormType {
   return Object.prototype.hasOwnProperty.call(FORM_FLOORS, label);
 }
 
+/** Detects form types over eligible non-reference lines so `See instructions for Form 1040` never leaks in (P1-16). */
 export function detectFormTypesForPage(page: PageData): FormType[] {
   const found = new Set<FormType>();
-  const pageText = page.tokens.map((t) => t.str).join(' ');
+  const lines = groupTokensIntoLines(page.tokens);
+  const eligibleText = lines
+    .filter((l) => !FORM_REFERENCE_LINE_RE.test(l.text))
+    .map((l) => l.text)
+    .join(' ');
   for (const sig of FORM_SIGNATURES) {
-    if (sig.re.test(pageText)) found.add(sig.label);
+    if (sig.re.test(eligibleText)) found.add(sig.label);
   }
   return [...found];
 }
@@ -166,8 +147,7 @@ function detect1040ExpectedPersonRows(
     }
 
     if (
-      /\bfilling\s+status\s*:\s*married\s+filing\s+jointly\b/i.test(txt) ||
-      /\bfiling\s+status\s*:\s*married\s+filing\s+jointly\b/i.test(txt) ||
+      /\bfill?ing\s+status\s*:\s*married\s+filing\s+jointly\b/i.test(txt) ||
       /\[[xX✓✔]\]\s*married\s+filing\s+jointly\b/i.test(txt) ||
       /^\s*married\s+filing\s+jointly\s*$/i.test(txt)
     ) {
@@ -202,7 +182,10 @@ interface HeaderOccurrence {
   readonly bodyStartY?: number;
 }
 
-function findHeaderOccurrencesOnLine(line: TextLine, sig: FormSignature): { readonly real: HeaderOccurrence[]; readonly captions: HeaderOccurrence[] } {
+function findHeaderOccurrencesOnLine(
+  line: TextLine,
+  sig: FormSignature,
+): { readonly real: HeaderOccurrence[]; readonly captions: HeaderOccurrence[] } {
   const globalRe = new RegExp(sig.re.source, sig.re.flags.includes('g') ? sig.re.flags : `${sig.re.flags}g`);
   const real: HeaderOccurrence[] = [];
   const captions: HeaderOccurrence[] = [];
@@ -238,16 +221,19 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
 
   for (const page of pages) {
     const lines = groupTokensIntoLines(page.tokens);
-    const pageText = page.tokens.map((t) => t.str).join(' ');
-    const has1040OnPage = FORM_SIGNATURES.some((s) => s.label === '1040' && s.re.test(pageText));
+    const eligiblePageText = lines
+      .filter((l) => !FORM_REFERENCE_LINE_RE.test(l.text))
+      .map((l) => l.text)
+      .join(' ');
+    const has1040OnPage = FORM_SIGNATURES.some((s) => s.label === '1040' && s.re.test(eligiblePageText));
 
     const rawHits: HeaderOccurrence[] = [];
     const captionHits: HeaderOccurrence[] = [];
     for (let li = 0; li < lines.length; li += 1) {
       const line = lines[li]!;
+      if (FORM_REFERENCE_LINE_RE.test(line.text)) continue;
       for (const sig of FORM_SIGNATURES) {
         if (!sig.re.test(line.text)) continue;
-        if (/\b(?:attach\s+(?:copy|form)|retain\s+copy|copy\s+[a-z0-9]\s+of\s+form|form\(s\)\s*w-?2|total\s+amount\s+from\s+form|see\s+instructions\s+for\s+form)\b/i.test(line.text)) continue;
         const { real: occs, captions: capOccs } = findHeaderOccurrencesOnLine(line, sig);
         for (const c of capOccs) {
           if (!captionHits.some((h) => h.label === c.label && Math.abs(h.x - c.x) < 120 && Math.abs(h.y - c.y) < 16)) captionHits.push(c);
@@ -260,6 +246,23 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
             if (occ.explicitCode && !dupHit.explicitCode) rawHits[rawHits.indexOf(dupHit)] = { ...dupHit, x: Math.min(dupHit.x, occ.x), explicitCode: true };
             continue;
           }
+
+          // P1-14: A separated descriptive title ("Interest Income") near an explicit code ("Form 1099-INT")
+          // does NOT create a second instance unless its column has independent form-body evidence!
+          const pairedTitleHit = rawHits.find(
+            (h) => h.label === occ.label && h.explicitCode !== occ.explicitCode && Math.abs(occ.y - h.y) < 55,
+          );
+          if (pairedTitleHit !== undefined) {
+            const titleOcc = occ.explicitCode ? pairedTitleHit : occ;
+            const codeOcc = occ.explicitCode ? occ : pairedTitleHit;
+            if (!hasIndependentColumnBodyEvidence(lines, titleOcc.x, codeOcc.x, Math.max(titleOcc.y, codeOcc.y))) {
+              if (occ.explicitCode && !pairedTitleHit.explicitCode) {
+                rawHits[rawHits.indexOf(pairedTitleHit)] = occ;
+              }
+              continue;
+            }
+          }
+
           const sameLabelHits = rawHits.filter((h) => h.label === occ.label);
           const withOcc = [...rawHits, occ];
           const pageHasMultiCol = occs.length > 1 || withOcc.some((a, ai) => withOcc.slice(ai + 1).some((b) => Math.abs(a.y - b.y) < 85 && Math.abs(a.x - b.x) >= 120));
@@ -273,10 +276,11 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
             const multiCol = !crossColSinglePage && (rawHits.some((h) => Math.abs(h.x - occ.x) >= 120) || occs.length > 1);
             const segInCol = (l: TextLine, refX: number): string[] =>
               splitLineIntoSegments(l).filter((s) => !multiCol || Math.abs(s[0]!.x - refX) < 160).map((s) => s.map((t) => t.str).join(' ').trim()).filter((t) => t.length > 0);
-            const trailingBodyLines = lines.slice(li + 1).filter((nl) => segInCol(nl, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)));
+            // P1-15: Unified footer boilerplate check covers www.irs.gov/Form... & repeated Form (Rev. ...) footers!
+            const trailingBodyLines = lines.slice(li + 1).filter((nl) => segInCol(nl, occ.x).some((t) => !isFooterBoilerplateSegment(t)));
             if (trailingBodyLines.length === 0 && (!crossColSinglePage || occ.y > lastRef.y + 120)) {
               const tinCapRe = /\b(?:ssn\b|social\s+security\s+(?:number\b|no(?:\.|\b)|#)|recipient['’]?s?\s+(?:tin|identification\s+number)\b|borrower['’]?s?\s+(?:tin|identification\s+number)\b)/i;
-              const aboveFirst = lines.filter((ml) => ml.y < firstRef.y - 16 && segInCol(ml, firstRef.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t) && !sig.re.test(t)));
+              const aboveFirst = lines.filter((ml) => ml.y < firstRef.y - 16 && segInCol(ml, firstRef.x).some((t) => !isFooterBoilerplateSegment(t) && !sig.re.test(t)));
               const inBetween = lines.filter((ml) => ml.y > lastRef.y + 6 && ml.y < occ.y - 8);
               const betweenSsn = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => tinCapRe.test(t)));
               const dualPanelTin = betweenSsn.length >= 1 && aboveFirst.some((ml) => segInCol(ml, firstRef.x).some((t) => tinCapRe.test(t)));
@@ -284,7 +288,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
               const betweenWages = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b1[.:]?\s+wages\b/i.test(t)));
               const ssnSplit = betweenSsn.length >= 2 && betweenSsn[betweenSsn.length - 1]!.y - betweenSsn[0]!.y >= 80;
               const wageSplit = betweenWages.length >= 2 && betweenWages[betweenWages.length - 1]!.y - betweenWages[0]!.y >= 80;
-              const hasPanelContentBetween = inBetween.some((ml) => segInCol(ml, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)));
+              const hasPanelContentBetween = inBetween.some((ml) => segInCol(ml, occ.x).some((t) => !isFooterBoilerplateSegment(t)));
               if ((!bottomTitledCol || !hasPanelContentBetween) && !ssnSplit && !wageSplit) continue;
               if (!bottomTitledCol && (ssnSplit || wageSplit)) {
                 const splitY = ssnSplit ? betweenSsn[betweenSsn.length - 1]!.y - 8 : Math.max(lastRef.y + 80, betweenWages[betweenWages.length - 1]!.y - 60);
@@ -303,10 +307,11 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       return !mergedHits.some((o) => o.label !== 'BROKERAGE_STATEMENT' && Math.abs(o.y - h.y) <= 24 && Math.abs(o.x - h.x) < 160);
     });
 
+    // P1-16: Page-level fallback uses reference-filtered detectFormTypesForPage!
     for (const label of detectFormTypesForPage(page)) {
       if (label === 'BROKERAGE_STATEMENT' && hits.some((h) => h.label !== 'BROKERAGE_STATEMENT')) continue;
       if (!hits.some((h) => h.label === label)) {
-        if (label === 'W-2' && has1040OnPage && /\bform\(s\)\s*w-?2\b/i.test(pageText) && !/\bwage\s+and\s+tax\s+statement\b/i.test(pageText)) {
+        if (label === 'W-2' && has1040OnPage && /\bform\(s\)\s*w-?2\b/i.test(eligiblePageText) && !/\bwage\s+and\s+tax\s+statement\b/i.test(eligiblePageText)) {
           continue;
         }
         hits.push({ label, x: 0, y: 0, explicitCode: true });
@@ -318,7 +323,6 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       continue;
     }
 
-    // Partition page into 2D per-instance regions (distinct columns dx >= 120pt & dy < 55pt share a band).
     hits.sort((a, b) => a.y - b.y || a.x - b.x);
     const bands: { yMin: number; hits: HeaderOccurrence[] }[] = [];
     for (const hit of hits) {
@@ -334,10 +338,10 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       page.pageIndex > 0 &&
       hits.length === 1 &&
       sharesPrevForm &&
-      EXPLICIT_CONTINUATION_RE.test(pageText) &&
-      !FULL_FORM_START_HEADER_RE.test(pageText);
+      EXPLICIT_CONTINUATION_RE.test(eligiblePageText) &&
+      !FULL_FORM_START_HEADER_RE.test(eligiblePageText);
 
-    const aboveBand0 = lines.filter((l) => l.y < bands[0]!.yMin - 16 && !FOOTER_BOILERPLATE_RE.test(l.text));
+    const aboveBand0 = lines.filter((l) => l.y < bands[0]!.yMin - 16 && !isFooterBoilerplateSegment(l.text));
     const bottomTitled =
       bands.length > 1 &&
       (aboveBand0.length >= 2 || aboveBand0.some((l) => FULL_FORM_START_HEADER_RE.test(l.text) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(l.text)));
@@ -376,7 +380,6 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
         const f1040Meta = hit.label === '1040' ? detect1040ExpectedPersonRows(regLines) : undefined;
         const minTins = f1040Meta?.isJoint ? 2 : undefined;
 
-        // Every PageFormInstance owns EXACTLY ONE FormType (never pooled across multiple forms!).
         instances.push({
           pageIndex: page.pageIndex,
           formTypes: [hit.label],
@@ -394,7 +397,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
   return instances;
 }
 
-/** Evaluates per-instance form identifier minimums with 1-to-1 mask ownership (kills P1-01). */
+/** Evaluates per-instance form identifier minimums with 1-to-1 mask ownership. */
 export function evaluateFormMinimums(
   formsByPage: readonly PageFormInstance[] | undefined,
   boxes: readonly PublicRedactionBox[] | undefined,
@@ -436,9 +439,7 @@ export function evaluateFormMinimums(
 
       for (const inst of pageInstances) {
         const regionBoxes = ownedBoxesByInst.get(inst) ?? [];
-        let tin = 0;
-        let name = 0;
-        let addr = 0;
+        let tin = 0, name = 0, addr = 0;
         for (const box of regionBoxes) {
           if (box.category === 'SSN' || box.category === 'ITIN') tin += 1;
           else if (box.category === 'NAME') name += 1;

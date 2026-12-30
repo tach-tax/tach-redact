@@ -14,6 +14,7 @@ import {
   type PDFPage,
 } from 'pdf-lib';
 import { projectSurvivingPage, type SurvivingPage } from './document.ts';
+import type { OutputPageTransform } from './displayedAmount.ts';
 import {
   asRasterBBox,
   asUprightBBox,
@@ -90,7 +91,7 @@ export function toWinAnsiSafe(input: string): string {
     const code = input.charCodeAt(i);
     if (code >= 0x20 && code <= 0x7e) {
       out += input[i]!;
-    } else if (code === 0x2013 || code === 0x2014 || code === 0x2212) {
+    } else if ((code >= 0x2010 && code <= 0x2015) || code === 0x2212 || code === 0xfe58 || code === 0xfe63 || code === 0xff0d) {
       out += '-';
     } else if (code === 0x2018 || code === 0x2019) {
       out += "'";
@@ -433,6 +434,7 @@ export interface BurnOutput {
   readonly survivingPages: readonly SurvivingPage[];
   readonly burnedBarsByPage: ReadonlyMap<number, readonly RasterBBox[]>;
   readonly burnedSkewByPage: ReadonlyMap<number, number>;
+  readonly pageTransforms: ReadonlyMap<number, OutputPageTransform>;
   readonly visuallyOccludedProtectedCount: number;
   readonly visuallyOccludedProtectedTokens: ReadonlySet<PageToken>;
   readonly imageDecodeFailedPages: readonly number[];
@@ -512,6 +514,7 @@ export async function burnAndRebuildPdf(
   const survivingPages: SurvivingPage[] = [];
   const burnedBarsByPage = new Map<number, RasterBBox[]>();
   const burnedSkewByPage = new Map<number, number>();
+  const pageTransforms = new Map<number, OutputPageTransform>();
   const visuallyOccludedProtectedTokens = new Set<PageToken>();
   const imageDecodeFailedPages: number[] = [];
 
@@ -816,6 +819,14 @@ export async function burnAndRebuildPdf(
         return asRasterBBox({ x: rotated.x * sx, y: rotated.y * sy, w: rotated.w * sx, h: rotated.h * sy });
       };
       burnedBarsByPage.set(page.pageIndex, painted.map((b) => project(b, false)));
+      pageTransforms.set(page.pageIndex, {
+        pageWidth,
+        pageHeight,
+        rotationDeg: rotDeg,
+        skewDeg: skew,
+        surfaceWidth: surface.width,
+        surfaceHeight: surface.height,
+      });
 
       // Both masks and tokens undergo the same rigid deskew. Intersect them in
       // their shared local frame, never their enlarged axis-aligned output hulls.
@@ -885,6 +896,7 @@ export async function burnAndRebuildPdf(
     survivingPages: Object.freeze(survivingPages),
     burnedBarsByPage,
     burnedSkewByPage,
+    pageTransforms,
     visuallyOccludedProtectedCount: visuallyOccludedProtectedTokens.size,
     visuallyOccludedProtectedTokens,
     imageDecodeFailedPages,

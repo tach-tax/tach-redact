@@ -246,6 +246,7 @@ export async function redactPdf(
     for (const ps of detectProtectedSpans(page)) allProtected.push(ps);
   }
 
+  options.onProgress?.('detect', 'Scanning identifiers and freezing financial preservation obligations...');
   const rawCandidates: RedactionSpan[] = [];
   const ambiguousPages = new Set<number>();
   let barcodeCounter = 0;
@@ -329,6 +330,7 @@ export async function redactPdf(
   let rejectedFindings: RedactionSpan[] = [];
 
   for (let attempt = 0; attempt <= 1; attempt += 1) {
+    if (attempt === 0) options.onProgress?.('burn', 'Rasterizing candidate pages and applying redaction masks...');
     burned = await burnAndRebuildPdf(
       sourcePdfBytes,
       pages,
@@ -380,6 +382,7 @@ export async function redactPdf(
   }
   if (!burned) throw new Error('Missing burn result.');
 
+  options.onProgress?.('audit', 'Running independent post-burn output audit...');
   // Pure output-only document witness (zero detector/input/burner inputs).
   const docInspection = await inspectOutputDocument(burned.pdfBytes, redactEin, adapters.pdf, pages.length);
   const burnedKeys = collectBurnedTokenKeys(pages, finalSpans, burned.visuallyOccludedProtectedTokens);
@@ -402,6 +405,8 @@ export async function redactPdf(
     visuallyOccludedProtectedTokens: burned.visuallyOccludedProtectedTokens,
     inputAmountReads: obligations.amountReads,
     burnedTokenKeys: burnedKeys,
+    pageTransforms: burned.pageTransforms,
+    ocrPages: new Set(ocrOutcome.ocrPages),
   });
 
   const counts = emptyCountsByCategory();

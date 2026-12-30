@@ -108,7 +108,7 @@ describe('Audited preparation', () => {
     const prepared = await prepareAuditedDocument(result.audited!, 'doc-2');
     const token = result.audited!.pages[0]!.tokens.find(t => t.text === '$2,345.67')!;
     expect(prepared.fields).toEqual([{
-      formType, box, label, value: token.text, cents: 234567, sourceLabel: 'doc-2', page: 1,
+      formType, formInstance: 0, box, label, value: token.text, cents: 234567, sourceLabel: 'doc-2', page: 1,
       tokenIds: [token.id], bounds: token.rect,
     }]);
     expect(JSON.stringify(prepared) + formatAuditedFiguresText(prepared)).not.toMatch(privateData);

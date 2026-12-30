@@ -1,7 +1,7 @@
 import {
   FUZZY_STREET_WORDS, NAME_GENERATIONAL_SUFFIXES, isTaxFormBoilerplate, normalizeTextDashesAndMasks,
 } from './captions.ts';
-import { extractPageAmountReads, reconcileDisplayedAmounts, type AmountRead } from './displayedAmount.ts';
+import { extractPageAmountReads, reconcileDisplayedAmounts, type AmountRead, type OutputPageTransform } from './displayedAmount.ts';
 import { bboxFromToken, bboxIntersects, bboxOverlapArea } from './geometry.ts';
 import type { OutputDocumentInspection } from './outputAudit.ts';
 import { classifyPageTokens } from './tokenClass.ts';
@@ -9,7 +9,6 @@ import type {
   AuditVerdict, ClassifiedToken, LedgerSummary, PageData, PageToken,
   RedactionSpan, ReviewItem, SelfAuditResult, TokenDisposition,
 } from './types.ts';
-
 export interface FrozenPreservationObligations {
   readonly classifiedByPage: ReadonlyMap<number, readonly ClassifiedToken[]>;
   readonly frozenValueKeys: ReadonlySet<string>;
@@ -17,11 +16,9 @@ export interface FrozenPreservationObligations {
   readonly valueTokens: readonly PageToken[];
   readonly amountReads: readonly AmountRead[];
 }
-
 export function tokenKey(page: number, tokenIndex: number): string {
   return `${page}:${tokenIndex}`;
 }
-
 function freezeReadonlySet(values: Iterable<string>): ReadonlySet<string> {
   const b = new Set(values);
   const facade: ReadonlySet<string> = Object.freeze({
@@ -35,7 +32,6 @@ function freezeReadonlySet(values: Iterable<string>): ReadonlySet<string> {
   });
   return facade;
 }
-
 function freezeReadonlyMap<K, V>(entries: Iterable<readonly [K, V]>): ReadonlyMap<K, V> {
   const b = new Map<K, V>(entries);
   const facade: ReadonlyMap<K, V> = Object.freeze({
@@ -50,7 +46,6 @@ function freezeReadonlyMap<K, V>(entries: Iterable<readonly [K, V]>): ReadonlyMa
   });
   return facade;
 }
-
 function freezeTokenSnapshot(tok: PageToken): PageToken {
   const characters = tok.characters !== undefined
     ? Object.freeze(tok.characters.map((ch) => Object.freeze({ ...ch, bbox: Object.freeze({ ...ch.bbox }) })))
@@ -58,7 +53,6 @@ function freezeTokenSnapshot(tok: PageToken): PageToken {
   const widgetRect = tok.widgetRect !== undefined ? Object.freeze({ ...tok.widgetRect }) : undefined;
   return Object.freeze({ ...tok, ...(characters !== undefined ? { characters } : {}), ...(widgetRect !== undefined ? { widgetRect } : {}) });
 }
-
 export function freezePreservationObligations(
   pages: readonly PageData[],
   options: { readonly redactEin: boolean },
@@ -205,7 +199,6 @@ export function reconcileLedger(
       }
     }
   }
-
   const accounted = valueKept + valueBurned + identifierBurned + identifierKept + structuralCount + ambiguousKept + ambiguousBurned;
   if (accounted !== totalVisibleTokens || valueKept + valueBurned !== valueCount ||
       identifierBurned + identifierKept !== identifierCount || ambiguousKept + ambiguousBurned !== ambiguousCount) {
@@ -349,6 +342,8 @@ export interface ReconcileAuditOptions {
   readonly visuallyOccludedProtectedTokens?: ReadonlySet<PageToken>;
   readonly inputAmountReads?: readonly AmountRead[];
   readonly burnedTokenKeys?: ReadonlySet<string>;
+  readonly pageTransforms?: ReadonlyMap<number, OutputPageTransform>;
+  readonly ocrPages?: ReadonlySet<number>;
 }
 
 export function reconcileOutputAudit(
@@ -366,17 +361,14 @@ export function reconcileOutputAudit(
   const pixelReburnCount = opts.pixelReburnCount ?? 0;
   const unverifiedPixelPages = opts.unverifiedPixelPages ?? [];
   const ambiguousOcrPages = opts.ambiguousOcrPages ?? [];
-
   const fullOutLower = inspection.fullOutText.toLowerCase();
   const fullOutDigits = digitsOnly(inspection.fullOutText);
   const txtLower = opts.redactedText?.toLowerCase() ?? '';
   const txtDigits = digitsOnly(txtLower);
   const decodedStreamLower = inspection.decodedStreamText.toLowerCase();
-
   const issues: string[] = [...inspection.issues, ...(opts.pixelIssues ?? [])];
   let leakedValueCount = 0;
   let leakedBytesCount = 0;
-
   const checkedValues = new Set<string>();
   const burnedNameParts = new Set<string>();
   for (const span of approvedSpans) {
@@ -427,13 +419,11 @@ export function reconcileOutputAudit(
       }
     }
   }
-
   const ambiguousOutputTokenCount =
     Math.max(opts.ambiguousOutputTokenCount ?? 0, inspection.textAmbiguousCount) + burnedNamePartAmbiguous;
   if (!visualBarsVerified) issues.push('One or more burned redaction bars failed canvas pixel opacity verification.');
   if (!barStraddleClean) issues.push('One or more glyph ink components straddled the edge of a burned redaction bar.');
   if (unscannedPageCount > 0) issues.push(`${unscannedPageCount} page(s) requiring OCR were not scanned; manual review required.`);
-
   const outTokenCounts = new Map<string, number>();
   for (const page of inspection.outPages) {
     for (const tok of page.tokens) {
@@ -460,18 +450,27 @@ export function reconcileOutputAudit(
   }
   let unresolvedSignCount = 0, amountSignMismatches = 0, amountMissingCount = 0;
   if (opts.inputAmountReads !== undefined && opts.inputAmountReads.length > 0) {
-    const outAmountReads = inspection.outPages.flatMap((p) => extractPageAmountReads(p, undefined, { includeInvisibleText: true }));
-    const recon = reconcileDisplayedAmounts(opts.inputAmountReads, outAmountReads, opts.burnedTokenKeys ?? new Set<string>(), occludedKeys);
+    const ocrPageSet = new Set<number>(opts.ocrPages ?? []);
+    for (const r of opts.inputAmountReads) if (r.kind === 'amount' && r.amount.source === 'ocr') ocrPageSet.add(r.amount.page);
+    const outAmountReads = inspection.outPages.flatMap((p) =>
+      extractPageAmountReads(ocrPageSet.has(p.pageIndex) ? { ...p, ocrUsed: true } : p, undefined, { includeInvisibleText: true }),
+    );
+    const recon = reconcileDisplayedAmounts(
+      opts.inputAmountReads,
+      outAmountReads,
+      opts.burnedTokenKeys ?? new Set<string>(),
+      occludedKeys,
+      opts.pageTransforms !== undefined ? { pageTransforms: opts.pageTransforms } : undefined,
+    );
     unresolvedSignCount = recon.unresolvedSigns.length;
     amountSignMismatches = recon.mismatches.filter((m) => m.reason === 'sign_mismatch').length;
-    amountMissingCount = recon.mismatches.length;
-    if (unresolvedSignCount > 0) issues.push(`${unresolvedSignCount} monetary amount(s) had unexplained sign-zone ink; polarity could not be verified.`);
+    amountMissingCount = recon.mismatches.length + recon.removedUnresolved.length;
+    if (unresolvedSignCount > 0) issues.push(`${unresolvedSignCount} monetary amount(s) had unresolved sign polarity.`);
     if (amountSignMismatches > 0) issues.push(`${amountSignMismatches} monetary amount(s) flipped sign polarity in the rebuilt output.`);
     if (recon.expected > protectedTokensExpected) { protectedTokensExpected = recon.expected; protectedTokensPreserved = Math.max(protectedTokensPreserved, recon.preserved); }
     if (amountMissingCount > 0) protectedTokensPreserved = Math.min(protectedTokensPreserved, Math.max(0, protectedTokensExpected - amountMissingCount));
   }
   if (protectedTokensPreserved < protectedTokensExpected) issues.push(`${protectedTokensExpected - protectedTokensPreserved} frozen tax value token(s) were not preserved in the rebuilt output.`);
-
   const checksClean =
     leakedValueCount === 0 && leakedBytesCount === 0 && inspection.residualPatternCount === 0 &&
     residualPixelFindings === 0 && ambiguousOcrPages.length === 0 && inspection.structuralClean &&

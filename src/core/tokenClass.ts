@@ -9,15 +9,13 @@ import {
   isValidCusip, isValidIban, isValidIsin, normalizeTextDashesAndMasks,
 } from './captions.ts';
 import { decide, type KeepProof, type Signal } from './disclosurePolicy.ts';
-import type { DisplayedAmountId } from './displayedAmount.ts';
+import { parseMoneyToken, type DisplayedAmountId } from './displayedAmount.ts';
 import { bboxFromToken, columnCaptionAbove, groupTokensIntoLines, readingGapBetweenTokens, splitLineIntoSegments, type TextLine } from './geometry.ts';
 import type { ClassifiedToken, PageData, PageToken, RedactionCategory, TokenClass, ValueTokenKind } from './types.ts';
 
 /** Pure default-`ambiguous` token classifier backed by total `decide(signals, proofs)` (REDACT-S1). */
 
-const DOLLAR_RE = /^\(?[-−+]?\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d{2,4})?|\d+\.\d{2})\)?$|^\(?[-−+]?\$\d+(?:\.\d{1,4})?\)?$|^\$(?:[-−+]|\()(?:\d{1,3}(?:,\d{3})+(?:\.\d{2,4})?|\d+(?:\.\d{1,4})?)\)?$|^\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d{2,4})?|\d+\.\d{2})[-−]$|^\$\d+(?:\.\d{1,4})?[-−]$/;
-const OCR_S_DOLLAR_RE = /^\(?[-+]?S\d{1,3}(?:,\d{3})+\.\d{2}\)?$/;
-const LABELED_DOLLAR_RE = /^[A-Za-z][A-Za-z0-9._-]{0,18}:\(?[-+]?\$\d{1,3}(?:,\d{3})*(?:\.\d{1,4})?\)?$/;
+const DOLLAR_RE = /^\(?[-−+]?\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+\.\d{2})\)?$|^\(?[-−+]?\$\d+(?:\.\d{1,2})?\)?$|^\$(?:[-−+]|\()(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\)?$|^\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+\.\d{2})[-−]$|^\$\d+(?:\.\d{1,2})?[-−]$/;
 const PERCENT_RE = /^[-+]?\d+(?:\.\d+)?%$/;
 const DECIMAL_QTY_RE = /^[-+]?\d{1,3}(?:,\d{3})*\.\d{3,8}$|^\d+\.\d{3,8}$/;
 const DATE_NUMERIC_RE = /^(?:0?[1-9]|1[0-2])[/-](?:0?[1-9]|[12]\d|3[01])[/-](?:\d{2}|\d{4})$|^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
@@ -392,7 +390,8 @@ function classifySingleToken(
     return { tokenClass: 'ambiguous', reason: decision.reason };
   }
   if (ambiguousRunReason !== undefined) return { tokenClass: 'ambiguous', reason: ambiguousRunReason };
-  if (DOLLAR_RE.test(raw) || LABELED_DOLLAR_RE.test(raw) || (ocrUsed && OCR_S_DOLLAR_RE.test(raw)) || (localIdx > 0 && segTokens[localIdx - 1]!.str.trim() === '$' && /^\d+(?:,\d{3})*(?:\.\d{1,2})?$/.test(clean))) {
+  const isDetachedDollarAmt = localIdx > 0 && segTokens[localIdx - 1]!.str.trim() === '$' && /^\d+(?:,\d{3})*(?:\.\d{1,2})?$/.test(clean);
+  if (parseMoneyToken(raw, ocrUsed) !== null || isDetachedDollarAmt) {
     const amtProof: KeepProof = { kind: 'amount', amount: `amt:${tok.page}:${tok.tokenIndex}` as DisplayedAmountId };
     if (decide([], [amtProof], { redactEin }).kind === 'keep') return { tokenClass: 'value', reason: 'dollar_amount', valueKind: 'dollar' };
   }

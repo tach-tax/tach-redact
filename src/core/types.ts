@@ -386,6 +386,7 @@ export interface RedactOptions {
   readonly enableNer?: boolean;
   readonly verifyOutputPixels?: boolean;
   readonly manualBoxes?: readonly RedactionSpan[];
+  readonly onProgress?: (stage: 'extract' | 'detect' | 'burn' | 'audit', detail: string) => void;
 }
 
 /** Sealed 3-way discriminated union result across core, worker, and CLI. */

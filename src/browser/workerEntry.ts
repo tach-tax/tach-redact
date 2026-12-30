@@ -208,7 +208,6 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
     throw new Error('Empty PDF supplied to redaction worker.');
   }
 
-  postProgress(jobId, 'detect', 'Scanning identifiers and freezing financial preservation obligations...');
   const result = await redactPdf(
     sourceBytes,
     {
@@ -223,10 +222,9 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
       enableNer: req.enableNer,
       ocrMode: req.ocrMode ?? 'auto',
       verifyOutputPixels: req.verifyOutputPixels ?? true,
+      onProgress: (stage, detail) => postProgress(jobId, stage, detail),
     },
   );
-  postProgress(jobId, 'burn', 'Completed candidate page rasterization; running independent audit...');
-  postProgress(jobId, 'audit', `Completed independent output audit (${result.verdict}).`);
 
   // Sealed release boundary: ONLY `verified` and fidelity-only `review` (`privacyUncertain: false`)
   // produce any previews or retain job bytes in worker memory. `blocked` and `privacyUncertain: true`
