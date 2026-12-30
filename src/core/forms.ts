@@ -68,12 +68,10 @@ const FORM_SIGNATURES: readonly FormSignature[] = [
   { label: 'BROKERAGE_STATEMENT', re: /\b(?:consolidated|composite)\s+(?:tax\s+)?statement\b|\bbrokerage\s+statement\b/i, explicitCodeRe: /\bbrokerage\s+statement\b/i },
 ];
 
-const EXPLICIT_CONTINUATION_RE =
-  /\b(?:form\s+[a-z0-9-]+\s*\(?\s*continued\s*\)?|continuation\s+(?:sheet|page|statement)|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
-const FULL_FORM_START_HEADER_RE =
-  /\b(?:wage\s+and\s+tax\s+statement|(?:a\s+)?employee(?:['’]s|s)?\s+(?:social\s+security(?:\s+(?:number|no\.?))?|ssn)|(?:e\s+)?employee(?:['’]s|s)?\s+(?:first\s+)?name|1\s+wages,\s*tips|recipient(?:['’]s|s)?\s+(?:tin|ssn|name)|borrower(?:['’]s|s)?\s+(?:tin|ssn|name)|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
-const FOOTER_BOILERPLATE_RE =
-  /^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|do\s+not\s+file|see\s+instructions|important\s+tax\s+return\s+document|notice\s+to\s+(?:employee|recipient))/i;
+const EXPLICIT_CONTINUATION_RE = /\b(?:form\s+[a-z0-9-]+\s*\(?\s*continued\s*\)?|continuation\s+(?:sheet|page|statement)|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
+const FULL_FORM_START_HEADER_RE = /\b(?:wage\s+and\s+tax\s+statement|(?:a\s+)?employee(?:['’]s|s)?\s+(?:social\s+security(?:\s+(?:number|no\.?))?|ssn)|(?:e\s+)?employee(?:['’]s|s)?\s+(?:first\s+)?name|1\s+wages,\s*tips|recipient(?:['’]s|s)?\s+(?:tin|ssn|name)|borrower(?:['’]s|s)?\s+(?:tin|ssn|name)|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
+const FOOTER_BOILERPLATE_RE = /^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|do\s+not\s+(?:file|cut)|see\s+instructions|important\s+tax\s+return\s+document|notice\s+to\s+(?:employee|recipient))/i;
+const EXPLICIT_FORM_FOOTER_RE = /\b(?:rev\s*\.?\s*(?:\d{1,2}[-/])?(?:19|20)\d{2}|cat\.?\s*no\.?|www\.irs\.gov\/form|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|do\s+not\s+cut)\b/i;
 
 function isKnownFormType(label: string): label is FormType {
   return Object.prototype.hasOwnProperty.call(FORM_FLOORS, label);
@@ -263,8 +261,9 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
             continue;
           }
           const sameLabelHits = rawHits.filter((h) => h.label === occ.label);
-          const pageHasMultiCol = occs.length > 1 || rawHits.some((a, ai) => rawHits.slice(ai + 1).some((b) => Math.abs(a.y - b.y) < 55 && Math.abs(a.x - b.x) >= 120));
-          const refHits = sameColHits.length > 0 ? sameColHits : !pageHasMultiCol && sameLabelHits.length > 0 ? sameLabelHits : [];
+          const withOcc = [...rawHits, occ];
+          const pageHasMultiCol = occs.length > 1 || withOcc.some((a, ai) => withOcc.slice(ai + 1).some((b) => Math.abs(a.y - b.y) < 55 && Math.abs(a.x - b.x) >= 120));
+          const refHits = sameColHits.length > 0 ? sameColHits : !pageHasMultiCol && sameLabelHits.length > 0 && EXPLICIT_FORM_FOOTER_RE.test(line.text) ? sameLabelHits : [];
           const lastRef = refHits[refHits.length - 1];
           if (lastRef !== undefined) {
             const firstRef = refHits[0]!;
@@ -277,7 +276,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
               const aboveFirst = lines.filter((ml) => ml.y < firstRef.y - 16 && segInCol(ml, firstRef.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t) && !sig.re.test(t)));
               const bottomTitledCol = (!crossColSinglePage || firstRef.y > 120) && (aboveFirst.length >= 2 || aboveFirst.some((ml) => segInCol(ml, firstRef.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t))));
               const inBetween = lines.filter((ml) => ml.y > lastRef.y + 6 && ml.y < occ.y - 8);
-              const betweenSsn = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b(?:ssn\b|social\s+security\s+(?:number\b|no(?:\.|\b)|#)|recipient['’]?s?\s+tin\b|borrower['’]?s?\s+tin\b)/i.test(t)));
+              const betweenSsn = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b(?:ssn\b|social\s+security\s+(?:number\b|no(?:\.|\b)|#)|recipient['’]?s?\s+(?:tin|identification\s+number)\b|borrower['’]?s?\s+(?:tin|identification\s+number)\b)/i.test(t)));
               const betweenWages = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b1[.:]?\s+wages\b/i.test(t)));
               const ssnSplit = betweenSsn.length >= 2 && betweenSsn[betweenSsn.length - 1]!.y - betweenSsn[0]!.y >= 80;
               const wageSplit = betweenWages.length >= 2 && betweenWages[betweenWages.length - 1]!.y - betweenWages[0]!.y >= 80;

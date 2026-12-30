@@ -495,8 +495,8 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     };
     expect(detectPageFormInstances([captionOnly1099Int])).toHaveLength(1);
 
-    // Round-13 Opus P1 (Official IRS 1099-INT/NEC/DIV top-right header x~460 + bottom-left footer x~45, zero trailing body lines):
-    // MUST yield EXACTLY 1 instance (never a phantom 2nd empty instance)!
+    // Round-13 & Round-14: Official IRS 1099-INT/NEC/DIV top-right header + bottom-left IRS footer (incl. Copy A "Do Not Cut or Separate") -> 1 instance,
+    // while non-footer 2nd form at bottom-left OR staggered 2-up (x=66,y=100 + x=366,y=145) MUST stay 2 instances!
     for (const [code, label] of [
       ['1099-INT', '1099-INT'],
       ['1099-NEC', '1099-NEC'],
@@ -517,12 +517,40 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
           { str: code, x: 76, y: 360, w: 44, h: 9, fontSize: 9, page: 0, tokenIndex: 9 },
           { str: '(Rev.', x: 124, y: 360, w: 20, h: 9, fontSize: 9, page: 0, tokenIndex: 10 },
           { str: '1-2024)', x: 148, y: 360, w: 32, h: 9, fontSize: 9, page: 0, tokenIndex: 11 },
+          { str: 'Do Not Cut or Separate Forms on This Page', x: 160, y: 380, w: 200, h: 8, fontSize: 8, page: 0, tokenIndex: 12 },
         ],
       };
       const offInsts = detectPageFormInstances([officialFooterPg]);
-      expect(offInsts, `Official ${code} top-right + bottom-left footer MUST emit 1 instance`).toHaveLength(1);
+      expect(offInsts, `Official ${code} top-right + bottom-left IRS footer MUST emit 1 instance`).toHaveLength(1);
       expect(offInsts[0]?.formTypes).toEqual([label]);
     }
+
+    // Round-14 Opus P1 #2: Top-right Form 1 + bottom-left bare "Form 1099-INT" (NO IRS footer evidence) -> MUST stay 2 instances!
+    const twoFormTopRightBottomLeft: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 100, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form', x: 412, y: 53, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1099-INT', x: 438, y: 53, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'RECIPIENT\u2019S', x: 54, y: 132, w: 50, h: 8, fontSize: 8, page: 0, tokenIndex: 2 },
+        { str: 'identification', x: 108, y: 132, w: 48, h: 8, fontSize: 8, page: 0, tokenIndex: 3 },
+        { str: 'number', x: 160, y: 132, w: 28, h: 8, fontSize: 8, page: 0, tokenIndex: 4 },
+        { str: 'Form', x: 50, y: 360, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        { str: '1099-INT', x: 76, y: 360, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 6 },
+      ],
+    };
+    expect(detectPageFormInstances([twoFormTopRightBottomLeft])).toHaveLength(2);
+
+    // Round-14 Codex P0-3: Staggered 2-up bottom-titled 1099-INT (left y=100, right y=145) -> MUST stay 2 instances!
+    const staggered2Up: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 80, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form', x: 66, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1099-INT', x: 92, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'Form', x: 366, y: 145, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: '1099-INT', x: 392, y: 145, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    expect(detectPageFormInstances([staggered2Up])).toHaveLength(2);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

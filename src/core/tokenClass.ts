@@ -42,15 +42,19 @@ const EMPLOYER_EIN_CTX_RE = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+(
 const KNOWN_ISSUER_INSTITUTION_RE = /^(?:edward\s+jones|charles\s+schwab|fidelity|vanguard|morgan\s+stanley|goldman\s+sachs|merrill\s+lynch|jpmorgan|wells\s+fargo|bank\s+of\s+america|citibank|e\*?trade|robinhood|betterment|wealthfront|raymond\s+james|ameriprise)(?:\s+[&a-z.,]+){0,3}$/i;
 const NON_EMPLOYER_ID_LABEL_RE =
   /\b(?:(?:employee|participant|worker|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security)(?:['’]s|s)?\s*(?:id|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)|\b(?:ssn|tin|itin)\b)(?=\s|$|:)/i;
-const hasNonEmpIdLabel = (s: string): boolean => NON_EMPLOYER_ID_LABEL_RE.test(s) || /^(?:account|acct\.?|a\/c)\s*[:#]/i.test(s.trim());
-const ROLE_INLINE_NAME_RE =
-  /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer|beneficiary|payee|borrower)(?:['’]s|s)?\s+name|spouse|preparer|beneficiary|dependent)\s*[:#]\s*(.+)$/i;
-const SALUTATION_NAME_RE =
-  /(?:^|\s)(?:dear(?:\s+(?:mr\.?|mrs\.?|ms\.?|miss|dr\.?))?|attn\s*:|attention\s*:|hello)\s+([A-Z][\p{L}'’-]{1,28}(?:\s+[A-Z][\p{L}'’-]{1,28})?)/iu;
+const QUALIFIED_ACCOUNT_COLON_RE =
+  /^(?:(?:your|my|the|customer|client|member|recipient|taxpayer|employee|borrower|holder|owner|primary|secondary|joint|individual|personal|business|bank|brokerage|investment|retirement|ira|roth|checking|savings|margin|trust|custodial|credit|loan|deposit|payroll|direct\s+deposit)(?:['’]s)?\s+){0,2}(?:account|acct\.?|a\/c)\s*[:#]/i;
+const hasNonEmpIdLabel = (s: string): boolean => NON_EMPLOYER_ID_LABEL_RE.test(s) || QUALIFIED_ACCOUNT_COLON_RE.test(s.trim());
+function lastMatchEnd(re: RegExp, text: string): number {
+  let best = -1;
+  for (const m of text.matchAll(new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`))) best = Math.max(best, (m.index ?? 0) + m[0].length);
+  return best;
+}
+const ROLE_INLINE_NAME_RE = /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer|beneficiary|payee|borrower)(?:['’]s|s)?\s+name|spouse|preparer|beneficiary|dependent)\s*[:#]\s*(.+)$/i;
+const SALUTATION_NAME_RE = /(?:^|\s)(?:dear(?:\s+(?:mr\.?|mrs\.?|ms\.?|miss|dr\.?))?|attn\s*:|attention\s*:|hello)\s+([A-Z][\p{L}'’-]{1,28}(?:\s+[A-Z][\p{L}'’-]{1,28})?)/iu;
 const ISSUER_HEADER_RE = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+name\b/i;
 const IRS_TEMPLATE_TOKEN_RE = /^(?:www\.irs\.gov\/form[a-z0-9-]+|(?:1[0-2]|0?[1-9])-(?:19|20)\d{2}|199A|1250|1202|897|28%|2[a-f]|1[a-b])$/i;
-const IRS_TEMPLATE_LINE_RE =
-  /\b(?:unrecap\.?\s*sec\.?\s*1250\b|section\s+1202\b|collectibles\s*\(28%\)|section\s+897\b|section\s+199a\b|rev\s*\.?\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.,]*(?:\s*,)?(?:\s+\d{1,2}\s*,?)?|\d{1,2})[-/\s]+\d{4}\b|www\.irs\.gov\/form[a-z0-9-]*\b|cat\.?\s*no(?:\.|\b)|omb(?:\s+(?:no(?:\.|\b)|number\b))?\s*[:#]?\s*1545-\d{4}(?:\s*,\s*1545-\d{4})*\b)/gi;
+const IRS_TEMPLATE_LINE_RE = /\b(?:unrecap\.?\s*sec\.?\s*1250\b|section\s+1202\b|collectibles\s*\(28%\)|section\s+897\b|section\s+199a\b|(?:rev\s*\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[.,]*(?:\s*,)?(?:\s+\d{1,2}\s*,?)?|\d{1,2})[-/\s]+\d{4}\b|www\.irs\.gov\/form[a-z0-9-]*\b|cat\.?\s*no(?:\.|\b)|omb(?:\s+(?:no(?:\.|\b)|number\b))?\s*[:#]?\s*1545-\d{4}(?:\s*,\s*1545-\d{4})*\b)/gi;
 
 function stripEdgePunct(s: string): string { return s.trim().replace(/^[,;:()[\]"'‘’“”]+|[,;:()[\]"'‘’“”]+$/g, ''); }
 
@@ -81,20 +85,20 @@ function getLocalSegmentAround(lineTokens: readonly PageToken[], idx: number): {
 function isHouseNumberInStreetRun(segTokens: readonly PageToken[], localIdx: number): boolean {
   const prev = localIdx > 0 ? stripEdgePunct(segTokens[localIdx - 1]!.str) : '';
   if (PO_OR_UNIT_PREFIX_RE.test(prev)) {
-    return !(/^FL$/i.test(prev) && ZIP5_RE.test(stripEdgePunct(segTokens[localIdx]!.str)) && isPrecededByUsState(segTokens, localIdx, false));
+    return !(/^FL\.?$/i.test(prev) && ZIP5_RE.test(stripEdgePunct(segTokens[localIdx]!.str)) && isPrecededByUsState(segTokens, localIdx, false));
   }
   if (localIdx > 0 && /^(?:form|tax|year|schedule|box|line|w-?2|1099|copy|for|in|as|of|page)$/i.test(prev)) return false;
   const after = segTokens.slice(localIdx + 1).map((t) => stripEdgePunct(t.str));
   if (after.length === 0 || !after.some((w) => STREET_SUFFIX_WORD_RE.test(w))) return false;
   const first = after[0] ?? '';
-  return STREET_DIRECTIONAL_RE.test(first) || STREET_ORDINAL_RE.test(first) || /^[A-Za-z][A-Za-z.'-]{1,20}$/.test(first);
+  return STREET_DIRECTIONAL_RE.test(first) || STREET_ORDINAL_RE.test(first) || /^[A-Za-z][A-Za-z.'’-]{1,20}$/.test(first);
 }
 
 function isPrecededByUsState(segTokens: readonly PageToken[], localIdx: number, segHasIdCue: boolean): boolean {
   if (localIdx < 2) return false;
   const stateTok = stripEdgePunct(segTokens[localIdx - 1]!.str);
   const beforeStateRaw = segTokens[localIdx - 2]!.str.trim();
-  if ((US_STATE_CODES.has(stateTok) || US_STATE_NAMES.has(stateTok.toLowerCase())) && beforeStateRaw.endsWith(',')) return true;
+  if ((US_STATE_CODES.has(stateTok.replace(/\.$/, '').toUpperCase()) || US_STATE_NAMES.has(stateTok.toLowerCase())) && beforeStateRaw.endsWith(',')) return true;
   if (!segHasIdCue && US_STATE_CODES.has(stateTok) && stateTok !== 'ID' && /^[A-Za-z]{2,}$/.test(stripEdgePunct(beforeStateRaw))) return true;
   if (localIdx >= 3 && US_STATE_NAMES.has(`${stripEdgePunct(segTokens[localIdx - 2]!.str)} ${stateTok}`.toLowerCase()) && segTokens[localIdx - 3]!.str.trim().endsWith(',')) return true;
   return false;
@@ -324,10 +328,13 @@ function classifySingleToken(
   const segHasBirthCue = BIRTH_CUE_RE.test(segText);
   const aboveWithoutEmployer = aboveCaption.replace(new RegExp(EMPLOYER_EIN_CTX_RE.source, 'gi'), ' ');
   const aboveHasIdCue = hasNonEmpIdLabel(aboveWithoutEmployer);
+  const prefixNoEmp = prefixText.replace(new RegExp(EMPLOYER_EIN_CTX_RE.source, 'gi'), (m) => ' '.repeat(m.length));
+  const empEnd = lastMatchEnd(EMPLOYER_EIN_CTX_RE, prefixText);
+  const nonEmpEnd = Math.max(lastMatchEnd(NON_EMPLOYER_ID_LABEL_RE, prefixNoEmp), QUALIFIED_ACCOUNT_COLON_RE.test(prefixNoEmp.trim()) ? prefixText.length : -1);
   const hasEmployerEinCue =
-    EMPLOYER_EIN_CTX_RE.test(prefixText) ||
-    (EMPLOYER_EIN_CTX_RE.test(aboveCaption) && !hasNonEmpIdLabel(prefixText) && !aboveHasIdCue);
-  const sameLineIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (hasNonEmpIdLabel(prefixText) || /\bending\s+in\b/i.test(prefixText));
+    (empEnd >= 0 && empEnd >= nonEmpEnd) ||
+    (EMPLOYER_EIN_CTX_RE.test(aboveCaption) && nonEmpEnd < 0 && !aboveHasIdCue);
+  const sameLineIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (nonEmpEnd >= 0 || /\bending\s+in\b/i.test(prefixText));
   const explicitIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (sameLineIdCue || aboveHasIdCue);
   const segHasIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (sameLineIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
   const segHasIdOrBirthCue = segHasIdCue || segHasBirthCue;

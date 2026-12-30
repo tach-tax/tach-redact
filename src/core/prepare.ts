@@ -372,9 +372,10 @@ function extractPage(
   const ENTITY_TAIL_RE =
     /\b(?:llc|inc|corp|corporation|ltd|lp|llp|co|company|fund|portfolio|reit|etf|bank|trust|credit\s+union|group|partners|holdings|logistics|athletics|administrators|processing|services|solutions|technologies|systems|industries|association|foundation|properties|realty|mortgage|more)\s*$/i;
   const SUMMARY_HEAD_RE =
-    /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund|current|prior|taxes?|withheld|pretax|pre_tax)\b/i;
+    /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund|current|prior|tax(?:es)?|withheld|pretax|pre_tax)\b/i;
   const SUMMARY_NOUN_RE =
-    /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|deposit|fica|medicare|oasdi|social_security|health_insurance|pretax|pre_tax|medical|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer)$/i;
+    /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|direct|deposit|stock|company|fica|medicare|oasdi|social_security|health_insurance|insurance|pretax|pre_tax|medical|dental|vision|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer)$/i;
+  const SUMMARY_CONNECTOR_RE = /^(?:for|this|the|of|to|and)$/i;
   const isSummaryRowCaption = (label: string): boolean => {
     const clean = label.replace(/401\s*\(\s*k\s*\)/gi, '401k').replace(/[():.,/&'-]+/g, ' ').trim();
     if (clean.length === 0 || ENTITY_TAIL_RE.test(clean)) return false;
@@ -383,9 +384,10 @@ function extractPage(
       (m) => m.toLowerCase().replace(/\s+/g, '_'),
     );
     if (/^(?:take_home|year_to_date|amount_due|grand_total)\b/i.test(norm)) return true;
-    const words = norm.split(/\s+/);
-    if (words.length === 1) return SUMMARY_HEAD_RE.test(norm);
-    return SUMMARY_HEAD_RE.test(norm) && words.filter((w) => SUMMARY_NOUN_RE.test(w)).length >= 2;
+    const contentWords = norm.split(/\s+/).filter((w) => !SUMMARY_CONNECTOR_RE.test(w));
+    if (contentWords.length === 0) return false;
+    if (contentWords.length === 1) return SUMMARY_HEAD_RE.test(contentWords[0]!);
+    return SUMMARY_HEAD_RE.test(norm) && contentWords.every((w) => SUMMARY_NOUN_RE.test(w));
   };
   const hasCompetingSummaryRow = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;

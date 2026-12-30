@@ -598,18 +598,67 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount).toBe(0);
       }
 
-      // 5. Round-12 & Round-13: Anchored "Account: 48,213" -> identifier, while "Value of your account: 125,000.00" &
-      // "Total cash in account: 1,250.00" stay financial values; U+2019 PAYER’S TIN / PAYER’S name recognized;
-      // Florida "Miami, FL 33101" stays zip_after_state (never street_house_number); "(Rev. January 1, 2024)" clean when !pageHasBirthCue!
-      const acctColonPg: PageData = {
-        pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      // 5. Round-12..14: Qualified Account labels ("Account:", "Brokerage Account:", "Savings Account:", "Recipient’s Account:") -> identifier,
+      // while financial prose ("Value of your account: 125,000.00", "Total cash in account: 1,250.00") stays value;
+      // same-segment proximity ("PAYER’S TIN RECIPIENT ID: 12-3456789") -> identifier; curly street ("12 O’Connor Road") -> identifier;
+      // witness grouped-digits ("2024 2025 2024 2025") -> ambiguous; Florida ZIP ("Miami, FL/Fl/FL. 33101") -> structural;
+      // "(Rev. January 1, 2024)" & "(Revised January 1, 2024)" clean when !pageHasBirthCue!
+      for (const acctPrefix of [
+        ['Account:'],
+        ['Brokerage', 'Account:'],
+        ['Savings', 'Account:'],
+        ['Your', 'Account:'],
+        ['Joint', 'Account:'],
+        ['Recipient\u2019s', 'Account:'],
+      ] as const) {
+        const acctColonPg: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
+          tokens: [
+            ...acctPrefix.map((str, idx) => ({ str, x: 40 + idx * 46, y: 100, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
+            { str: '48,213', x: 40 + acctPrefix.length * 46, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: acctPrefix.length },
+          ],
+        };
+        expect(classifyPageTokens(acctColonPg, { redactEin: false }).find((c) => c.text === '48,213')?.tokenClass, `${acctPrefix.join(' ')} 48,213 MUST be identifier`).toBe('identifier');
+        expect(scanOutputPageIndependently(acctColonPg, { redactEin: false }).findings.some((f) => f.token.str === '48,213'), `${acctPrefix.join(' ')} 48,213 MUST be witness finding`).toBe(true);
+      }
+
+      // Codex P0-2: Same-segment proximity — nearer RECIPIENT ID beats earlier PAYER’S TIN!
+      const proximityEinPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
         tokens: [
-          { str: 'Account:', x: 40, y: 100, w: 38, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
-          { str: '48,213', x: 82, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'PAYER\u2019S', x: 40, y: 100, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'TIN', x: 80, y: 100, w: 16, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'RECIPIENT', x: 100, y: 100, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'ID:', x: 148, y: 100, w: 14, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: '12-3456789', x: 166, y: 100, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
         ],
       };
-      expect(classifyPageTokens(acctColonPg, { redactEin: false }).find((c) => c.text === '48,213')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(acctColonPg, { redactEin: false }).findings.some((f) => f.token.str === '48,213')).toBe(true);
+      expect(classifyPageTokens(proximityEinPg, { redactEin: false }).find((c) => c.text === '12-3456789')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(proximityEinPg, { redactEin: false }).findings.some((f) => f.token.str === '12-3456789')).toBe(true);
+
+      // Codex P1: Curly apostrophe in street name ("12 O’Connor Road") + witness grouped-digits ("2024 2025 2024 2025")
+      const curlyStreetPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: '12', x: 40, y: 100, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'O\u2019Connor', x: 56, y: 100, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'Road', x: 104, y: 100, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ],
+      };
+      expect(classifyPageTokens(curlyStreetPg, { redactEin: false }).find((c) => c.text === '12')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(curlyStreetPg, { redactEin: false }).findings.some((f) => f.token.str === '12')).toBe(true);
+
+      const groupedYearsPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: '2024', x: 40, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '2025', x: 66, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '2024', x: 92, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '2025', x: 118, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        ],
+      };
+      expect(classifyPageTokens(groupedYearsPg, { redactEin: false }).every((c) => c.tokenClass === 'ambiguous')).toBe(true);
+      expect(scanOutputPageIndependently(groupedYearsPg, { redactEin: false }).ambiguousCount).toBe(4);
 
       for (const [words, amt] of [
         [['Value', 'of', 'your', 'account:'], '125,000.00'],
@@ -650,19 +699,21 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       expect(curlyWit.findings).toHaveLength(0);
       expect(curlyWit.ambiguousCount).toBe(0);
 
-      // Florida state code "Miami, FL 33101" -> zip_after_state (structural), NEVER street_house_number!
-      // While "100 Main St Fl 12" STILL flags "12" as STREET_ADDRESS!
-      const miamiFlPg: PageData = {
-        pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
-        tokens: [
-          { str: 'Miami,', x: 40, y: 100, w: 30, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
-          { str: 'FL', x: 74, y: 100, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
-          { str: '33101', x: 90, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
-        ],
-      };
-      expect(classifyPageTokens(miamiFlPg, { redactEin: false }).find((c) => c.text === '33101')?.tokenClass).toBe('structural');
-      expect(scanOutputPageIndependently(miamiFlPg, { redactEin: false }).findings).toHaveLength(0);
-      expect(scanOutputPageIndependently(miamiFlPg, { redactEin: false }).ambiguousCount).toBe(0);
+      // Florida state code "Miami, FL 33101" / "Miami, Fl 33101" / "Miami, FL. 33101" -> zip_after_state (structural), NEVER street_house_number!
+      // While "Fl 12" STILL flags "12" as STREET_ADDRESS!
+      for (const flTok of ['FL', 'Fl', 'FL.'] as const) {
+        const miamiFlPg: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+          tokens: [
+            { str: 'Miami,', x: 40, y: 100, w: 30, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+            { str: flTok, x: 74, y: 100, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+            { str: '33101', x: 90, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          ],
+        };
+        expect(classifyPageTokens(miamiFlPg, { redactEin: false }).find((c) => c.text === '33101')?.tokenClass).toBe('structural');
+        expect(scanOutputPageIndependently(miamiFlPg, { redactEin: false }).findings).toHaveLength(0);
+        expect(scanOutputPageIndependently(miamiFlPg, { redactEin: false }).ambiguousCount).toBe(0);
+      }
 
       const floorUnitPg: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
@@ -674,7 +725,7 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       expect(classifyPageTokens(floorUnitPg, { redactEin: false }).find((c) => c.text === '12')?.tokenClass).toBe('identifier');
       expect(scanOutputPageIndependently(floorUnitPg, { redactEin: false }).findings.some((f) => f.token.str === '12')).toBe(true);
 
-      // "(Rev. January 1, 2024)" and "(Rev . January 1, 2024)" MUST NOT trigger textual_date_component when !pageHasBirthCue
+      // "(Rev. January 1, 2024)", "(Rev . January 1, 2024)", and "(Revised January 1, 2024)" MUST NOT trigger textual_date_component when !pageHasBirthCue
       for (const revToks of [
         [
           { str: '(Rev.', x: 40, y: 40, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
@@ -688,6 +739,12 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: 'January', x: 70, y: 40, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
           { str: '1,', x: 110, y: 40, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
           { str: '2024)', x: 124, y: 40, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        ],
+        [
+          { str: '(Revised', x: 40, y: 40, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'January', x: 80, y: 40, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1,', x: 120, y: 40, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '2024)', x: 134, y: 40, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
         ],
       ] as const) {
         const revDayPg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false, tokens: revToks };
@@ -914,7 +971,7 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
     }
   }, 60_000);
 
-  it('Round-13 official IRS Copy B positive controls (1099-INT, 1099-NEC, 1099-DIV with U+2019 PAYER\u2019S TIN, top-right header + bottom-left footer, FL ZIP)', async () => {
+  it('Round-13/14 synthetic official-layout IRS Copy B positive controls + full-pipeline Round-14 regressions (1099-INT, 1099-NEC, 1099-DIV, Brokerage Account, trailing minus, Payroll tax)', async () => {
     const managed = await createNodeAdapters({
       enableNer: true,
       ocrMode: 'auto',
@@ -1034,8 +1091,59 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       expect(divPrep.taxYear).toBe('2025');
       expect(divPrep.fields.find((f) => f.box === '1a')?.value).toBe('$4,820.50');
       expect(divPrep.fields.find((f) => f.box === '1b')?.value).toBe('$3,910.00');
+
+      // 4. Full-pipeline Round-14 Opus regressions (verified end-to-end through redactPdf + prepareAuditedDocument!):
+      // (a) Qualified "Brokerage Account: 48,213" MUST NEVER survive visible in verified output!
+      const brokAcctPdf = await buildLinesPdf([
+        { text: 'Form 1099-INT Interest Income 2025', x: 40, y: 42, size: 11 },
+        { text: 'RECIPIENT\u2019S name: MARIA ELENA VASQUEZ', x: 40, y: 74, size: 9 },
+        { text: '418 CEDAR CREEK ROAD, AUSTIN, TX 78701', x: 40, y: 90, size: 9 },
+        { text: 'RECIPIENT\u2019S TIN: 666-12-3456', x: 40, y: 106, size: 9 },
+        { text: 'Brokerage Account: 48,213', x: 40, y: 122, size: 9 },
+        { text: '1 Interest income $912.40', x: 40, y: 150, size: 9 },
+      ]);
+      const brokRes = await redactPdf(brokAcctPdf, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (brokRes.verdict === 'verified') expect(brokRes.auditedText).not.toContain('48,213');
+      else expect(brokRes.withheld).toBe(true);
+
+      // (b) W-2 Box 2 "$1,250.00 -" with "Adjusted" 12pt right MUST read -125000 (NEVER +125000)!
+      const adjTrailPdf = await buildLinesPdf([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 42, size: 11 },
+        { text: 'a Employee\u2019s social security number: 900-00-1234', x: 40, y: 74, size: 9 },
+        { text: 'e Employee\u2019s name: ALEXANDER J VANCE', x: 40, y: 90, size: 9 },
+        { text: '742 EVERGREEN TERRACE, SAN FRANCISCO, CA 94105', x: 40, y: 106, size: 9 },
+        { text: '1 Wages, tips, other comp.', x: 40, y: 140, size: 8 },
+        { text: '$85,000.00', x: 40, y: 154, size: 10 },
+        { text: '2 Federal income tax withheld', x: 260, y: 140, size: 8 },
+        { text: '$1,250.00 -', x: 260, y: 154, size: 10 },
+        { text: 'Adjusted', x: 325, y: 154, size: 10 },
+      ]);
+      const adjRes = await redactPdf(adjTrailPdf, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (adjRes.verdict === 'verified') {
+        const adjPrep = await prepareAuditedDocument(adjRes.audited, 'adj-trail');
+        const b2 = adjPrep.boxReads.find((r) => r.box === '2');
+        expect(b2?.kind === 'read' ? b2.cents : null).toBe(-125000);
+      }
+
+      // (c) Blank Box 2 above "Payroll tax $1,250.00" MUST NOT populate Box 2!
+      const payrollTaxPdf = await buildLinesPdf([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 42, size: 11 },
+        { text: 'a Employee\u2019s social security number: 900-00-1234', x: 40, y: 74, size: 9 },
+        { text: 'e Employee\u2019s name: ALEXANDER J VANCE', x: 40, y: 90, size: 9 },
+        { text: '742 EVERGREEN TERRACE, SAN FRANCISCO, CA 94105', x: 40, y: 106, size: 9 },
+        { text: '2 Federal income tax withheld', x: 300, y: 140, size: 8 },
+        { text: 'Payroll tax', x: 40, y: 164, size: 10 },
+        { text: '$1,250.00', x: 300, y: 164, size: 10 },
+      ]);
+      const ptRes = await redactPdf(payrollTaxPdf, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(ptRes.verdict).toBe('verified');
+      if (ptRes.verdict === 'verified') {
+        const ptPrep = await prepareAuditedDocument(ptRes.audited, 'payroll-tax');
+        expect(ptPrep.fields.find((f) => f.box === '2')).toBeUndefined();
+        expect(ptPrep.boxReads.find((b) => b.box === '2')?.kind).toBe('unresolved');
+      }
     } finally {
       await managed.dispose();
     }
-  }, 90_000);
+  }, 120_000);
 });

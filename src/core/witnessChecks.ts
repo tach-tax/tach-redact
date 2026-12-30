@@ -67,76 +67,55 @@ const EMPLOYER_EIN_CTX_RE = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+(
 const KNOWN_ISSUER_INSTITUTION_RE = /^(?:edward\s+jones|charles\s+schwab|fidelity|vanguard|morgan\s+stanley|goldman\s+sachs|merrill\s+lynch|jpmorgan|wells\s+fargo|bank\s+of\s+america|citibank|e\*?trade|robinhood|betterment|wealthfront|raymond\s+james|ameriprise)(?:\s+[&a-z.,]+){0,3}$/i;
 const NON_EMPLOYER_ID_LABEL_RE =
   /\b(?:(?:employee|participant|worker|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security)(?:['’]s|s)?\s*(?:id|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)|\b(?:ssn|tin|itin)\b)(?=\s|$|:)/i;
-const hasNonEmpIdLabel = (s: string): boolean => NON_EMPLOYER_ID_LABEL_RE.test(s) || /^(?:account|acct\.?|a\/c)\s*[:#]/i.test(s.trim());
-
+const QUALIFIED_ACCOUNT_COLON_RE =
+  /^(?:(?:your|my|the|customer|client|member|recipient|taxpayer|employee|borrower|holder|owner|primary|secondary|joint|individual|personal|business|bank|brokerage|investment|retirement|ira|roth|checking|savings|margin|trust|custodial|credit|loan|deposit|payroll|direct\s+deposit)(?:['’]s)?\s+){0,2}(?:account|acct\.?|a\/c)\s*[:#]/i;
+const hasNonEmpIdLabel = (s: string): boolean => NON_EMPLOYER_ID_LABEL_RE.test(s) || QUALIFIED_ACCOUNT_COLON_RE.test(s.trim());
+const lastMatchEnd = (re: RegExp, text: string): number => {
+  let best = -1;
+  for (const m of text.matchAll(new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`))) best = Math.max(best, (m.index ?? 0) + m[0].length);
+  return best;
+};
 const WITNESS_INLINE_ROLE_NAME_RE =
   /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer|beneficiary|payee|borrower)(?:['’]s|s)?\s+name|spouse|preparer|beneficiary|dependent)\s*[:#]\s*([^\n]+)$/i;
 const WITNESS_SALUTATION_RE =
   /(?:^|\s)(?:dear(?:\s+(?:mr\.?|mrs\.?|ms\.?|miss|dr\.?))?|attn\s*:|attention\s*:|hello)\s+([A-Z][\p{L}'’-]{1,28}(?:\s+[A-Z][\p{L}'’-]{1,28})?)/iu;
-
 const ISSUER_HEADER_RE = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+name\b/i;
 const IRS_TEMPLATE_TOKEN_RE = /^(?:www\.irs\.gov\/form[a-z0-9-]+|(?:1[0-2]|0?[1-9])-(?:19|20)\d{2}|199A|1250|1202|897|28%|2[a-f]|1[a-b])$/i;
 const IRS_TEMPLATE_LINE_RE =
-  /\b(?:unrecap\.?\s*sec\.?\s*1250\b|section\s+1202\b|collectibles\s*\(28%\)|section\s+897\b|section\s+199a\b|rev\s*\.?\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.,]*(?:\s*,)?(?:\s+\d{1,2}\s*,?)?|\d{1,2})[-/\s]+\d{4}\b|www\.irs\.gov\/form[a-z0-9-]*\b|cat\.?\s*no(?:\.|\b)|omb(?:\s+(?:no(?:\.|\b)|number\b))?\s*[:#]?\s*1545-\d{4}(?:\s*,\s*1545-\d{4})*\b)/gi;
+  /\b(?:unrecap\.?\s*sec\.?\s*1250\b|section\s+1202\b|collectibles\s*\(28%\)|section\s+897\b|section\s+199a\b|(?:rev\s*\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[.,]*(?:\s*,)?(?:\s+\d{1,2}\s*,?)?|\d{1,2})[-/\s]+\d{4}\b|www\.irs\.gov\/form[a-z0-9-]*\b|cat\.?\s*no(?:\.|\b)|omb(?:\s+(?:no(?:\.|\b)|number\b))?\s*[:#]?\s*1545-\d{4}(?:\s*,\s*1545-\d{4})*\b)/gi;
 
-function stripEdge(s: string): string {
-  return s.trim().replace(/^[,;:()[\]"'‘’“”]+|[,;:()[\]"'‘’“”]+$/g, '');
-}
-
+function stripEdge(s: string): string { return s.trim().replace(/^[,;:()[\]"'‘’“”]+|[,;:()[\]"'‘’“”]+$/g, ''); }
 function isItin(d: string): boolean {
   if (d.length !== 9 || !d.startsWith('9')) return false;
   const g = Number.parseInt(d.slice(3, 5), 10);
   return (g >= 50 && g <= 65) || (g >= 70 && g <= 88) || (g >= 90 && g <= 92) || (g >= 94 && g <= 99);
 }
-
 function sameSeg(tokens: readonly PageToken[]): boolean {
-  for (let i = 1; i < tokens.length; i += 1) {
-    const prev = tokens[i - 1]!;
-    if (readingGapBetweenTokens(prev, tokens[i]!) > Math.max(prev.fontSize * 1.8, 16)) return false;
-  }
+  for (let i = 1; i < tokens.length; i += 1) if (readingGapBetweenTokens(tokens[i - 1]!, tokens[i]!) > Math.max(tokens[i - 1]!.fontSize * 1.8, 16)) return false;
   return true;
 }
-
 function localSegment(lineTokens: readonly PageToken[], idx: number): { readonly segTokens: readonly PageToken[]; readonly localIdx: number } {
-  let start = idx;
+  let start = idx, end = idx + 1;
   while (start > 0 && readingGapBetweenTokens(lineTokens[start - 1]!, lineTokens[start]!) <= Math.max(lineTokens[start - 1]!.fontSize * 1.8, 16)) start -= 1;
-  let end = idx + 1;
   while (end < lineTokens.length && readingGapBetweenTokens(lineTokens[end - 1]!, lineTokens[end]!) <= Math.max(lineTokens[end - 1]!.fontSize * 1.8, 16)) end += 1;
   return { segTokens: lineTokens.slice(start, end), localIdx: idx - start };
 }
-
 function isStreetRun(segTokens: readonly PageToken[], localIdx: number): boolean {
   const prev = localIdx > 0 ? stripEdge(segTokens[localIdx - 1]!.str) : '';
-  if (PO_OR_UNIT_PREFIX_RE.test(prev)) {
-    if (/^FL$/i.test(prev) && ZIP5_RE.test(stripEdge(segTokens[localIdx]!.str)) && isPrecededByState(segTokens, localIdx, false)) return false;
-    return true;
-  }
-  if (localIdx > 0 && /^(?:form|tax|year|schedule|box|line|w-?2|1099|copy|for|in|as|of|page)$/i.test(prev)) {
-    return false;
-  }
+  if (PO_OR_UNIT_PREFIX_RE.test(prev)) return !(/^FL\.?$/i.test(prev) && ZIP5_RE.test(stripEdge(segTokens[localIdx]!.str)) && isPrecededByState(segTokens, localIdx, false));
+  if (localIdx > 0 && /^(?:form|tax|year|schedule|box|line|w-?2|1099|copy|for|in|as|of|page)$/i.test(prev)) return false;
   const after = segTokens.slice(localIdx + 1).map((t) => stripEdge(t.str));
-  if (after.length === 0) return false;
+  if (after.length === 0 || !after.some((w) => STREET_SUFFIX_WORD_RE.test(w))) return false;
   const first = after[0] ?? '';
-  const hasSuffix = after.some((w) => STREET_SUFFIX_WORD_RE.test(w));
-  if (!hasSuffix) return false;
-  return STREET_DIRECTIONAL_RE.test(first) || STREET_ORDINAL_RE.test(first) || /^[A-Za-z][A-Za-z.'-]{1,20}$/.test(first);
+  return STREET_DIRECTIONAL_RE.test(first) || STREET_ORDINAL_RE.test(first) || /^[A-Za-z][A-Za-z.'’-]{1,20}$/.test(first);
 }
-
 function isPrecededByState(segTokens: readonly PageToken[], localIdx: number, segHasIdCue: boolean): boolean {
   if (localIdx < 2) return false;
   const stateTok = stripEdge(segTokens[localIdx - 1]!.str);
   const beforeRaw = segTokens[localIdx - 2]!.str.trim();
-  if (US_STATE_CODES.has(stateTok) && beforeRaw.endsWith(',')) return true;
-  if (US_STATE_NAMES.has(stateTok.toLowerCase()) && beforeRaw.endsWith(',')) return true;
-  // Allow "SAN FRANCISCO CA 94105" (no comma) ONLY when there is NO ID cue ("Employee ID 48213" is rejected!).
-  if (!segHasIdCue && US_STATE_CODES.has(stateTok) && stateTok !== 'ID' && /^[A-Za-z]{2,}$/.test(stripEdge(beforeRaw))) {
-    return true;
-  }
-  if (localIdx >= 3) {
-    const prev2 = stripEdge(segTokens[localIdx - 2]!.str);
-    const beforePair = segTokens[localIdx - 3]!.str.trim();
-    if (US_STATE_NAMES.has(`${prev2} ${stateTok}`.toLowerCase()) && beforePair.endsWith(',')) return true;
-  }
+  if ((US_STATE_CODES.has(stateTok.replace(/\.$/, '').toUpperCase()) || US_STATE_NAMES.has(stateTok.toLowerCase())) && beforeRaw.endsWith(',')) return true;
+  if (!segHasIdCue && US_STATE_CODES.has(stateTok) && stateTok !== 'ID' && /^[A-Za-z]{2,}$/.test(stripEdge(beforeRaw))) return true;
+  if (localIdx >= 3 && US_STATE_NAMES.has(`${stripEdge(segTokens[localIdx - 2]!.str)} ${stateTok}`.toLowerCase()) && segTokens[localIdx - 3]!.str.trim().endsWith(',')) return true;
   return false;
 }
 
@@ -331,6 +310,16 @@ export function scanOutputPageIndependently(
         } else { flushComb(); if (isComb) { runToks.push(tok); runDigits = (s.match(/\d/g) ?? []).length; } }
       }
       flushComb();
+      let grpToks: PageToken[] = [], grpDigits = 0;
+      const flushGrp = () => { if (grpToks.length >= 3 && grpDigits >= 10 && grpDigits <= 19) for (const t of grpToks) if (!ambigRuns.has(t.tokenIndex)) ambigRuns.set(t.tokenIndex, 'grouped_digits'); grpToks = []; grpDigits = 0; };
+      for (const tok of line.tokens) {
+        const rawG = stripEdge(tok.str);
+        const isPart = /^\d{3,5}$/.test(rawG);
+        const prev = grpToks[grpToks.length - 1];
+        if (isPart && (prev === undefined || readingGapBetweenTokens(prev, tok) <= Math.max(prev.fontSize * 1.8, 16))) { grpToks.push(tok); grpDigits += rawG.length; }
+        else { flushGrp(); if (isPart) { grpToks.push(tok); grpDigits = rawG.length; } }
+      }
+      flushGrp();
     }
     const isRevBefore = (idx: number): boolean => {
       const p1 = line.tokens[idx - 1];
@@ -383,10 +372,13 @@ export function scanOutputPageIndependently(
       const aboveCap = /\d/.test(norm) ? columnCaptionAbove(lines, li, tok) : '';
       const aboveWithoutEmployer = aboveCap.replace(new RegExp(EMPLOYER_EIN_CTX_RE.source, 'gi'), ' ');
       const aboveHasIdCue = hasNonEmpIdLabel(aboveWithoutEmployer);
+      const prefixNoEmp = prefixText.replace(new RegExp(EMPLOYER_EIN_CTX_RE.source, 'gi'), (m) => ' '.repeat(m.length));
+      const empEnd = lastMatchEnd(EMPLOYER_EIN_CTX_RE, prefixText);
+      const nonEmpEnd = Math.max(lastMatchEnd(NON_EMPLOYER_ID_LABEL_RE, prefixNoEmp), QUALIFIED_ACCOUNT_COLON_RE.test(prefixNoEmp.trim()) ? prefixText.length : -1);
       const hasEmployerEinCue =
-        EMPLOYER_EIN_CTX_RE.test(prefixText) ||
-        (EMPLOYER_EIN_CTX_RE.test(aboveCap) && !hasNonEmpIdLabel(prefixText) && !aboveHasIdCue);
-      const sameLineIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (hasNonEmpIdLabel(prefixText) || /\bending\s+in\b/i.test(prefixText));
+        (empEnd >= 0 && empEnd >= nonEmpEnd) ||
+        (EMPLOYER_EIN_CTX_RE.test(aboveCap) && nonEmpEnd < 0 && !aboveHasIdCue);
+      const sameLineIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (nonEmpEnd >= 0 || /\bending\s+in\b/i.test(prefixText));
       const explicitIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (sameLineIdCue || aboveHasIdCue);
       const segHasIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (sameLineIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
 
@@ -450,7 +442,7 @@ export function scanOutputPageIndependently(
         if (clean.length === 0 || PUNCT_ONLY_RE.test(clean)) continue;
         const lower = clean.toLowerCase();
         if (TAX_BOILERPLATE_WORDS.has(lower) || US_STATE_CODES.has(clean) || US_STATE_NAMES.has(lower) || IRS_FORM_TOKEN_RE.test(clean)) continue;
-        if (tokInIrsTemplate && (IRS_TEMPLATE_TOKEN_RE.test(clean) || (!pageHasBirthCue && !segHasBirthCue && /^(?:0?[1-9]|[12]\d|3[01])$/.test(clean)))) continue;
+        if (tokInIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) continue;
         if (PLAIN_PROSE_WORD_RE.test(clean) && !/^X{3,}$/i.test(clean) && !/^[A-Z]{2,}-[A-Z]{2,}$/.test(clean)) continue;
         ambiguousCount += 1;
         ambiguousReasons.push('unclassified_non_numeric');

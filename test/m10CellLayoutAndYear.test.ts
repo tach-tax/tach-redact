@@ -736,7 +736,7 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     ]);
     expect(resolveDocumentCalendarYear([tightColGapRevPg])).toBe('2025');
 
-    // 4. Round-11, Round-12 & Round-13 Codex P0-4 / Opus P2 #2: Comma/abbreviated/day & split "(Rev . January 2024)" revision dates -> '2025'!
+    // 4. Round-11..14 Codex P0-4/P0-7 / Opus P2 #2: Comma/abbreviated/day & split "(Rev . Jan . 2024)" revision dates -> '2025'!
     for (const revLine of [
       '(Rev. January, 2024)',
       '(Rev. Jan., 2024)',
@@ -744,6 +744,8 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       '(Rev. January 1, 2024)',
       '(Rev . January 2024)',
       '(Rev . January 1, 2024)',
+      '(Rev . Jan . 2024)',
+      '(Rev . Jan . 1, 2024)',
     ] as const) {
       const commaRevPg = buildLayoutPage([
         { text: 'For calendar year', x: 40, y: 40, size: 10 },
@@ -760,14 +762,22 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     ]);
     expect(resolveDocumentCalendarYear([splitWrappedRevPg])).toBe('2025');
 
-    // Round-13 Opus P1 + Codex P0-3: Payroll summary captions with Current/Prior/Pretax/Medical/Taxes/Withheld -> 'unresolved' (competingLabels)!
+    // Round-13 & Round-14 Opus P1 #5 + Codex P0-8: Payroll summary captions (incl. singular tax & dental/vision/insurance) -> 'unresolved' (competingLabels)!
     for (const payCaption of [
       'Current wages',
       'Prior year wages',
       'Pretax deductions',
       'Medical deductions',
+      'Dental deductions',
+      'Vision deductions',
+      'Insurance deductions',
       'Taxes withheld',
       'Payroll taxes',
+      'Payroll tax',
+      'Federal tax',
+      'Federal income tax',
+      'State tax',
+      'Medicare tax',
     ] as const) {
       const payPg = buildLayoutPage([
         { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
@@ -780,10 +790,25 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       if (r?.kind === 'unresolved') expect(r.why).toBe('competingLabels');
     }
 
-    // Positive controls: portfolio/REIT/employer/admin names MUST NEVER blank real Box 1a / Box 2 amounts (Opus P1-3)!
+    // Round-14 Codex P0-5: Audit vs prepare parity on 8pt "$85,000.00" (5pt) "-" (23pt) "Regular" under W-2 Box 1 -> BOTH negative (-8500000)!
+    const parityBox1Pg = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '1 Wages', x: 40, y: 180, size: 8 },
+      { text: '$85,000.00', x: 40, y: 200, size: 8 },
+      { text: '-', x: 95, y: 200, size: 8 },
+      { text: 'Regular', x: 122, y: 200, size: 8 },
+    ]);
+    const pb1 = extractFormBoxReads(parityBox1Pg).boxReads.find((b) => b.box === '1');
+    expect(pb1?.kind === 'read' ? pb1.cents : null).toBe(-8500000);
+
+    // Positive controls: portfolio/REIT/employer/admin/medical org & fund names MUST NEVER blank real Box 1a / Box 2 amounts!
     for (const orgName of [
       'Home State',
       'Acme Medical Center',
+      'Total Medical Supply',
+      'Net Medical Xpress',
+      'Prior Medical Center',
+      'Current Income Fund Class A',
       'Vanguard Total Income Portfolio',
       'PIMCO Total Return Income Portfolio',
       'Net Lease Income REIT',
