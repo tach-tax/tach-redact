@@ -140,6 +140,7 @@ interface PartitionedCell {
   readonly amounts: AtomicAmount[];
   crossingConflict: boolean;
   unresolvedSignConflict: boolean;
+  competingSummaryConflict: boolean;
 }
 
 const BOX_CODE_TOKEN_RE = /^(?:box|[a-f]|\d{1,2}[a-g]?)[.:]?$/i;
@@ -304,6 +305,7 @@ function partitionPageIntoCells(anchors: readonly ManifestAnchor[], pageWidth: n
     amounts: [],
     crossingConflict: false,
     unresolvedSignConflict: false,
+    competingSummaryConflict: false,
   }));
 }
 
@@ -366,42 +368,40 @@ function extractPage(
     });
   }
 
-  // Codex P1-8, Opus P0-2 & Opus P0 (8a8d949): Guard against (a) open right edge absorbing unrelated right-column amounts,
-  // and (b) blank box absorbing an amount on a lower left-aligned financial summary/pay-stub row ("Net pay ... $1,250.00",
-  // "Total ... $1,250.00") — NEVER blanking real boxes when payer/employer/control text sits to the left!
+  // Anchored whole-caption summary/pay-stub matcher (NEVER matches words inside fund/employer names like
+  // "Vanguard Total Stock Market Index Fund", "Total Wine & More LLC", or "New Balance Athletics Inc"!).
   const SUMMARY_ROW_CAPTION_RE =
-    /\b(?:total|subtotal|net\s+pay|gross\s+pay|take[- ]home|ytd|year[- ]to[- ]date|summary|balance|deductions?|earnings?|contributions?|401\(?k\)?|withholding|amount\s+due|refund)\b/i;
-  const isForeignRightColumnAmount = (amt: AtomicAmount, c: PartitionedCell): boolean => {
+    /^\s*(?:total|subtotal|net\s+pay|gross\s+pay|take[- ]home(?:\s+pay)?|ytd(?:\s+total)?|year[- ]to[- ]date|summary|balance|total\s+(?:deductions?|earnings?|contributions?|withholding|tax(?:es)?)|deductions?|earnings?|contributions?|401\(?k\)?|withholding|amount\s+due|refund)\s*[:.]?$/i;
+  const hasCompetingSummaryRow = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;
-    const belowLabel = amt.bounds.y >= c.anchor.labelBottom;
-    if (belowLabel) {
-      const leftRowCaption = anchors.find((cap) => {
-        if (cap.spec.box !== '__caption__' || cap.x >= c.cell.x) return false;
-        if (Math.abs(cap.y + cap.h * 0.5 - rowMidY) > Math.max(amt.bounds.h, 10)) return false;
-        if (!SUMMARY_ROW_CAPTION_RE.test(cap.spec.label)) return false;
-        if (/[-−–—]$/.test(cap.spec.label)) return false;
-        const hasOwnDashPlaceholder = nonLabelTokens.some(
-          (t) =>
-            /^[-−–—]$/.test(t.text.trim()) &&
-            Math.abs(t.rect.y + t.rect.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) &&
-            t.rect.x >= cap.labelRight - 2 &&
-            t.rect.x < c.cell.x,
-        );
-        if (hasOwnDashPlaceholder) return false;
-        const insideLeftManifestCell = cells.some(
-          (mc) => mc.anchor.spec.box !== '__caption__' && mc.anchor.y < cap.y && pointInBox(cap.x + 2, cap.y + cap.h * 0.5, mc.cell),
-        );
-        if (insideLeftManifestCell) return false;
-        const hasOwnAmount = allAmounts.some(
-          (o) => o !== amt && Math.abs(o.bounds.y + o.bounds.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) && o.bounds.x >= cap.labelRight - 2 && o.bounds.x < amt.bounds.x - 4,
-        );
-        return !hasOwnAmount;
-      });
-      if (leftRowCaption !== undefined) return true;
-    }
+    if (amt.bounds.y < c.anchor.labelBottom) return false;
+    return anchors.some((cap) => {
+      if (cap.spec.box !== '__caption__' || cap.x >= c.cell.x) return false;
+      if (Math.abs(cap.y + cap.h * 0.5 - rowMidY) > Math.max(amt.bounds.h, 10)) return false;
+      if (!SUMMARY_ROW_CAPTION_RE.test(cap.spec.label)) return false;
+      const hasOwnDashPlaceholder = nonLabelTokens.some(
+        (t) =>
+          /^[-−–—]$/.test(t.text.trim()) &&
+          Math.abs(t.rect.y + t.rect.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) &&
+          t.rect.x >= cap.labelRight - 2 &&
+          t.rect.x < c.cell.x,
+      );
+      if (hasOwnDashPlaceholder) return false;
+      const insideLeftManifestCell = cells.some(
+        (mc) => mc.anchor.spec.box !== '__caption__' && mc.anchor.y < cap.y && pointInBox(cap.x + 2, cap.y + cap.h * 0.5, mc.cell),
+      );
+      if (insideLeftManifestCell) return false;
+      const hasOwnAmount = allAmounts.some(
+        (o) => o !== amt && Math.abs(o.bounds.y + o.bounds.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) && o.bounds.x >= cap.labelRight - 2 && o.bounds.x < amt.bounds.x - 4,
+      );
+      return !hasOwnAmount;
+    });
+  };
+  const isForeignRightColumnAmount = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     if (c.cell.x + c.cell.w < page.width - 1) return false;
     const farRight = amt.bounds.x > c.anchor.labelRight + 30;
     if (!farRight) return false;
+    const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;
     const hasInterveningCaption = nonLabelTokens.some(
       (t) =>
         !parsedTokenIds.has(t.id) &&
@@ -433,13 +433,13 @@ function extractPage(
       for (const c of overlapping) c.crossingConflict = true;
       continue;
     }
-    if (overlapping.length === 1) {
-      const owner = overlapping[0]!;
-      if (!isForeignRightColumnAmount(amt, owner)) owner.amounts.push(amt);
+    const owner = overlapping.length === 1 ? overlapping[0]! : cells.find((c) => pointInBox(cx, cy, c.cell));
+    if (owner === undefined || isForeignRightColumnAmount(amt, owner)) continue;
+    if (hasCompetingSummaryRow(amt, owner)) {
+      owner.competingSummaryConflict = true;
       continue;
     }
-    const owner = cells.find((c) => pointInBox(cx, cy, c.cell));
-    if (owner !== undefined && !isForeignRightColumnAmount(amt, owner)) owner.amounts.push(amt);
+    owner.amounts.push(amt);
   }
 
   const targetSpecs = manifest.boxes.filter((b) => b.extract);
@@ -460,6 +460,10 @@ function extractPage(
     }
     if (cell.unresolvedSignConflict) {
       boxReads.push({ kind: 'unresolved', formType, box: spec.box, label: spec.label, cell: cell.cell, page: page.pageIndex + 1, why: 'unresolvedSign' });
+      continue;
+    }
+    if (cell.competingSummaryConflict && cell.amounts.length === 0) {
+      boxReads.push({ kind: 'unresolved', formType, box: spec.box, label: spec.label, cell: cell.cell, page: page.pageIndex + 1, why: 'competingLabels' });
       continue;
     }
     if (cell.amounts.length === 0) {

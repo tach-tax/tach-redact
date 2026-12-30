@@ -228,6 +228,16 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       const headToks = ranges.filter((r) => r.end > mStart && r.start < mEnd).map((r) => r.token);
       if (headToks.length === 0 || headToks.every((t) => consumedTokenIds.has(t.id))) continue;
       const headRect = lineBounds(headToks);
+      // Codex P1-4: Measure the horizontal segment containing headToks[0] (NOT full line.bounds.x!),
+      // so "(Rev. January" in a right column beside "For calendar year" never consumes the left column's year!
+      let segStartIdx = tokens.indexOf(headToks[0]!);
+      while (segStartIdx > 0) {
+        const pTok = tokens[segStartIdx - 1]!;
+        const cTok = tokens[segStartIdx]!;
+        if (cTok.rect.x - (pTok.rect.x + pTok.rect.w) > Math.max(pTok.rect.h * 2.5, 22)) break;
+        segStartIdx -= 1;
+      }
+      const segStartX = segStartIdx >= 0 ? tokens[segStartIdx]!.rect.x : headRect.x;
       revWrap: for (let k = ri + 1; k < Math.min(rows.length, ri + 6); k += 1) {
         const nextRow = rows[k]!;
         const rowHasCalLabel = EXPLICIT_CALENDAR_LABEL_RE.test(nextRow.line.text);
@@ -245,7 +255,7 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
           // On a row with "For calendar year", only match an explicit closing-paren revision year like "2024)" or "2024" + ")".
           if (rowHasCalLabel && !hasClosingParen) continue;
           const horizAligned =
-            nt.rect.x + nt.rect.w >= Math.min(headRect.x, line.bounds.x) - 16 &&
+            nt.rect.x + nt.rect.w >= Math.min(headRect.x, segStartX) - 16 &&
             nt.rect.x <= headRect.x + headRect.w + 40;
           if (!horizAligned) continue;
           const clean = nt.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');

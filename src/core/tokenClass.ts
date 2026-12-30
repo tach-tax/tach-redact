@@ -429,7 +429,7 @@ function classifySingleToken(
   if (OMB_LINE_RE.test(segText) && /^1545-\d{4}$/.test(norm)) return { tokenClass: 'structural', reason: 'omb_number' };
   if (EMPLOYER_STATE_ID_LINE_RE.test(segText) && /^[A-Z0-9-]{4,14}$/i.test(norm)) return { tokenClass: 'structural', reason: 'employer_state_id' };
   if (lineIsIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) return { tokenClass: 'structural', reason: 'irs_template_text' };
-  if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || (!segHasIdOrBirthCue && (!aboveHasIdCue || /\bform\b/i.test(segText))))) return { tokenClass: 'structural', reason: 'irs_form_id' };
+  if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || (!segHasIdOrBirthCue && (!aboveHasIdCue || (localIdx > 0 && /^form$/i.test(stripEdgePunct(segTokens[localIdx - 1]!.str))))))) return { tokenClass: 'structural', reason: 'irs_form_id' };
   if (FORM_GLUED_RE.test(clean)) return { tokenClass: 'structural', reason: 'irs_form_id' };
   if (PAGE_GLUED_RE.test(clean)) return { tokenClass: 'structural', reason: 'page_counter' };
   if (TAX_YEAR_RE.test(clean) && !segHasIdOrBirthCue && (!aboveHasIdCue || /\b(?:form|w-?2|1099|1098|1040|year|copy)\b/i.test(segText))) return { tokenClass: 'structural', reason: 'tax_year' };

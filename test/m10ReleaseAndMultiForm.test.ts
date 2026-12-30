@@ -330,6 +330,34 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       ],
     };
     expect(detectPageFormInstances([name25Box1])).toHaveLength(1);
+
+    // Round-6 regressions (Opus P1-2 + Codex P1-3: top+bottom titled single W-2 with Box 3 Social security wages -> 1 instance;
+    // Codex P0-2: punctuated "1. Wages" in mixed 2-up W-2 -> 2 instances):
+    const singleTopBottomW2: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 90, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '2025', x: 40, y: 25, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: 'W-2', x: 68, y: 25, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'Earnings', x: 92, y: 25, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: 'SSN:', x: 40, y: 50, w: 22, h: 9, fontSize: 9, page: 0, tokenIndex: 3 },
+        { str: '900-00-1234', x: 66, y: 50, w: 54, h: 9, fontSize: 9, page: 0, tokenIndex: 4 },
+        { str: '1', x: 40, y: 110, w: 6, h: 9, fontSize: 9, page: 0, tokenIndex: 5 },
+        { str: 'Wages', x: 50, y: 110, w: 30, h: 9, fontSize: 9, page: 0, tokenIndex: 6 },
+        { str: '3', x: 40, y: 150, w: 6, h: 9, fontSize: 9, page: 0, tokenIndex: 7 },
+        { str: 'Social', x: 50, y: 150, w: 28, h: 9, fontSize: 9, page: 0, tokenIndex: 8 },
+        { str: 'security', x: 82, y: 150, w: 36, h: 9, fontSize: 9, page: 0, tokenIndex: 9 },
+        { str: 'wages', x: 122, y: 150, w: 28, h: 9, fontSize: 9, page: 0, tokenIndex: 10 },
+        { str: 'Form', x: 40, y: 700, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 11 },
+        { str: 'W-2', x: 68, y: 700, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 12 },
+      ],
+    };
+    expect(detectPageFormInstances([singleTopBottomW2])).toHaveLength(1);
+
+    const mixedDotWages: PageData = {
+      ...mixedWagesOnly,
+      tokens: mixedWagesOnly.tokens.map((t) => (t.tokenIndex === 9 ? { ...t, str: '1.' } : t)),
+    };
+    expect(detectPageFormInstances([mixedDotWages])).toHaveLength(2);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

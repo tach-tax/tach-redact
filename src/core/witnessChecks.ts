@@ -446,7 +446,7 @@ export function scanOutputPageIndependently(
       if (OMB_LINE_RE.test(segText) && /^1545-\d{4}$/.test(norm)) continue;
       if (EMPLOYER_STATE_ID_LINE_RE.test(segText) && /^[A-Z0-9-]{4,14}$/i.test(norm)) continue;
       if (lineIsIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) continue;
-      if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || (!segHasIdCue && (!aboveHasIdCue || /\bform\b/i.test(segText))))) continue;
+      if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || (!segHasIdCue && (!aboveHasIdCue || (localIdx > 0 && /^form$/i.test(stripEdge(segTokens[localIdx - 1]!.str))))))) continue;
       if (FORM_GLUED_RE.test(clean) || PAGE_GLUED_RE.test(clean)) continue;
       if (TAX_YEAR_RE.test(clean) && !segHasIdCue && !segHasBirthCue && (!aboveHasIdCue || /\b(?:form|w-?2|1099|1098|1040|year|copy)\b/i.test(segText))) continue;
       if (ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, segHasIdCue)) continue;

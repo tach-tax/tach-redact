@@ -520,6 +520,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: 'ID', x: 90, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
           { str: '1040', x: 40, y: 116, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
           { str: 'Active', x: 78, y: 116, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: 'Form', x: 110, y: 116, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+          { str: 'W-2', x: 138, y: 116, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
         ],
       };
       expect(classifyPageTokens(p1040Active, { redactEin: false }).find((c) => c.text === '1040')?.tokenClass).toBe('ambiguous');

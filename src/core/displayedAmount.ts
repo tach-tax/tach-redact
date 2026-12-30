@@ -457,9 +457,10 @@ export function extractPageAmountReads(
           const gap = leadTok.x - (prev.x + prev.w);
           const prevTrim = prev.str.trim();
           const isOpenParen = DETACHED_OPEN_PAREN_RE.test(prevTrim);
-          // Opening '(' NEVER binds to an earlier word (kills Codex P0-5: "Adjusted ( 1,250.00")!
+          // Opening '(' and currency-bearing '-$'/'$-' NEVER bind to an earlier word (kills Opus P1 & Codex P0-1)!
           const boundToEarlierWord =
             !isOpenParen &&
+            !prevTrim.includes('$') &&
             prev2 !== undefined &&
             /\p{L}$/u.test(prev2.str.trim()) &&
             gap > 10 &&

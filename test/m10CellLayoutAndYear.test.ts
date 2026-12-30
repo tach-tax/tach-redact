@@ -482,7 +482,7 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     expect(resolveDocumentCalendarYear([revSharesCalRow])).toBe('2025');
 
     // Round-4 strict regressions (Opus P0-2 x4, Codex P0-3, Codex P1-5):
-    // 7. Opus P0-2 (a) & (b): Left-aligned "Net pay" (x=40) / "Total" (x=40) with amount at x=300/360 below blank Box 2 at x=300 -> 'blank'!
+    // 7. Opus P0-2 (a) & (b): Left-aligned "Net pay" (x=40) / "Total" (x=40) with amount at x=300/360 below blank Box 2 at x=300 -> 'unresolved' (competingLabels, NEVER read as Box 2)!
     for (const [lbl, amtX] of [['Net pay', 300], ['Total', 360]] as const) {
       const pg = buildLayoutPage([
         { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
@@ -490,7 +490,9 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
         { text: lbl, x: 40, y: 204, size: 10 },
         { text: '$1,250.00', x: amtX, y: 204, size: 10 },
       ]);
-      expect(extractFormBoxReads(pg).boxReads.find((r) => r.box === '2')?.kind, `${lbl} stole blank Box 2!`).toBe('blank');
+      const r = extractFormBoxReads(pg).boxReads.find((b) => b.box === '2');
+      expect(r?.kind, `${lbl} stole blank Box 2!`).toBe('unresolved');
+      if (r?.kind === 'unresolved') expect(r.why).toBe('competingLabels');
     }
 
     // 8. Opus P0-2 (c): "401(k) $1,250.00" below blank Box 2 -> 'blank'!
@@ -543,14 +545,14 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       if (b2?.kind === 'read') expect(b2.value).toBe('$22,000.00');
     }
 
-    // 12. Codex P0-3: Compact summary row ("Net pay" + "$1,250.00") just +2pt below Box 2 -> 'blank'!
+    // 12. Codex P0-3: Compact summary row ("Net pay" + "$1,250.00") just +2pt below Box 2 -> 'unresolved' (competingLabels)!
     const compactNetPay = buildLayoutPage([
       { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
       { text: '2 Federal income tax withheld', x: 300, y: 180, size: 10 },
       { text: 'Net pay', x: 40, y: 192, size: 10 },
       { text: '$1,250.00', x: 300, y: 192, size: 10 },
     ]);
-    expect(extractFormBoxReads(compactNetPay).boxReads.find((r) => r.box === '2')?.kind).toBe('blank');
+    expect(extractFormBoxReads(compactNetPay).boxReads.find((r) => r.box === '2')?.kind).toBe('unresolved');
 
     // 13. Codex P1-4: Intermediate right-column "Copy B" / "For Recipient" rows before "2024 )" -> '2025'!
     const multiRowRevPg = buildLayoutPage([
@@ -562,5 +564,39 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       { text: '2025', x: 40, y: 84, size: 10 },
     ]);
     expect(resolveDocumentCalendarYear([multiRowRevPg])).toBe('2025');
+
+    // Round-6 regressions (Opus P0 fund/employer names with Total/Balance, Codex P1-4 cross-column wrapped Rev):
+    // 14. Fund and employer names containing "Total" / "Balance" MUST NEVER blank Box 1 / 1a / 2!
+    for (const fundName of ['Vanguard Total Stock Market Index Fund', 'Fidelity Total Bond Fund'] as const) {
+      const divFund = buildLayoutPage([
+        { text: 'Form 1099-DIV Dividends and Distributions 2025', x: 40, y: 40, size: 11 },
+        { text: '1a Total ordinary dividends', x: 300, y: 180, size: 9 },
+        { text: fundName, x: 40, y: 196, size: 10 },
+        { text: '$4,820.50', x: 300, y: 196, size: 10 },
+      ]);
+      const b1a = extractFormBoxReads(divFund).boxReads.find((r) => r.box === '1a');
+      expect(b1a?.kind, `"${fundName}" MUST NOT blank Box 1a!`).toBe('read');
+      if (b1a?.kind === 'read') expect(b1a.value).toBe('$4,820.50');
+    }
+    for (const empName of ['Total Wine & More LLC', 'New Balance Athletics Inc', 'Total Quality Logistics LLC'] as const) {
+      const w2Emp = buildLayoutPage([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+        { text: '1 Wages, tips, other comp.', x: 300, y: 180, size: 9 },
+        { text: empName, x: 40, y: 196, size: 10 },
+        { text: '$85,000.00', x: 300, y: 196, size: 10 },
+      ]);
+      const b1 = extractFormBoxReads(w2Emp).boxReads.find((r) => r.box === '1');
+      expect(b1?.kind, `"${empName}" MUST NOT blank Box 1!`).toBe('read');
+      if (b1?.kind === 'read') expect(b1.value).toBe('$85,000.00');
+    }
+
+    // 15. Codex P1-4: Right-column "(Rev. January" beside left-column "For calendar year" -> MUST return '2025' (NEVER 2024)!
+    const crossColRevPg = buildLayoutPage([
+      { text: 'For calendar year', x: 40, y: 40, size: 10 },
+      { text: '(Rev. January', x: 240, y: 40, size: 10 },
+      { text: '2025', x: 40, y: 54, size: 10 },
+      { text: '2024) Form 1099-DIV', x: 240, y: 54, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([crossColRevPg])).toBe('2025');
   });
 });

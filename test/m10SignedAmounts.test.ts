@@ -529,5 +529,24 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       expect(distRecon.preserved, `Distant '(' at x=${parenX} borrowed adjacent row!`).toBe(0);
       expect(distRecon.mismatches).toHaveLength(1);
     }
+
+    // Round-6 regression (Opus P1-1 & Codex P0-1): "Loss -$ [gap] 1,250.00" NEVER reads positive at gaps 15/24/40/60pt!
+    for (const gap of [15, 24, 40, 60] as const) {
+      const labeledMinusDollar: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Loss', x: 76, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '-$', x: 100, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1,250.00', x: 110 + gap, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ],
+      };
+      const lr = extractPageAmountReads(labeledMinusDollar);
+      expect(lr).toHaveLength(1);
+      if (gap <= 26) {
+        expect(lr[0]?.kind === 'amount' ? lr[0].amount.cents : null, `gap=${gap}pt must be -125000`).toBe(-125000);
+      } else {
+        expect(lr[0]?.kind, `gap=${gap}pt must be unresolvedSign`).toBe('unresolvedSign');
+      }
+    }
   });
 });
