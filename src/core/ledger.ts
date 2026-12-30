@@ -1,7 +1,7 @@
 import {
-  FUZZY_STREET_WORDS, NAME_GENERATIONAL_SUFFIXES, SHORT_NAME_EXCLUSIONS,
-  TAX_BOILERPLATE_WORDS, isTaxFormBoilerplate, normalizeTextDashesAndMasks,
+  FUZZY_STREET_WORDS, NAME_GENERATIONAL_SUFFIXES, isTaxFormBoilerplate, normalizeTextDashesAndMasks,
 } from './captions.ts';
+import { extractPageAmountReads, reconcileDisplayedAmounts, type AmountRead } from './displayedAmount.ts';
 import { bboxFromToken, bboxIntersects, bboxOverlapArea } from './geometry.ts';
 import type { OutputDocumentInspection } from './outputAudit.ts';
 import { classifyPageTokens } from './tokenClass.ts';
@@ -10,19 +10,12 @@ import type {
   RedactionSpan, ReviewItem, SelfAuditResult, TokenDisposition,
 } from './types.ts';
 
-/**
- * Immutable token ledger & reconciliation layer:
- *  - Deep-freezes `value` preservation obligations BEFORE any detector or burner runs.
- *  - Tracks Token x Class x Disposition (`kept` | `burned`) with strict conservation and real survival evidence.
- *  - Reconciles output witness facts (from `outputWitness.ts` / `outputAudit.ts`) against frozen obligations
- *    and detector spans WITHOUT leaking detector/input data into the output witness.
- */
-
 export interface FrozenPreservationObligations {
   readonly classifiedByPage: ReadonlyMap<number, readonly ClassifiedToken[]>;
   readonly frozenValueKeys: ReadonlySet<string>;
   readonly ambiguousKeys: ReadonlySet<string>;
   readonly valueTokens: readonly PageToken[];
+  readonly amountReads: readonly AmountRead[];
 }
 
 export function tokenKey(page: number, tokenIndex: number): string {
@@ -66,10 +59,6 @@ function freezeTokenSnapshot(tok: PageToken): PageToken {
   return Object.freeze({ ...tok, ...(characters !== undefined ? { characters } : {}), ...(widgetRect !== undefined ? { widgetRect } : {}) });
 }
 
-/**
- * Classifies every visible in-bounds page token via the geometry-free same-row classifier and
- * deep-freezes all `value` preservation obligations immutably BEFORE detection or masking begins.
- */
 export function freezePreservationObligations(
   pages: readonly PageData[],
   options: { readonly redactEin: boolean },
@@ -78,14 +67,19 @@ export function freezePreservationObligations(
   const frozenValueKeysList: string[] = [];
   const ambiguousKeysList: string[] = [];
   const valueTokens: PageToken[] = [];
+  const amountReads: AmountRead[] = [];
 
   for (const page of pages) {
-    const classified = Object.freeze(
-      classifyPageTokens(page, options).map((c) => Object.freeze({ ...c })),
-    );
+    const classified = Object.freeze(classifyPageTokens(page, options).map((c) => Object.freeze({ ...c })));
     classifiedEntries.push([page.pageIndex, classified]);
     const byIdx = new Map<number, PageToken>();
     for (const tok of page.tokens) byIdx.set(tok.tokenIndex, tok);
+
+    const pageAmounts = page.amountReads ?? extractPageAmountReads(page);
+    for (const ar of pageAmounts) {
+      amountReads.push(ar);
+      for (const k of ar.kind === 'amount' ? ar.amount.glyphs : ar.glyphKeys) frozenValueKeysList.push(k);
+    }
 
     for (const entry of classified) {
       const key = tokenKey(entry.page, entry.tokenIndex);
@@ -96,7 +90,6 @@ export function freezePreservationObligations(
       } else if (entry.tokenClass === 'ambiguous') {
         ambiguousKeysList.push(key);
       } else if (entry.tokenClass === 'identifier' && tok !== undefined) {
-        // Glued tokens like "000-00-1234$85,000" or "$85000.00" carry an embedded dollar value that MUST survive.
         for (const m of tok.str.matchAll(/\(?[-+]?\$(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,4})?\)?/g)) {
           valueTokens.push(freezeTokenSnapshot({ ...tok, str: m[0] }));
         }
@@ -109,10 +102,10 @@ export function freezePreservationObligations(
     frozenValueKeys: freezeReadonlySet(frozenValueKeysList),
     ambiguousKeys: freezeReadonlySet(ambiguousKeysList),
     valueTokens: Object.freeze(valueTokens),
+    amountReads: Object.freeze(amountReads),
   });
 }
 
-/** Computes which visible tokens were burned by final redaction spans or visually occluded. */
 export function collectBurnedTokenKeys(
   pages: readonly PageData[],
   finalSpans: readonly RedactionSpan[],
@@ -138,11 +131,9 @@ export function collectBurnedTokenKeys(
       const tb = bboxFromToken(tok);
       const area = Math.max(1, tb.w * tb.h);
       for (const span of pageSpans) {
-        if (span.tokenIndices.length === 0 && bboxIntersects(tb, span.bbox, 0)) {
-          if (bboxOverlapArea(tb, span.bbox) / area >= 0.25) {
-            burned.add(key);
-            break;
-          }
+        if (span.tokenIndices.length === 0 && bboxIntersects(tb, span.bbox, 0) && bboxOverlapArea(tb, span.bbox) / area >= 0.25) {
+          burned.add(key);
+          break;
         }
       }
     }
@@ -150,12 +141,6 @@ export function collectBurnedTokenKeys(
   return burned;
 }
 
-/**
- * Reconciles every visible classified token against final disposition (`kept` | `burned`).
- * When `outPages` is provided, every frozen `value` token MUST also have positive survival
- * evidence in the final output PDF text layer to count as `valueKept`; missing values count
- * as `valueBurned` (lost) and emit a `ReviewItem`!
- */
 export function reconcileLedger(
   obligations: FrozenPreservationObligations,
   burnedKeys: ReadonlySet<string>,
@@ -222,24 +207,33 @@ export function reconcileLedger(
 
 const BARE_ZIP_OR_SHORT_NUM_RE = /^\d{4,5}(?:-\d{4})?$/;
 const CURRENCY_OR_NUMERIC_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$/;
+const HONORIFIC_SKIP = new Set(['mr', 'mrs', 'ms', 'miss', 'dr', 'jr', 'sr', 'ii', 'iii', 'iv']);
 
-function digitsOnly(s: string): string {
-  return s.replace(/\D/g, '');
-}
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
-}
+function digitsOnly(s: string): string { return s.replace(/\D/g, ''); }
+function escapeRegExp(s: string): string { return s.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'); }
 
 function containsRedactedValue(haystackLower: string, rawLower: string): boolean {
   if (rawLower.length >= 4) return haystackLower.includes(rawLower);
-  if (rawLower.length === 3) {
-    return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(rawLower)}(?:$|[^a-z0-9])`).test(haystackLower);
-  }
+  if (rawLower.length === 3) return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(rawLower)}(?:$|[^a-z0-9])`).test(haystackLower);
   return false;
 }
 
-/** Bounded Levenshtein edit distance (returns maxDist + 1 if distance exceeds maxDist). */
+/** Splits a burned NAME span on whitespace, hyphens, and apostrophes into every part >= 2 letters (kills F2/F7). */
+export function splitBurnedNameParts(rawValue: string): readonly string[] {
+  const norm = normalizeTextDashesAndMasks(rawValue.trim()).toLowerCase();
+  const out = new Set<string>();
+  for (const chunk of norm.split(/\s+/)) {
+    const cleaned = chunk.replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '').replace(/['’]s$/, '');
+    if (cleaned.length < 2) continue;
+    if (!HONORIFIC_SKIP.has(cleaned) && !NAME_GENERATIONAL_SUFFIXES.has(cleaned)) out.add(cleaned);
+    for (const sub of cleaned.split(/[-'’]+/)) {
+      const s = sub.replace(/^[^a-z\p{L}]+|[^a-z\p{L}]+$/gu, '');
+      if (s.length >= 2 && !HONORIFIC_SKIP.has(s) && !NAME_GENERATIONAL_SUFFIXES.has(s)) out.add(s);
+    }
+  }
+  return [...out];
+}
+
 export function boundedLevenshtein(a: string, b: string, maxDist: number): number {
   if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
   if (a === b) return 0;
@@ -256,14 +250,12 @@ export function boundedLevenshtein(a: string, b: string, maxDist: number): numbe
       if (v < rowMin) rowMin = v;
     }
     if (rowMin > maxDist) return maxDist + 1;
-    const tmp = prev;
-    prev = cur;
-    cur = tmp;
+    const tmp = prev; prev = cur; cur = tmp;
   }
   return prev[b.length]!;
 }
 
-/** Matches output OCR tokens against detector-redacted values (>=5 fuzzy, 3..4 NAME parts, or >=2 capitalized surname). */
+/** Matches output tokens against redacted values AND every burned-name part split on space/hyphen/apostrophe (NO word-list skips!). */
 export function findFuzzyPixelLeaks(
   outputTokensByPage: ReadonlyMap<number, readonly PageToken[]>,
   approvedSpans: readonly RedactionSpan[],
@@ -276,10 +268,8 @@ export function findFuzzyPixelLeaks(
         .map((p) => p.replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, ''))
         .filter(Boolean)
         .flatMap((p) => (/['’]s$/.test(p) ? [p, p.replace(/['’]s$/, '')] : [p]));
-      const surnames = s.category === 'NAME'
-        ? [NAME_GENERATIONAL_SUFFIXES, SHORT_NAME_EXCLUSIONS].map((ex) => [...parts].reverse().find((p) => p.length >= 2 && /^[a-z]+$/.test(p) && !ex.has(p))).filter((p): p is string => p !== undefined)
-        : [];
-      return { category: s.category, raw, parts, surnames };
+      const nameParts = s.category === 'NAME' ? splitBurnedNameParts(s.value ?? '') : [];
+      return { category: s.category, raw, parts, nameParts };
     })
     .filter((e) => e.raw.length >= 3);
   if (entries.length === 0) return { findings: [], issues: [] };
@@ -295,12 +285,17 @@ export function findFuzzyPixelLeaks(
         .replace(/['’]s$/i, '');
       const cand = rawCand.toLowerCase();
       if (cand.length < 2 || CURRENCY_OR_NUMERIC_RE.test(cand) || BARE_ZIP_OR_SHORT_NUM_RE.test(cand)) continue;
-      const startsCap = /^[A-Z]/.test(rawCand);
+      const startsCap = /^\p{Lu}/u.test(rawCand);
+      const candSubParts = cand.split(/[-'’]+/).filter((p) => p.length >= 2);
       const candDigits = digitsOnly(cand);
       const boilerplate = isTaxFormBoilerplate(cand);
       let matched = false;
-      for (const { category, raw: rv, parts, surnames } of entries) {
-        if (startsCap && surnames.includes(cand)) { matched = true; break; }
+      for (const { category, raw: rv, parts, nameParts } of entries) {
+        // REDACT-S1: No word list may EVER exempt a capitalized burned-name part (kills "Dear May", "Dear Page", "Dear Bo", "Attn: Garcia", "Dear Ms. Kim", "Attn: Connor"!).
+        if (startsCap && nameParts.length > 0 && (nameParts.includes(cand) || candSubParts.some((sp) => nameParts.includes(sp)))) {
+          matched = true;
+          break;
+        }
         if (cand.length >= 5 && rv.length >= 5) {
           const rvDigits = digitsOnly(rv);
           if (rvDigits.length >= 7 && candDigits.length >= 7 && boundedLevenshtein(candDigits, rvDigits, 1) <= 1) { matched = true; break; }
@@ -310,7 +305,7 @@ export function findFuzzyPixelLeaks(
         for (const part of parts) {
           if (part.length >= 5 && cand.length >= 5 && !CURRENCY_OR_NUMERIC_RE.test(part) && !FUZZY_STREET_WORDS.has(part)) {
             if (boundedLevenshtein(cand, part, 1) <= 1) { matched = true; break; }
-          } else if (category === 'NAME' && part.length >= 3 && part.length <= 4 && /^[a-z]+$/.test(part) && !SHORT_NAME_EXCLUSIONS.has(part) && !TAX_BOILERPLATE_WORDS.has(part) && cand === part) {
+          } else if (category === 'NAME' && part.length >= 2 && cand === part && !HONORIFIC_SKIP.has(part)) {
             matched = true; break;
           }
         }
@@ -320,8 +315,8 @@ export function findFuzzyPixelLeaks(
       const key = `${Math.round(tok.x / 4)}:${Math.round(tok.y / 4)}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      findings.push({ id: `outfuzzy_p${pageIndex}_${counter++}`, page: pageIndex, category: 'SSN', bbox: bboxFromToken(tok), confidence: 0.9, source: 'output_closure', tokenIndices: [], value: tok.str });
-      issues.push(`Reconciliation detected fuzzy output match to a redacted value on page ${pageIndex + 1}.`);
+      findings.push({ id: `outfuzzy_p${pageIndex}_${counter++}`, page: pageIndex, category: 'NAME', bbox: bboxFromToken(tok), confidence: 0.9, source: 'output_closure', tokenIndices: [], value: tok.str });
+      issues.push(`Reconciliation detected output match to a redacted value or burned name part on page ${pageIndex + 1}.`);
     }
   }
   return { findings, issues };
@@ -343,12 +338,10 @@ export interface ReconcileAuditOptions {
   readonly inspectedPixelPages?: readonly number[];
   readonly visuallyOccludedProtectedCount?: number;
   readonly visuallyOccludedProtectedTokens?: ReadonlySet<PageToken>;
+  readonly inputAmountReads?: readonly AmountRead[];
+  readonly burnedTokenKeys?: ReadonlySet<string>;
 }
 
-/**
- * Reconciles pure output-derived witness inspection against detector spans and IMMUTABLE
- * frozen preservation obligations (`obligations.valueTokens`).
- */
 export function reconcileOutputAudit(
   inspection: OutputDocumentInspection,
   approvedSpans: readonly RedactionSpan[],
@@ -376,9 +369,13 @@ export function reconcileOutputAudit(
   let leakedBytesCount = 0;
 
   const checkedValues = new Set<string>();
+  const burnedNameParts = new Set<string>();
   for (const span of approvedSpans) {
     const raw = span.value?.trim();
     if (raw === undefined || raw.length < 3) continue;
+    if (span.category === 'NAME') {
+      for (const np of splitBurnedNameParts(raw)) burnedNameParts.add(np);
+    }
     if (span.category === 'STREET_ADDRESS' && BARE_ZIP_OR_SHORT_NUM_RE.test(raw)) continue;
     const rawLower = raw.toLowerCase();
     const key = `${span.category}:${rawLower}`;
@@ -402,12 +399,31 @@ export function reconcileOutputAudit(
     }
   }
 
-  const ambiguousOutputTokenCount = Math.max(opts.ambiguousOutputTokenCount ?? 0, inspection.textAmbiguousCount);
+  // Text-layer burned-name-part check (routes capitalized split parts to privacyUncertain review / withheld!).
+  let burnedNamePartAmbiguous = 0;
+  if (burnedNameParts.size > 0) {
+    for (const page of inspection.outPages) {
+      for (const tok of page.tokens) {
+        const rawCand = normalizeTextDashesAndMasks(tok.str.trim())
+          .replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '')
+          .replace(/['’]s$/i, '');
+        if (!/^\p{Lu}/u.test(rawCand)) continue;
+        const candLower = rawCand.toLowerCase();
+        const subs = candLower.split(/[-'’]+/).filter((p) => p.length >= 2);
+        if (burnedNameParts.has(candLower) || subs.some((sp) => burnedNameParts.has(sp))) {
+          burnedNamePartAmbiguous += 1;
+          issues.push(`Burned NAME part remained capitalized in rebuilt output text on page ${page.pageIndex + 1}.`);
+        }
+      }
+    }
+  }
+
+  const ambiguousOutputTokenCount =
+    Math.max(opts.ambiguousOutputTokenCount ?? 0, inspection.textAmbiguousCount) + burnedNamePartAmbiguous;
   if (!visualBarsVerified) issues.push('One or more burned redaction bars failed canvas pixel opacity verification.');
   if (!barStraddleClean) issues.push('One or more glyph ink components straddled the edge of a burned redaction bar.');
   if (unscannedPageCount > 0) issues.push(`${unscannedPageCount} page(s) requiring OCR were not scanned; manual review required.`);
 
-  // Reconcile strictly against IMMUTABLE frozen value obligations (NEVER burner-filtered subsets!).
   const outTokenCounts = new Map<string, number>();
   for (const page of inspection.outPages) {
     for (const tok of page.tokens) {
@@ -422,16 +438,10 @@ export function reconcileOutputAudit(
   let protectedTokensPreserved = 0;
   let occluded = 0;
   for (const tok of frozenValueTokens) {
-    if (occludedKeys.has(tokenKey(tok.page, tok.tokenIndex))) {
-      occluded += 1;
-      continue;
-    }
+    if (occludedKeys.has(tokenKey(tok.page, tok.tokenIndex))) { occluded += 1; continue; }
     const key = `${tok.page}\0${tok.str.trim()}`;
     const count = outTokenCounts.get(key) ?? 0;
-    if (count > 0) {
-      protectedTokensPreserved += 1;
-      outTokenCounts.set(key, count - 1);
-    }
+    if (count > 0) { protectedTokensPreserved += 1; outTokenCounts.set(key, count - 1); }
   }
   const protectedTokensExpected = frozenValueTokens.length;
   const visuallyOccluded = Math.max(occluded, opts.visuallyOccludedProtectedCount ?? 0);
@@ -439,53 +449,48 @@ export function reconcileOutputAudit(
     protectedTokensPreserved = Math.max(0, protectedTokensPreserved - (visuallyOccluded - occluded));
     issues.push(`${visuallyOccluded} frozen tax value token(s) were visually occluded by a burned redaction bar.`);
   }
+
+  let unresolvedSignCount = 0;
+  let amountSignMismatches = 0;
+  if (opts.inputAmountReads !== undefined && opts.inputAmountReads.length > 0) {
+    const outAmountReads = inspection.outPages.flatMap((p) =>
+      extractPageAmountReads(p, undefined, { includeInvisibleText: true }),
+    );
+    const recon = reconcileDisplayedAmounts(opts.inputAmountReads, outAmountReads, opts.burnedTokenKeys ?? new Set<string>(), occludedKeys);
+    unresolvedSignCount = recon.unresolvedSigns.length;
+    amountSignMismatches = recon.mismatches.filter((m) => m.reason === 'sign_mismatch').length;
+    if (unresolvedSignCount > 0) issues.push(`${unresolvedSignCount} monetary amount(s) had unexplained sign-zone ink; polarity could not be verified.`);
+    if (amountSignMismatches > 0) issues.push(`${amountSignMismatches} monetary amount(s) flipped sign polarity in the rebuilt output.`);
+    if (recon.mismatches.length > 0) {
+      protectedTokensPreserved = Math.min(protectedTokensPreserved, Math.max(0, protectedTokensExpected - recon.mismatches.length));
+    }
+  }
   if (protectedTokensPreserved < protectedTokensExpected) {
     issues.push(`${protectedTokensExpected - protectedTokensPreserved} frozen tax value token(s) were not preserved in the rebuilt output.`);
   }
 
   const checksClean =
-    leakedValueCount === 0 &&
-    leakedBytesCount === 0 &&
-    inspection.residualPatternCount === 0 &&
-    residualPixelFindings === 0 &&
-    ambiguousOcrPages.length === 0 &&
-    inspection.structuralClean &&
-    inspection.metadataClean &&
-    visualBarsVerified &&
-    barStraddleClean &&
-    unscannedPageCount === 0;
-
+    leakedValueCount === 0 && leakedBytesCount === 0 && inspection.residualPatternCount === 0 &&
+    residualPixelFindings === 0 && ambiguousOcrPages.length === 0 && inspection.structuralClean &&
+    inspection.metadataClean && visualBarsVerified && barStraddleClean && unscannedPageCount === 0;
   const hasUnresolvedReviewCondition =
-    !pixelVerificationRun ||
-    unverifiedPixelPages.length > 0 ||
-    ambiguousOutputTokenCount > 0 ||
-    outputNerFindings > 0 ||
+    !pixelVerificationRun || unverifiedPixelPages.length > 0 || ambiguousOutputTokenCount > 0 ||
+    outputNerFindings > 0 || unresolvedSignCount > 0 || amountSignMismatches > 0 ||
     protectedTokensPreserved < protectedTokensExpected;
-
   const verdict: AuditVerdict = !checksClean ? 'fail' : hasUnresolvedReviewCondition ? 'unverified' : 'pass';
 
   return {
-    passed: verdict === 'pass',
-    verdict,
-    leakedValueCount,
-    leakedBytesCount,
-    residualPatternCount: inspection.residualPatternCount,
-    residualSuspiciousCount: ambiguousOutputTokenCount,
-    residualPixelFindings,
-    ambiguousOutputTokenCount,
-    outputNerFindings,
+    passed: verdict === 'pass', verdict, leakedValueCount, leakedBytesCount,
+    residualPatternCount: inspection.residualPatternCount, residualSuspiciousCount: ambiguousOutputTokenCount,
+    residualPixelFindings, ambiguousOutputTokenCount, outputNerFindings,
     ...(unverifiedPixelPages.length > 0 ? { unverifiedPixelPages } : {}),
     ...(ambiguousOcrPages.length > 0 ? { ambiguousOcrPages } : {}),
     ...(opts.inspectedPixelPages !== undefined ? { inspectedPixelPages: opts.inspectedPixelPages } : {}),
-    pixelVerificationRun,
-    pixelReburnCount,
-    barStraddleClean,
-    metadataClean: inspection.metadataClean,
-    structuralClean: inspection.structuralClean,
-    protectedTokensInput: frozenValueTokens.length,
-    protectedTokensPreserved,
-    protectedTokensExpected,
-    visualBarsVerified,
-    issues,
+    pixelVerificationRun, pixelReburnCount, barStraddleClean,
+    metadataClean: inspection.metadataClean, structuralClean: inspection.structuralClean,
+    protectedTokensInput: frozenValueTokens.length, protectedTokensPreserved, protectedTokensExpected,
+    ...(unresolvedSignCount > 0 ? { unresolvedSignCount } : {}),
+    ...(amountSignMismatches > 0 ? { amountSignMismatches } : {}),
+    visualBarsVerified, issues,
   };
 }

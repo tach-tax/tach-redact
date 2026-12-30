@@ -34,17 +34,18 @@ npm install -g @tach-tax/redact @napi-rs/canvas onnxruntime-node
 tach-redact setup
 tach-redact setup --check
 
-# 3. Redact a PDF (deterministic + 2D spatial + OCR; --no-ner produces review -> pass --accept-review for exit 0)
-tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf --no-ner --accept-review
+# 3. Redact a PDF locally (deterministic + 2D spatial + NER + OCR verification; writes output only when verified)
+tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf
 
 # Or run directly via npx
-npx -p @napi-rs/canvas -p onnxruntime-node -p @tach-tax/redact tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf --no-ner --accept-review
+npx -p @napi-rs/canvas -p onnxruntime-node -p @tach-tax/redact tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf
 
 # Redact a folder of tax PDFs (defaults to privacy-safe names: redacted-1.pdf, redacted-2.pdf, ...)
-tach-redact ~/taxes-raw/ --out ~/taxes-redacted/ --text-out ~/taxes-text/ --no-ner --accept-review
+tach-redact ~/taxes-raw/ --out ~/taxes-redacted/ --text-out ~/taxes-text/
 
 # Emit a JSON summary (neutral file IDs like file-1, counts, normalized boxes, assurance; zero raw PII)
-tach-redact ./1099B.pdf --out ./1099B.redacted.pdf --report-json --no-ner --accept-review
+tach-redact ./1099B.pdf --out ./1099B.redacted.pdf --report-json
+# Note: --no-ner marks privacyUncertain: true and ALWAYS withholds output files even with --accept-review.
 ```
 
 ### Prepare figures locally
@@ -172,7 +173,7 @@ if (result.report.assurance.level !== 'blocked') {
 console.log(result.report.assurance.level, result.report.countsByCategory);
 
 // Or invoke the CLI runner programmatically:
-const exitCode = await runCli(['sample-w2.pdf', '--out', 'out.pdf', '--no-ner', '--accept-review']);
+const exitCode = await runCli(['sample-w2.pdf', '--out', 'out.pdf']);
 ```
 
 ### Runtime-Neutral Core Example

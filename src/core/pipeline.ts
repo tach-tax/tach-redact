@@ -206,7 +206,10 @@ export async function redactPdf(
   const redactEin = options.redactEin ?? false;
   const ocrMode = options.ocrMode ?? 'auto';
   const enableNer = options.enableNer ?? true;
-  const checkInk = options.checkInk ?? true;
+  // Compulsory ink checking: deleted from public RedactOptions; even an untyped runtime override
+  // `{ checkInk: false }` can never disable burn ink checking or mint PrivacyClear (kills P1-06).
+  const runtimeCheckInk = (options as { readonly checkInk?: unknown }).checkInk;
+  const checkInkPassed = runtimeCheckInk !== false;
   const shouldVerifyPixels = options.verifyOutputPixels ?? true;
 
   const engine = adapters.ocrEngine ?? (adapters.ocr && asOcrEngine(adapters.ocr));
@@ -333,7 +336,7 @@ export async function redactPdf(
       allProtected,
       adapters.pdf,
       adapters.canvas,
-      checkInk,
+      true,
       obligations.frozenValueKeys,
     );
     postEncodeBarsVerified = burned.visualBarsVerified;
@@ -378,7 +381,7 @@ export async function redactPdf(
   if (!burned) throw new Error('Missing burn result.');
 
   // Pure output-only document witness (zero detector/input/burner inputs).
-  const docInspection = await inspectOutputDocument(burned.pdfBytes, redactEin, adapters.pdf);
+  const docInspection = await inspectOutputDocument(burned.pdfBytes, redactEin, adapters.pdf, pages.length);
   const burnedKeys = collectBurnedTokenKeys(pages, finalSpans, burned.visuallyOccludedProtectedTokens);
   // Reconcile ledger & preservation strictly against IMMUTABLE frozen obligations + actual final output survival.
   const ledger = reconcileLedger(obligations, burnedKeys, docInspection.outPages);
@@ -397,6 +400,8 @@ export async function redactPdf(
     ambiguousOcrPages,
     ...(inspectedPixelPages !== undefined ? { inspectedPixelPages } : {}),
     visuallyOccludedProtectedTokens: burned.visuallyOccludedProtectedTokens,
+    inputAmountReads: obligations.amountReads,
+    burnedTokenKeys: burnedKeys,
   });
 
   const counts = emptyCountsByCategory();
@@ -452,6 +457,6 @@ export async function redactPdf(
     imageDecodeErrorPages: mergedDecodeErrorPages,
     documentInspectFailed,
     hasXfa,
-    checkInk,
+    checkInk: checkInkPassed,
   });
 }

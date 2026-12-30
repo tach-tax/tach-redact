@@ -9,6 +9,11 @@ import {
   type RasterBBox,
 } from './geometry.ts';
 import {
+  buildSignZoneLumaContext,
+  extractPageAmountReads,
+  type SignZoneLumaContext,
+} from './displayedAmount.ts';
+import {
   INK_LUMA_THRESHOLD,
   INK_SCAN_DPI,
   INK_SCAN_MAX_DIM_PX,
@@ -16,6 +21,7 @@ import {
   findUnexplainedGlyphClusters,
   hasZeroLumaContrast,
   mergeOcrRegions,
+  sampleInkRatioFromLuma,
 } from './inkMap.ts';
 import { orchestrateRegionOcr } from './ocrOrchestrate.ts';
 import { asOcrEngine } from './tesseractEngine.ts';
@@ -293,6 +299,8 @@ export async function enrichPagesWithOcr(
     let handwritingRegions: readonly RasterBBox[] = [];
 
     let lumaUnavailable = false;
+    let scanSignZoneCtx: SignZoneLumaContext | undefined;
+    let explainedWidgetTokens: readonly PageToken[] = [];
     if (pdfBytes.byteLength > 0) {
       const scanRendered = await pdfAdapter.renderPageToSurface(
         pdfBytes,
@@ -311,6 +319,7 @@ export async function enrichPagesWithOcr(
       if (luma !== undefined) {
         const sX = scanRendered.scaleX ?? scanRendered.scale;
         const sY = scanRendered.scaleY ?? scanRendered.scale;
+        scanSignZoneCtx = buildSignZoneLumaContext(luma, sX, sY, page.width, page.height, 0);
         // Establish true zero-contrast invisibility (e.g. white-on-white text) BEFORE preservation
         // obligations are frozen. Faint visible gray text (e.g. gray 0.94/0.97) has non-zero contrast.
         let changedZeroContrast = false;
@@ -336,15 +345,33 @@ export async function enrichPagesWithOcr(
         if (changedZeroContrast) {
           page = { ...page, tokens: checkedTokens };
         }
-        // When ocrMode === 'never', allow non-empty filled AcroForm widget tokens to explain their own box
-        // (matching existing explicit --ocr never fillable form workflows), while empty-value widgets
-        // and all other unexplained ink stay unexplained!
-        const explainedBoxes: BBox[] =
-          ocrMode === 'never'
-            ? [...trustedTextTokens.map(bboxFromToken), ...annotTokens.map(bboxFromToken)]
-            : trustedTextTokens.map(bboxFromToken);
-
-        const ink = findUnexplainedGlyphClusters(luma, page.width, page.height, explainedBoxes, sX, sY);
+        // Explaining ink from filled AcroForm widget tokens under --ocr never returns mandatory
+        // widget obligations in the SAME call so filled financial fields never silently report 0/0!
+        const trustedBoxes = trustedTextTokens.map(bboxFromToken);
+        const textOnlyInk = findUnexplainedGlyphClusters(luma, page.width, page.height, trustedBoxes, sX, sY);
+        let ink = textOnlyInk;
+        if (ocrMode === 'never' && annotTokens.length > 0) {
+          const activeWidgets = annotTokens.filter((at) => {
+            const ab = bboxFromToken(at);
+            const area = Math.max(1, ab.w * ab.h);
+            const coveredByNative = trustedBoxes.some((tb) => bboxOverlapArea(ab, tb) / area >= 0.5);
+            if (coveredByNative) return false;
+            const overlapsUnexplained = textOnlyInk.unexplainedClusters.some((uc) => bboxIntersects(ab, uc, 4));
+            if (overlapsUnexplained) return true;
+            return sampleInkRatioFromLuma(luma, ab.x * sX, ab.y * sY, Math.max(2, ab.w * sX), Math.max(2, ab.h * sY)) >= 0.002;
+          });
+          if (activeWidgets.length > 0) {
+            explainedWidgetTokens = activeWidgets;
+            ink = findUnexplainedGlyphClusters(
+              luma,
+              page.width,
+              page.height,
+              [...trustedBoxes, ...activeWidgets.map(bboxFromToken)],
+              sX,
+              sY,
+            );
+          }
+        }
         inkGlyphClusters = ink.glyphClusters;
         explainedByText = ink.explainedByText;
         unexplainedClusterBoxes = ink.unexplainedClusters;
@@ -442,7 +469,14 @@ export async function enrichPagesWithOcr(
         ...(handwritingRegions.length > 0 ? { unreadHandwritingRegions: handwritingRegions.length } : {}),
       };
       const uprightBarcodes0 = barcodeBoxes.map((bb) => rotateBBoxToUpright(bb, page.width, page.height, 0));
-      enriched.push({ ...page, ...(uprightBarcodes0.length > 0 ? { barcodeBoxes: uprightBarcodes0 } : {}), coverage });
+      const nextPage0: PageData = {
+        ...page,
+        ...(uprightBarcodes0.length > 0 ? { barcodeBoxes: uprightBarcodes0 } : {}),
+        ...(explainedWidgetTokens.length > 0 ? { explainedWidgetTokens } : {}),
+        coverage,
+      };
+      const amountReads0 = scanSignZoneCtx !== undefined ? extractPageAmountReads(nextPage0, scanSignZoneCtx) : undefined;
+      enriched.push({ ...nextPage0, ...(amountReads0 !== undefined ? { amountReads: amountReads0 } : {}) });
       continue;
     }
 
@@ -462,13 +496,16 @@ export async function enrichPagesWithOcr(
         ...(handwritingRegions.length > 0 ? { unreadHandwritingRegions: handwritingRegions.length } : {}),
       };
       const uprightBarcodes0 = barcodeBoxes.map((bb) => rotateBBoxToUpright(bb, page.width, page.height, 0));
-      enriched.push({
+      const nextPageNoEng: PageData = {
         ...page,
         isImageOnly: trustedTextTokens.length < 2,
         ocrUsed: false,
         ...(uprightBarcodes0.length > 0 ? { barcodeBoxes: uprightBarcodes0 } : {}),
+        ...(explainedWidgetTokens.length > 0 ? { explainedWidgetTokens } : {}),
         coverage,
-      });
+      };
+      const amountReadsNoEng = scanSignZoneCtx !== undefined ? extractPageAmountReads(nextPageNoEng, scanSignZoneCtx) : undefined;
+      enriched.push({ ...nextPageNoEng, ...(amountReadsNoEng !== undefined ? { amountReads: amountReadsNoEng } : {}) });
       continue;
     }
 
@@ -498,8 +535,12 @@ export async function enrichPagesWithOcr(
       page.tokens.length === 0 && page.hasOpaqueAnnotations !== true && page.hasVectorOutlinedText !== true;
 
     const { width, height } = rendered.surface;
+    const ocrRenderScaleX = rendered.scaleX ?? rendered.scale;
+    const ocrRenderScaleY = rendered.scaleY ?? rendered.scale;
+    let ocrRenderLuma: LumaImage | undefined;
     let recognizePage: () => Promise<OcrResult>;
     try {
+      ocrRenderLuma = rendered.surface.readLuma?.();
       // Reuse the 300 DPI OCR render surface AND run a complementary 288 DPI pass on raster/scanned
       // pages so compact PDF417 symbols (0.40-0.55 pt modules or lightly skewed scans) are caught
       // without 288<->300 DPI resampling phase aliasing.
@@ -607,7 +648,7 @@ export async function enrichPagesWithOcr(
 
         ocrPages.push(page.pageIndex);
         const toUpright0 = (b: RasterBBox) => rotateBBoxToUpright(b, rendered.pageWidth, rendered.pageHeight, 0);
-        enriched.push({
+        const nextPageA: PageData = {
           ...page,
           width: rendered.pageWidth,
           height: rendered.pageHeight,
@@ -620,7 +661,12 @@ export async function enrichPagesWithOcr(
           ...(barcodeBoxes.length > 0 ? { barcodeBoxes: barcodeBoxes.map(toUpright0) } : {}),
           ...(ocrMeanConf !== null ? { ocrMeanConfidence: ocrMeanConf } : {}),
           coverage,
-        });
+        };
+        const regionSignCtx = ocrRenderLuma !== undefined
+          ? buildSignZoneLumaContext(ocrRenderLuma, ocrRenderScaleX, ocrRenderScaleY, rendered.pageWidth, rendered.pageHeight, 0)
+          : scanSignZoneCtx;
+        const amountReadsA = regionSignCtx !== undefined ? extractPageAmountReads(nextPageA, regionSignCtx) : undefined;
+        enriched.push({ ...nextPageA, ...(amountReadsA !== undefined ? { amountReads: amountReadsA } : {}) });
         continue;
       }
 
@@ -930,7 +976,7 @@ export async function enrichPagesWithOcr(
     };
 
     ocrPages.push(page.pageIndex);
-    enriched.push({
+    const nextPageB: PageData = {
       ...page,
       width: uprightPageW,
       height: uprightPageH,
@@ -943,7 +989,12 @@ export async function enrichPagesWithOcr(
       ...(filteredBarcodes.length > 0 ? { barcodeBoxes: filteredBarcodes } : {}),
       ocrMeanConfidence: converted.meanConf,
       coverage,
-    });
+    };
+    const fullSignCtx = ocrRenderLuma !== undefined
+      ? buildSignZoneLumaContext(ocrRenderLuma, ocrRenderScaleX, ocrRenderScaleY, rendered.pageWidth, rendered.pageHeight, rotDeg)
+      : scanSignZoneCtx;
+    const amountReadsB = fullSignCtx !== undefined ? extractPageAmountReads(nextPageB, fullSignCtx) : undefined;
+    enriched.push({ ...nextPageB, ...(amountReadsB !== undefined ? { amountReads: amountReadsB } : {}) });
   }
 
   return { pages: enriched, ocrPages, imageOnlyUnscannedPages, warnings };

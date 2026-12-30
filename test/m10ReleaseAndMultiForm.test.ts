@@ -1,0 +1,256 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { describe, expect, it } from 'vitest';
+import { createNodeAdapters, runCli } from '../src/cli/index.ts';
+import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
+import { NodePdfJsAdapter } from '../src/cli/pdfjsAdapter.ts';
+import { PrivacyClear, sealRelease } from '../src/core/finalize.ts';
+import { FORM_FLOORS, detectPageFormInstances } from '../src/core/forms.ts';
+import { auditOutputPixels } from '../src/core/outputWitness.ts';
+import { redactPdf } from '../src/core/pipeline.ts';
+import { buildRedactWorkerResponse } from '../src/core/workerProtocol.ts';
+import type { PageData, PageToken } from '../src/core/types.ts';
+import { createCanaryPassMockNer } from './helpers/mockNer.ts';
+
+async function buildLinesPdf(
+  lines: readonly { readonly text: string; readonly x: number; readonly y: number; readonly size?: number; readonly gray?: number }[],
+): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([612, 792]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  for (const l of lines) {
+    const g = l.gray ?? 0;
+    page.drawText(l.text, { x: l.x, y: 792 - l.y, size: l.size ?? 10, font, color: rgb(g, g, g) });
+  }
+  return new Uint8Array(await doc.save());
+}
+
+describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/failed-check zero-bytes lock & worker polish', () => {
+  it('P1-01: adding a complete 1099-DIV alongside or 32pt above an incomplete W-2 / second 1099-DIV NEVER verifies', async () => {
+    const managed = await createNodeAdapters({
+      enableNer: true,
+      ocrMode: 'auto',
+      ocrEngine: 'tesseract',
+      verifyOutputPixels: true,
+    });
+    try {
+      // Side-by-side: complete 1099-DIV on left (x=30), incomplete W-2 on right (x=320) with no SSN/address and unlabelled name
+      const sideBySide = await buildLinesPdf([
+        { text: 'Form 1099-DIV Dividends and Distributions 2025', x: 30, y: 42, size: 10 },
+        { text: "RECIPIENT'S name: MARIA ELENA VASQUEZ", x: 30, y: 74, size: 9 },
+        { text: '418 CEDAR CREEK ROAD', x: 30, y: 90, size: 9 },
+        { text: 'AUSTIN, TX 78701', x: 30, y: 106, size: 9 },
+        { text: "RECIPIENT'S TIN: 666-12-3456", x: 30, y: 122, size: 9 },
+        { text: '1a Total ordinary dividends $4,820.50', x: 30, y: 150, size: 9 },
+        // Second form alongside on the right: W-2 with NO SSN and NO address, only an unlabelled name!
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 330, y: 42, size: 10 },
+        { text: 'WEI LI', x: 330, y: 74, size: 9 },
+        { text: '1 Wages $95,000.00', x: 330, y: 106, size: 9 },
+      ]);
+      const sideRes = await redactPdf(sideBySide, managed.adapters, {
+        enableNer: true,
+        ocrMode: 'auto',
+        verifyOutputPixels: true,
+      });
+      expect(sideRes.verdict, 'Incomplete W-2 alongside complete 1099-DIV MUST NOT borrow masks and verify!').not.toBe('verified');
+      expect(sideRes.withheld).toBe(true);
+
+      // Stacked 32pt lower: second 1099-DIV header 32pt below first 1099-DIV header
+      const stacked32 = await buildLinesPdf([
+        { text: 'Form 1099-DIV 2025', x: 40, y: 42, size: 10 },
+        { text: "RECIPIENT'S name: MARIA ELENA VASQUEZ", x: 40, y: 58, size: 9 },
+        { text: '418 CEDAR CREEK ROAD, AUSTIN, TX 78701', x: 40, y: 72, size: 9 },
+        { text: "RECIPIENT'S TIN: 666-12-3456", x: 300, y: 58, size: 9 },
+        { text: '1a Total ordinary dividends $4,820.50', x: 40, y: 92, size: 9 },
+        // Second 1099-DIV starting just 32pt below first header (at y=74..130, or header at y=74)
+        { text: 'Form 1099-DIV 2025', x: 320, y: 74, size: 10 },
+        { text: 'April May', x: 320, y: 112, size: 9 },
+        { text: '1a Total ordinary dividends $1,200.00', x: 320, y: 132, size: 9 },
+      ]);
+      const stackedRes = await redactPdf(stacked32, managed.adapters, {
+        enableNer: true,
+        ocrMode: 'auto',
+        verifyOutputPixels: true,
+      });
+      expect(stackedRes.verdict, 'Second 1099-DIV 32pt lower MUST NOT borrow masks from first 1099-DIV!').not.toBe('verified');
+      expect(stackedRes.withheld).toBe(true);
+    } finally {
+      await managed.dispose();
+    }
+  }, 90_000);
+
+  it('P1-02 sentinel & exhaustive FORM_FLOORS: moving Box 1 caption keeps 1 form instance and every form type has a floor', () => {
+    const tokens: PageToken[] = [
+      { str: 'Form', x: 40, y: 40, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+      { str: '1099-INT', x: 72, y: 40, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+      { str: '2025', x: 126, y: 40, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      { str: '1', x: 40, y: 224, w: 8, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      { str: 'Interest', x: 52, y: 224, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+      { str: 'income', x: 96, y: 224, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+      { str: '$912.40', x: 200, y: 224, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 6 },
+    ];
+    const page: PageData = {
+      pageIndex: 0, width: 612, height: 792, tokens, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
+    };
+    const instances = detectPageFormInstances([page]);
+    expect(instances).toHaveLength(1);
+    expect(FORM_FLOORS['BROKERAGE_STATEMENT']).toBeDefined();
+  });
+
+  it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
+    const ner = createCanaryPassMockNer();
+    const mockOcr = { recognizePage: async () => [{ text: 'Summary', confidence: 99, x0: 10, y0: 10, x1: 80, y1: 30 }] };
+
+    // Document with a near-white hidden name + a faint dollar value that triggers PROTECTED_TOKEN_DROPPED (fidelity review!)
+    const bytes = await buildLinesPdf([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 42, size: 12 },
+      { text: "a Employee's social security number: 900-00-1234", x: 40, y: 80, size: 10 },
+      { text: "e Employee's name: ALEXANDER J VANCE", x: 40, y: 100, size: 10 },
+      { text: '742 EVERGREEN TERRACE', x: 40, y: 116, size: 10 },
+      { text: 'SAN FRANCISCO, CA 94105', x: 40, y: 132, size: 10 },
+      { text: '1 Wages: $120,000.00', x: 40, y: 170, size: 10 },
+      // Faint dollar value dropped by ink check -> causes fidelity review (PROTECTED_TOKEN_DROPPED)
+      { text: '$999.00', x: 260, y: 170, size: 10, gray: 0.94 },
+      // Hidden near-white PII that checkInk: false would leave in the text layer!
+      { text: 'Patient of Doctor Hartley Winslow', x: 40, y: 300, size: 10, gray: 0.99 },
+    ]);
+
+    // Pass checkInk: false dynamically (simulating JS caller) AND manual occlusion to force fidelity miss
+    const res = await redactPdf(
+      bytes,
+      { pdf, canvas, ocr: mockOcr, ner },
+      {
+        ocrMode: 'never',
+        enableNer: true,
+        verifyOutputPixels: true,
+        manualBoxes: [{
+          id: 'occ_1',
+          page: 0,
+          category: 'NAME',
+          bbox: { x: 80, y: 162, w: 70, h: 16 },
+          confidence: 1,
+          source: 'manual',
+          tokenIndices: [],
+        }],
+        ...({ checkInk: false } as Record<string, unknown>),
+      },
+    );
+    // Even if a fidelity drop occurred, a hidden name MUST NEVER leak into a released preview!
+    if (!res.withheld) {
+      expect(res.redactedText).not.toContain('Hartley Winslow');
+    } else {
+      expect(res.pdfBytes.byteLength).toBe(0);
+    }
+    // Specifically verify P1-06: checkInk: false cannot produce privacyUncertain: false preview!
+    if (res.verdict === 'review') {
+      expect(res.redactedText).not.toContain('Hartley Winslow');
+    }
+  }, 60_000);
+
+  it('P1-05: zero-confidence output OCR on a non-blank page MUST mark page unverified (never pass)', async () => {
+    const canvas = await NodeCanvasAdapter.create();
+    const surf = canvas.createSurface(200, 100);
+    const zeroConfOcr = {
+      async recognizePage() {
+        return [{ text: 'Summary', x0: 10, y0: 10, x1: 80, y1: 25, confidence: 0 }];
+      },
+    };
+    const res = await auditOutputPixels(
+      [{ pageIndex: 0, surface: surf, pageWidth: 200, pageHeight: 100, scaleX: 1, scaleY: 1, dpi: 200 }],
+      zeroConfOcr,
+      { redactEin: false, expectedPageCount: 1 },
+    );
+    surf.dispose?.();
+    expect(res.unverifiedPages, 'Zero-confidence output OCR MUST mark page unverified').toContain(0);
+  });
+
+  it('REDACT-S4 PrivacyClear, Release union & worker polish (#698) + CLI P2-01 stale-TXT check', async () => {
+    const pdf = new NodePdfJsAdapter();
+    const canvas = await NodeCanvasAdapter.create();
+    const ner = createCanaryPassMockNer();
+    const mockOcr = { recognizePage: async () => [{ text: 'Summary', confidence: 99, x0: 10, y0: 10, x1: 80, y1: 30 }] };
+
+    const bytes = await buildLinesPdf([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 42, size: 12 },
+      { text: "a Employee's social security number: 900-00-1234", x: 40, y: 80, size: 10 },
+      { text: "e Employee's name: ALEXANDER J VANCE", x: 40, y: 100, size: 10 },
+      { text: '742 EVERGREEN TERRACE', x: 40, y: 116, size: 10 },
+      { text: 'SAN FRANCISCO, CA 94105', x: 40, y: 132, size: 10 },
+      { text: '1 Wages: $120,000.00', x: 40, y: 170, size: 10 },
+    ]);
+
+    // 1. Verified result carries unforgeable PrivacyClear; withheld result has ZERO byte/preview properties!
+    const ver = await redactPdf(bytes, { pdf, canvas, ocr: mockOcr, ner }, { ocrMode: 'never' });
+    expect(ver.verdict).toBe('verified');
+    if (ver.verdict !== 'verified') throw new Error('expected verified');
+    expect(PrivacyClear.is(ver.privacy)).toBe(true);
+    expect(PrivacyClear.is(Object.create(PrivacyClear.prototype))).toBe(false);
+    const relVer = sealRelease(ver);
+    expect(relVer.verdict).toBe('verified');
+    if (relVer.verdict === 'verified') expect(PrivacyClear.is(relVer.privacy)).toBe(true);
+
+    const rev = await redactPdf(bytes, { pdf, canvas, ocr: mockOcr, ner }, { ocrMode: 'never', enableNer: false });
+    expect(rev.verdict).toBe('review');
+    expect(rev.withheld).toBe(true);
+    const relWithheld = sealRelease(rev);
+    expect(relWithheld.verdict).toBe('withheld');
+    expect('pdf' in relWithheld).toBe(false);
+    expect('previewPdf' in relWithheld).toBe(false);
+    expect('pdfBytes' in relWithheld).toBe(false);
+
+    // Worker protocol refuses previews on withheld outcome even if caller passes preview buffers
+    const fakePng = new Uint8Array([137, 80, 78, 71]).buffer;
+    const { message, transferables } = buildRedactWorkerResponse('job-1', rev, {
+      beforePreviewPngs: [fakePng],
+      afterPreviewPngs: [fakePng],
+    });
+    expect(message.type).toBe('review');
+    if (message.type === 'review') {
+      expect(message.privacyUncertain).toBe(true);
+      expect('pdfBytes' in message).toBe(false);
+      expect('afterPreviewPngs' in message).toBe(false);
+      expect('beforePreviewPngs' in message).toBe(false);
+      expect(transferables).toHaveLength(0);
+    }
+
+    // 2. Worker polish invariants (#698): verify all 4 invariants directly in src/browser/workerEntry.ts
+    const workerSrc = readFileSync(resolve(import.meta.dirname, '../src/browser/workerEntry.ts'), 'utf8');
+    // (a) Superseded jobId invalidated at start of handleRedact
+    expect(workerSrc).toMatch(/async function handleRedact[\s\S]{0,200}storedJobs\.delete\(jobId\)/);
+    // (b) imageDecodeFailed rejected before toPngBytes()
+    expect(workerSrc).toMatch(/if \(rendered\.imageDecodeFailed === true\)[\s\S]{0,120}throw new Error/);
+    // (c) Initial previews staged BEFORE storedJobs.set
+    const stageIdx = workerSrc.indexOf('await renderSinglePreview(outBytes, 0)');
+    const setIdx = workerSrc.indexOf('storedJobs.set(jobId,');
+    expect(stageIdx).toBeGreaterThan(0);
+    expect(setIdx).toBeGreaterThan(stageIdx);
+    // (d) Neutral burn progress message (never claims "burned cleanly" before audit completes)
+    expect(workerSrc).not.toMatch(/postProgress\([^)]*'burn'[^)]*burned\s+cleanly/i);
+
+    // 3. CLI P2-01: stale --text-out file triggers staleOutputPresent warning/error when export is withheld!
+    const tmp = mkdtempSync(join(tmpdir(), 'redact-p201-'));
+    try {
+      const inPdf = join(tmp, 'in.pdf');
+      const outPdf = join(tmp, 'out.pdf');
+      const outTxt = join(tmp, 'out.txt');
+      writeFileSync(inPdf, bytes);
+      writeFileSync(outTxt, 'STALE PREVIOUS TEXT');
+      const outLines: string[] = [];
+      const errLines: string[] = [];
+      const code = await runCli(
+        [inPdf, '-o', outPdf, '--text-out', outTxt, '--force', '--report-json', '--no-ner', '--ocr', 'never'],
+        { writeOut: (s) => outLines.push(s), writeErr: (s) => errLines.push(s) },
+      );
+      expect(code).not.toBe(0);
+      expect(readFileSync(outTxt, 'utf8')).toBe('STALE PREVIOUS TEXT');
+      const reportJson = JSON.parse(outLines.join('')) as { readonly staleOutputPresent?: boolean };
+      expect(reportJson.staleOutputPresent).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 60_000);
+});

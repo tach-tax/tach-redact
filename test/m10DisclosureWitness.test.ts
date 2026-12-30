@@ -1,0 +1,312 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { describe, expect, it } from 'vitest';
+import { createNodeAdapters, NodePdfJsAdapter } from '../src/cli/index.ts';
+import { decide, type KeepProof, type Signal } from '../src/core/disclosurePolicy.ts';
+import { splitBurnedNameParts } from '../src/core/ledger.ts';
+import { redactPdf } from '../src/core/pipeline.ts';
+import { prepareAuditedDocument } from '../src/core/prepare.ts';
+import { createSyntheticW2Pdf } from './helpers/syntheticPdfs.ts';
+
+async function buildLinesPdf(
+  lines: readonly { readonly text: string; readonly x: number; readonly y: number; readonly size?: number }[],
+): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([612, 792]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  for (const l of lines) {
+    page.drawText(l.text, { x: l.x, y: 792 - l.y, size: l.size ?? 10, font, color: rgb(0, 0, 0) });
+  }
+  return new Uint8Array(await doc.save());
+}
+
+async function buildW2WithEmployeeAndExtra(
+  employeeName: string,
+  extraLines: readonly { readonly text: string; readonly x: number; readonly y: number }[],
+): Promise<Uint8Array> {
+  return buildLinesPdf([
+    { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 42, size: 12 },
+    { text: "a Employee's social security number", x: 40, y: 80, size: 8 },
+    { text: '900-00-1234', x: 40, y: 96, size: 11 },
+    { text: '1 Wages, tips, other comp.', x: 260, y: 80, size: 8 },
+    { text: '$185,400.00', x: 260, y: 96, size: 11 },
+    { text: 'b Employer identification number (EIN)', x: 40, y: 130, size: 8 },
+    { text: '12-3456789', x: 40, y: 146, size: 11 },
+    { text: "c Employer's name, address, and ZIP code", x: 40, y: 180, size: 8 },
+    { text: 'ACME CLOUD SYSTEMS INC', x: 40, y: 196, size: 10 },
+    { text: '100 MARKET STREET', x: 40, y: 210, size: 10 },
+    { text: 'SAN FRANCISCO, CA 94105', x: 40, y: 224, size: 10 },
+    { text: "e Employee's first name and initial", x: 40, y: 265, size: 8 },
+    { text: employeeName, x: 40, y: 282, size: 11 },
+    { text: '742 EVERGREEN TERRACE', x: 40, y: 298, size: 10 },
+    { text: 'SAN FRANCISCO, CA 94105', x: 40, y: 314, size: 10 },
+    ...extraLines,
+  ]);
+}
+
+async function buildForm1098WithBox8(propertyAddress: string): Promise<Uint8Array> {
+  return buildLinesPdf([
+    { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 42, size: 12 },
+    { text: "LENDER'S name", x: 40, y: 80, size: 8 },
+    { text: 'First Horizon Mortgage Corp', x: 40, y: 96, size: 10 },
+    { text: "LENDER'S TIN", x: 300, y: 80, size: 8 },
+    { text: '04-3523567', x: 300, y: 96, size: 10 },
+    { text: "BORROWER'S name", x: 40, y: 136, size: 8 },
+    { text: 'MARIA ELENA VASQUEZ', x: 40, y: 152, size: 11 },
+    { text: '418 CEDAR CREEK ROAD', x: 40, y: 168, size: 10 },
+    { text: 'AUSTIN, TX 78701', x: 40, y: 184, size: 10 },
+    { text: "BORROWER'S TIN", x: 300, y: 136, size: 8 },
+    { text: '666-12-3456', x: 300, y: 152, size: 11 },
+    { text: '1 Mortgage interest received', x: 40, y: 224, size: 8 },
+    { text: '$18,450.00', x: 40, y: 240, size: 10 },
+    { text: '8 Address of property securing mortgage', x: 40, y: 278, size: 8 },
+    { text: propertyAddress, x: 40, y: 294, size: 10 },
+  ]);
+}
+
+describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape matrix, burned-name split & independent witness', () => {
+  it('AST boundary: outputWitness.ts and outputAudit.ts MUST NOT import tokenClass.ts or input classifier decision functions', () => {
+    const coreDir = resolve(import.meta.dirname, '../src/core');
+    for (const file of ['outputWitness.ts', 'outputAudit.ts', 'pdfStructure.ts']) {
+      const src = readFileSync(resolve(coreDir, file), 'utf8');
+      expect(src, `${file} must NOT import tokenClass.ts`).not.toMatch(/from\s+['"]\.\/tokenClass(?:\.ts|\.js)?['"]/);
+      expect(src, `${file} must NOT import classifyPageTokens`).not.toMatch(/\bclassifyPageTokens\b/);
+      expect(src, `${file} must NOT import disclosurePolicy.ts`).not.toMatch(/from\s+['"]\.\/disclosurePolicy(?:\.ts|\.js)?['"]/);
+    }
+  });
+
+  it('F1: zero street addresses survive in verified output across all 10 Form 1098 Box 8 streets + full property address', async () => {
+    const managed = await createNodeAdapters({
+      enableNer: true,
+      ocrMode: 'auto',
+      ocrEngine: 'tesseract',
+      verifyOutputPixels: true,
+    });
+    const pdf = new NodePdfJsAdapter();
+    try {
+      const addresses = [
+        '2100 N Lamar Blvd',
+        '1200 Broadway',
+        '100 Federal Street',
+        '20 State Street',
+        '5 Elm Ct',
+        '908 W 6th St',
+        '77 Oak Hollow Drive',
+        '3307 Maple Avenue',
+        '1455 Pine Ridge Road',
+        '62 Harbor View Lane',
+        '2100 N Lamar Blvd, Austin, TX 78705, USA',
+      ];
+      for (const addr of addresses) {
+        const bytes = await buildForm1098WithBox8(addr);
+        const res = await redactPdf(bytes, managed.adapters, {
+          enableNer: true,
+          ocrMode: 'auto',
+          verifyOutputPixels: true,
+        });
+        if (res.verdict === 'verified') {
+          const outPages = await pdf.extractPages(res.pdf);
+          const outText = outPages.map((p) => p.tokens.map((t) => t.str).join(' ')).join('\n');
+          const houseNum = addr.split(' ')[0]!;
+          expect(
+            outText.includes(addr) || res.auditedText.includes(addr) || res.auditedText.includes(`${houseNum} `),
+            `Form 1098 Box 8 street "${addr}" leaked in verified output! auditedText=${res.auditedText}`,
+          ).toBe(false);
+        }
+      }
+    } finally {
+      await managed.dispose();
+    }
+  }, 120_000);
+
+  it('F2 & F7: burned-name splits (space/hyphen/apostrophe) and role/salutation names NEVER survive verified or fidelity-preview output', async () => {
+    const managed = await createNodeAdapters({
+      enableNer: true,
+      ocrMode: 'auto',
+      ocrEngine: 'tesseract',
+      verifyOutputPixels: true,
+    });
+    try {
+      const cases: readonly { readonly employee: string; readonly extra: string; readonly canary: string }[] = [
+        { employee: 'GRANT MILLER', extra: 'Dear Grant', canary: 'Grant' },
+        { employee: 'MAY CHEN', extra: 'Dear May', canary: 'May' },
+        { employee: 'PAGE TURNER', extra: 'Dear Page', canary: 'Page' },
+        { employee: 'BO CHEN', extra: 'Dear Bo', canary: 'Bo' },
+        { employee: 'Maria Garcia-Lopez', extra: 'Attn: Garcia', canary: 'Garcia' },
+        { employee: 'Anna Kim-Lee', extra: 'Dear Ms. Kim', canary: 'Kim' },
+        { employee: "Sean O'Connor", extra: 'Attn: Connor', canary: 'Connor' },
+        { employee: 'DAVID LEE', extra: 'Spouse: Grant Page', canary: 'Grant' },
+        { employee: 'DAVID LEE', extra: 'Preparer: Grant Page', canary: 'Page' },
+        { employee: 'DAVID LEE', extra: 'Spouse: Mei', canary: 'Mei' },
+        { employee: 'DAVID LEE', extra: 'Beneficiary: Jordan', canary: 'Jordan' },
+      ];
+
+      for (const tc of cases) {
+        const bytes = await buildW2WithEmployeeAndExtra(tc.employee, [{ text: tc.extra, x: 40, y: 420 }]);
+        const res = await redactPdf(bytes, managed.adapters, {
+          enableNer: true,
+          ocrMode: 'auto',
+          verifyOutputPixels: true,
+        });
+        if (res.verdict === 'verified') {
+          expect(
+            res.auditedText.includes(tc.canary),
+            `Canary "${tc.canary}" from "${tc.extra}" (employee="${tc.employee}") leaked in verified output!`,
+          ).toBe(false);
+        } else if (res.verdict === 'review' && !res.privacyUncertain) {
+          // F7: Fidelity-only preview MUST NEVER release a leaked surname/name!
+          expect(
+            res.redactedText.includes(tc.canary),
+            `Canary "${tc.canary}" from "${tc.extra}" leaked in fidelity-only preview!`,
+          ).toBe(false);
+        }
+      }
+    } finally {
+      await managed.dispose();
+    }
+  }, 120_000);
+
+  it('F3: label x exempt-shape cross-matrix — non-employer ID labels ALWAYS override EIN and decimal shapes', async () => {
+    const managed = await createNodeAdapters({
+      enableNer: true,
+      ocrMode: 'auto',
+      ocrEngine: 'tesseract',
+      verifyOutputPixels: true,
+    });
+    try {
+      const baseW2 = await createSyntheticW2Pdf();
+      const idLabels = [
+        'Employee ID',
+        'Participant ID',
+        'Claim number',
+        'Case number',
+        'Student ID',
+        'Taxpayer ID',
+        'Reference no.',
+      ];
+      const shapes = ['12-3456781', '8421.9034'];
+
+      for (const label of idLabels) {
+        for (const val of shapes) {
+          const doc = await PDFDocument.load(baseW2);
+          const font = await doc.embedFont(StandardFonts.Helvetica);
+          doc.getPage(0).drawText(`${label} ${val}`, { x: 40, y: 260, size: 10, font, color: rgb(0, 0, 0) });
+          const bytes = new Uint8Array(await doc.save());
+          const res = await redactPdf(bytes, managed.adapters, {
+            enableNer: true,
+            ocrMode: 'auto',
+            verifyOutputPixels: true,
+          });
+          if (res.verdict === 'verified') {
+            expect(
+              res.auditedText.includes(val),
+              `Labelled ID "${label} ${val}" leaked in verified output!`,
+            ).toBe(false);
+          }
+        }
+      }
+    } finally {
+      await managed.dispose();
+    }
+  }, 120_000);
+
+  it('REDACT-S1 monotonicity & burned-name split: word lists NEVER mint KeepProof; space/hyphen/apostrophe splits keep every part', () => {
+    // 1. Word-list monotonicity: decide() accepts ONLY typed KeepProof variants; with empty proofs, EVERY personal signal redacts!
+    const signalsToTest: readonly Signal[] = [
+      { kind: 'label', role: 'id', reason: 'employee_id_label' },
+      { kind: 'label', role: 'person', reason: 'spouse_label' },
+      { kind: 'label', role: 'address', reason: 'box8_property_address' },
+      { kind: 'streetRun', reason: 'street_run' },
+      { kind: 'model', category: 'NAME', p: 0.96 },
+      { kind: 'model', category: 'STREET_ADDRESS', p: 0.85 },
+      { kind: 'burnedNamePart', spanId: 'n1' },
+      { kind: 'shape', category: 'SSN', reason: 'ssn_shape' },
+    ];
+    for (const sig of signalsToTest) {
+      const dec = decide([sig], [], { redactEin: false });
+      expect(dec.kind, `Signal ${JSON.stringify(sig)} without proof MUST decide identifier`).toBe('identifier');
+    }
+    // Even with an employerIdLabel proof, an explicit non-employer ID label STILL overrides EIN!
+    const overrideDec = decide(
+      [{ kind: 'label', role: 'id', reason: 'employee_id' }, { kind: 'shape', category: 'EIN', reason: 'ein_shape' }],
+      [{ kind: 'employerIdLabel', label: 'Employer identification number' } satisfies KeepProof],
+      { redactEin: false },
+    );
+    expect(overrideDec.kind).toBe('identifier');
+
+    // A burnedNamePart signal overrides EVERY KeepProof!
+    const burnedOverride = decide(
+      [{ kind: 'burnedNamePart', spanId: 'sp1' }],
+      [{ kind: 'templateText', form: 'W-2', phrase: 'Page', at: { x: 0, y: 0, w: 20, h: 10 } }],
+      { redactEin: false },
+    );
+    expect(burnedOverride.kind).toBe('identifier');
+
+    // Zero signals + zero proofs -> unresolved (NEVER silently kept!).
+    expect(decide([], [], { redactEin: false }).kind).toBe('unresolved');
+
+    // 2. Burned-name splitting on space, hyphen, and apostrophe preserves tax-vocab surnames ("Grant", "Page", "May", "Bond").
+    expect(splitBurnedNameParts("Sean O'Connor")).toEqual(expect.arrayContaining(['sean', "o'connor", 'connor']));
+    expect(splitBurnedNameParts('Maria Garcia-Lopez')).toEqual(expect.arrayContaining(['maria', 'garcia-lopez', 'garcia', 'lopez']));
+    expect(splitBurnedNameParts('Grant Page')).toEqual(expect.arrayContaining(['grant', 'page']));
+    expect(splitBurnedNameParts('April May')).toEqual(expect.arrayContaining(['april', 'may']));
+  });
+
+  it('F6 positive control: official IRS 1099-DIV Copy B phrasing + (Rev. January 2024) verifies cleanly with NO blanket hold', async () => {
+    const managed = await createNodeAdapters({
+      enableNer: true,
+      ocrMode: 'auto',
+      ocrEngine: 'tesseract',
+      verifyOutputPixels: true,
+    });
+    try {
+      const copyB = await buildLinesPdf([
+        { text: 'Form 1099-DIV (Rev. January 2024)', x: 40, y: 42, size: 11 },
+        { text: 'For calendar year', x: 430, y: 38, size: 8 },
+        { text: '2025', x: 430, y: 52, size: 12 },
+        { text: 'Dividends and Distributions Copy B For Recipient', x: 40, y: 60, size: 9 },
+        { text: "PAYER'S name, street address, city or town, state or province, country, ZIP", x: 40, y: 84, size: 7 },
+        { text: 'VANGUARD MARKETING CORPORATION', x: 40, y: 98, size: 9 },
+        { text: '100 VANGUARD BLVD', x: 40, y: 110, size: 9 },
+        { text: 'MALVERN, PA 19355', x: 40, y: 122, size: 9 },
+        { text: "PAYER'S TIN", x: 320, y: 84, size: 7 },
+        { text: '23-1945930', x: 320, y: 98, size: 10 },
+        { text: "RECIPIENT'S TIN", x: 320, y: 120, size: 7 },
+        { text: '666-12-3456', x: 320, y: 134, size: 10 },
+        { text: "RECIPIENT'S name", x: 40, y: 152, size: 7 },
+        { text: 'MARIA ELENA VASQUEZ', x: 40, y: 166, size: 10 },
+        { text: '418 CEDAR CREEK ROAD', x: 40, y: 180, size: 10 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 194, size: 10 },
+        { text: '1a Total ordinary dividends', x: 40, y: 230, size: 8 },
+        { text: '$4,820.50', x: 40, y: 244, size: 10 },
+        { text: '1b Qualified dividends', x: 220, y: 230, size: 8 },
+        { text: '$3,910.00', x: 220, y: 244, size: 10 },
+        { text: '2b Unrecap. Sec. 1250 gain', x: 40, y: 274, size: 8 },
+        { text: '$0.00', x: 40, y: 288, size: 10 },
+        { text: '2c Section 1202 gain', x: 220, y: 274, size: 8 },
+        { text: '$0.00', x: 220, y: 288, size: 10 },
+        { text: '2d Collectibles (28%) gain', x: 40, y: 318, size: 8 },
+        { text: '$0.00', x: 40, y: 332, size: 10 },
+        { text: '2e Section 897 ordinary dividends', x: 220, y: 318, size: 8 },
+        { text: '$0.00', x: 220, y: 332, size: 10 },
+        { text: '5 Section 199A dividends', x: 40, y: 362, size: 8 },
+        { text: '$210.00', x: 40, y: 376, size: 10 },
+        { text: 'www.irs.gov/Form1099DIV', x: 40, y: 420, size: 8 },
+      ]);
+      const res = await redactPdf(copyB, managed.adapters, {
+        enableNer: true,
+        ocrMode: 'auto',
+        verifyOutputPixels: true,
+      });
+      expect(res.verdict, `Official Copy B MUST NOT blanket-hold: ${JSON.stringify(res.report.assurance)}`).toBe('verified');
+      if (res.verdict !== 'verified') throw new Error('expected verified');
+      const prep = await prepareAuditedDocument(res.audited, 'copy-b-1099div');
+      expect(prep.taxYear).toBe('2025');
+      expect(prep.fields.find((f) => f.box === '1a')?.value).toBe('$4,820.50');
+      expect(prep.fields.find((f) => f.box === '1b')?.value).toBe('$3,910.00');
+    } finally {
+      await managed.dispose();
+    }
+  }, 60_000);
+});

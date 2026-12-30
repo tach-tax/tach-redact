@@ -45,7 +45,7 @@ async function prepareBatch(args: ParsedCliArgs, io: CliIo): Promise<number> {
       try {
         result = await redactPdf(readFileSync(path), managed.adapters, {
           enableNer: args.enableNer, ocrMode: args.ocrMode, redactEin: args.redactEin,
-          checkInk: true, verifyOutputPixels: args.verifyOutputPixels,
+          verifyOutputPixels: args.verifyOutputPixels,
         });
       } catch (err) {
         if (err instanceof PaddleAssetError) throw err;

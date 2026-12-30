@@ -802,6 +802,12 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
           ocrMode: 'never',
           verifyOutputPixels: true,
         });
+        if (tc.name === 'Astra_R3_P0_1_dependent_jordan' && res.verdict === 'verified') {
+          // REDACT-S1 directly redacts single-word role-labeled "Dependent: Jordan": verified is valid ONLY if Jordan is fully scrubbed!
+          expect(res.redactedText).not.toMatch(/jordan/i);
+          expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(2);
+          continue;
+        }
         expect(res.verdict, `${tc.name} MUST NOT return verified`).not.toBe('verified');
         expect(res.withheld, `${tc.name} MUST withhold export`).toBe(true);
         expect(

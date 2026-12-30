@@ -143,6 +143,8 @@ describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)',
       'ocr.ts',
       'pageZones',
       'visualRules',
+      'tokenClass',
+      'disclosurePolicy',
     ];
 
     // Full transitive RUNTIME import closure (BFS) from each witness entrypoint.

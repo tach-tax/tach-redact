@@ -135,6 +135,7 @@ export class BrowserPdfJsAdapter implements PdfExtractorAdapter {
     readonly scaleY?: number;
     readonly pageWidth: number;
     readonly pageHeight: number;
+    readonly imageDecodeFailed?: boolean;
   }> {
     const dataCopy = new Uint8Array(pdfBytes);
     const loadingTask = pdfjs.getDocument({

@@ -28,7 +28,6 @@ export interface NodeRedactOptions {
   readonly enableNer?: boolean;
   readonly modelDir?: string;
   readonly ocrDataPath?: string;
-  readonly checkInk?: boolean;
   readonly verifyOutputPixels?: boolean;
 }
 
@@ -124,7 +123,6 @@ export async function redactPdfBufferNode(
       redactEin: options.redactEin ?? false,
       ocrMode,
       enableNer,
-      checkInk: options.checkInk ?? true,
       verifyOutputPixels,
     });
   } finally {
@@ -192,7 +190,6 @@ export async function redactPdfFile(
       redactEin: options.redactEin ?? false,
       ocrMode: options.ocrMode ?? 'auto',
       enableNer: options.enableNer ?? true,
-      checkInk: options.checkInk ?? true,
       verifyOutputPixels: options.verifyOutputPixels ?? true,
     });
   } else {

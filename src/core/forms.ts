@@ -9,61 +9,65 @@ import type {
 } from './types.ts';
 
 /**
- * Form type detection, repeated-form instance partitioning, and identifier minimums.
- * Over-counting form instances can only cause `review`, never false `verified`.
+ * Form type detection, per-instance 2D partitioning, and strict 1-to-1 identifier floor accounting.
+ * Each physical form instance owns exactly one FormType and satisfies its floor exclusively from
+ * its own assigned masks (zero cross-form mask borrowing).
  */
 
+export type FormType =
+  | 'W-2' | '1099-B' | '1099-DIV' | '1099-INT' | '1099-NEC' | '1099-MISC'
+  | '1099-R' | '1099-SA' | '1099-G' | '1099-K' | '1099-DA'
+  | '1098' | '1098-T' | '1098-E' | '1095-A' | 'K-1'
+  | 'RSU supplement' | '1040' | 'BROKERAGE_STATEMENT';
+
 export interface FormIdentifierFloor {
-  readonly formType: string;
+  readonly formType: FormType;
   readonly requireTin: boolean;
   readonly requireName: boolean;
   readonly requireStreetAddress: boolean;
 }
 
-export const FORM_FLOORS: Readonly<Record<string, FormIdentifierFloor>> = {
-  'W-2': { formType: 'W-2', requireTin: true, requireName: true, requireStreetAddress: true },
-  '1099-B': { formType: '1099-B', requireTin: true, requireName: true, requireStreetAddress: true },
-  '1099-DIV': { formType: '1099-DIV', requireTin: true, requireName: true, requireStreetAddress: true },
-  '1099-INT': { formType: '1099-INT', requireTin: true, requireName: true, requireStreetAddress: true },
-  '1099-NEC': { formType: '1099-NEC', requireTin: true, requireName: true, requireStreetAddress: true },
-  '1099-MISC': { formType: '1099-MISC', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1099-R': { formType: '1099-R', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1099-SA': { formType: '1099-SA', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1099-G': { formType: '1099-G', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1099-K': { formType: '1099-K', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1099-DA': { formType: '1099-DA', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1098': { formType: '1098', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1098-T': { formType: '1098-T', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1098-E': { formType: '1098-E', requireTin: true, requireName: true, requireStreetAddress: false },
-  '1095-A': { formType: '1095-A', requireTin: true, requireName: true, requireStreetAddress: false },
-  'K-1': { formType: 'K-1', requireTin: true, requireName: true, requireStreetAddress: false },
-  'RSU supplement': { formType: 'RSU supplement', requireTin: true, requireName: true, requireStreetAddress: true },
-  '1040': { formType: '1040', requireTin: true, requireName: true, requireStreetAddress: true },
+const floorSpec = (formType: FormType, requireStreetAddress: boolean): FormIdentifierFloor => ({
+  formType, requireTin: true, requireName: true, requireStreetAddress,
+});
+
+export const FORM_FLOORS: Readonly<Record<FormType, FormIdentifierFloor>> = {
+  'W-2': floorSpec('W-2', true), '1099-B': floorSpec('1099-B', true), '1099-DIV': floorSpec('1099-DIV', true),
+  '1099-INT': floorSpec('1099-INT', true), '1099-NEC': floorSpec('1099-NEC', true), '1099-MISC': floorSpec('1099-MISC', false),
+  '1099-R': floorSpec('1099-R', false), '1099-SA': floorSpec('1099-SA', false), '1099-G': floorSpec('1099-G', false),
+  '1099-K': floorSpec('1099-K', false), '1099-DA': floorSpec('1099-DA', false), '1098': floorSpec('1098', true),
+  '1098-T': floorSpec('1098-T', false), '1098-E': floorSpec('1098-E', false), '1095-A': floorSpec('1095-A', false),
+  'K-1': floorSpec('K-1', false), 'RSU supplement': floorSpec('RSU supplement', true), '1040': floorSpec('1040', true),
+  'BROKERAGE_STATEMENT': floorSpec('BROKERAGE_STATEMENT', false),
 };
 
-const FORM_SIGNATURES: readonly { readonly label: string; readonly re: RegExp }[] = [
-  {
-    label: 'W-2',
-    re: /\bform\s+w[-.\s]?2\b|\bw[-.]?2\b|wage\s+and\s+tax\s+statement|wage\s+and\s+tax\b[\s\S]{0,120}\bstatement/i,
-  },
-  { label: '1099-B', re: /\b1099-?b\b|proceeds\s+from\s+broker\s+and\s+barter/i },
-  { label: '1099-DIV', re: /\b1099-?div\b|dividends\s+and\s+distributions/i },
-  { label: '1099-INT', re: /\b1099-?int\b|interest\s+income/i },
-  { label: '1099-NEC', re: /\b1099-?nec\b|nonemployee\s+compensation/i },
-  { label: '1099-MISC', re: /\b1099-?misc\b|miscellaneous\s+information/i },
-  { label: '1099-R', re: /\b1099-?r\b|distributions\s+from\s+pensions/i },
-  { label: '1099-SA', re: /\b1099-?sa\b|distributions\s+from\s+an\s+hsa/i },
-  { label: '1099-G', re: /\b1099-?g\b|certain\s+government\s+payments/i },
-  { label: '1099-K', re: /\b1099-?k\b|payment\s+card\s+and\s+third\s+party/i },
-  { label: '1099-DA', re: /\b1099-?da\b|digital\s+asset\s+proceeds/i },
-  { label: '1098-T', re: /\b1098-?t\b|tuition\s+statement/i },
-  { label: '1098-E', re: /\b1098-?e\b|student\s+loan\s+interest/i },
-  { label: '1098', re: /\bform\s+1098\b|mortgage\s+interest\s+statement/i },
-  { label: '1095-A', re: /\b1095-?a\b|health\s+insurance\s+marketplace\s+statement/i },
-  { label: 'K-1', re: /\bschedule\s+k-?1\b/i },
-  { label: 'RSU supplement', re: /\b(?:rsu|restricted stock unit)\s+(?:tax\s+)?(?:supplement|statement)\b/i },
-  { label: '1040', re: /\bform\s+1040\b|u\.?s\.?\s+individual\s+income\s+tax\s+return/i },
-  { label: 'BROKERAGE_STATEMENT', re: /\b(?:consolidated|composite)\s+(?:tax\s+)?statement\b|\bbrokerage\s+statement\b/i },
+interface FormSignature {
+  readonly label: FormType;
+  readonly re: RegExp;
+  readonly explicitCodeRe: RegExp;
+  readonly boxCaptionRe?: RegExp;
+}
+
+const FORM_SIGNATURES: readonly FormSignature[] = [
+  { label: 'W-2', re: /\bform\s+w[-.\s]?2\b|\bw[-.]?2\b|wage\s+and\s+tax\s+statement|wage\s+and\s+tax\b[\s\S]{0,120}\bstatement/i, explicitCodeRe: /\b(?:form\s+)?w[-.\s]?2\b/i },
+  { label: '1099-B', re: /\b1099-?b\b|proceeds\s+from\s+broker\s+and\s+barter/i, explicitCodeRe: /\b1099-?b\b/i },
+  { label: '1099-DIV', re: /\b1099-?div\b|dividends\s+and\s+distributions/i, explicitCodeRe: /\b1099-?div\b/i },
+  { label: '1099-INT', re: /\b1099-?int\b|interest\s+income/i, explicitCodeRe: /\b1099-?int\b/i, boxCaptionRe: /^\s*(?:box\s+)?1[a-z]?[.:]?\s+interest\s+income\b/i },
+  { label: '1099-NEC', re: /\b1099-?nec\b|nonemployee\s+compensation/i, explicitCodeRe: /\b1099-?nec\b/i, boxCaptionRe: /^\s*(?:box\s+)?1[a-z]?[.:]?\s+non[- ]?employee\s+compensation\b/i },
+  { label: '1099-MISC', re: /\b1099-?misc\b|miscellaneous\s+information/i, explicitCodeRe: /\b1099-?misc\b/i },
+  { label: '1099-R', re: /\b1099-?r\b|distributions\s+from\s+pensions/i, explicitCodeRe: /\b1099-?r\b/i },
+  { label: '1099-SA', re: /\b1099-?sa\b|distributions\s+from\s+an\s+hsa/i, explicitCodeRe: /\b1099-?sa\b/i },
+  { label: '1099-G', re: /\b1099-?g\b|certain\s+government\s+payments/i, explicitCodeRe: /\b1099-?g\b/i },
+  { label: '1099-K', re: /\b1099-?k\b|payment\s+card\s+and\s+third\s+party/i, explicitCodeRe: /\b1099-?k\b/i },
+  { label: '1099-DA', re: /\b1099-?da\b|digital\s+asset\s+proceeds/i, explicitCodeRe: /\b1099-?da\b/i },
+  { label: '1098-T', re: /\b1098-?t\b|tuition\s+statement/i, explicitCodeRe: /\b1098-?t\b/i },
+  { label: '1098-E', re: /\b1098-?e\b|student\s+loan\s+interest/i, explicitCodeRe: /\b1098-?e\b/i },
+  { label: '1098', re: /\bform\s+1098\b|mortgage\s+interest\s+statement/i, explicitCodeRe: /\bform\s+1098\b/i },
+  { label: '1095-A', re: /\b1095-?a\b|health\s+insurance\s+marketplace\s+statement/i, explicitCodeRe: /\b1095-?a\b/i },
+  { label: 'K-1', re: /\bschedule\s+k-?1\b/i, explicitCodeRe: /\bschedule\s+k-?1\b/i },
+  { label: 'RSU supplement', re: /\b(?:rsu|restricted stock unit)\s+(?:tax\s+)?(?:supplement|statement)\b/i, explicitCodeRe: /\brsu\b/i },
+  { label: '1040', re: /\bform\s+1040\b|u\.?s\.?\s+individual\s+income\s+tax\s+return/i, explicitCodeRe: /\bform\s+1040\b/i },
+  { label: 'BROKERAGE_STATEMENT', re: /\b(?:consolidated|composite)\s+(?:tax\s+)?statement\b|\bbrokerage\s+statement\b/i, explicitCodeRe: /\bbrokerage\s+statement\b/i },
 ];
 
 const EXPLICIT_CONTINUATION_RE =
@@ -71,8 +75,12 @@ const EXPLICIT_CONTINUATION_RE =
 const FULL_FORM_START_HEADER_RE =
   /\b(?:wage\s+and\s+tax\s+statement|employee(?:'s|s)?\s+social\s+security\s+number|recipient(?:'s|s)?\s+tin|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
 
-export function detectFormTypesForPage(page: PageData): string[] {
-  const found = new Set<string>();
+function isKnownFormType(label: string): label is FormType {
+  return Object.prototype.hasOwnProperty.call(FORM_FLOORS, label);
+}
+
+export function detectFormTypesForPage(page: PageData): FormType[] {
+  const found = new Set<FormType>();
   const pageText = page.tokens.map((t) => t.str).join(' ');
   for (const sig of FORM_SIGNATURES) {
     if (sig.re.test(pageText)) found.add(sig.label);
@@ -80,8 +88,8 @@ export function detectFormTypesForPage(page: PageData): string[] {
   return [...found];
 }
 
-export function detectFormTypes(pages: readonly PageData[]): string[] {
-  const found = new Set<string>();
+export function detectFormTypes(pages: readonly PageData[]): FormType[] {
+  const found = new Set<FormType>();
   for (const page of pages) {
     for (const label of detectFormTypesForPage(page)) found.add(label);
   }
@@ -188,37 +196,44 @@ function detect1040ExpectedPersonRows(
   return { rows, isJoint };
 }
 
-/**
- * Detects horizontal side-by-side form copies on a single line (e.g. landscape 3-up W-2s)
- * by finding repeated occurrences of a form header signature separated horizontally across the line.
- */
-function findHorizontalHeaderCopies(line: TextLine, re: RegExp): number[] {
-  const globalRe = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
-  const xs: number[] = [];
+interface HeaderOccurrence {
+  readonly label: FormType;
+  readonly x: number;
+  readonly y: number;
+  readonly explicitCode: boolean;
+}
+
+function findHeaderOccurrencesOnLine(line: TextLine, sig: FormSignature): HeaderOccurrence[] {
+  const globalRe = new RegExp(sig.re.source, sig.re.flags.includes('g') ? sig.re.flags : `${sig.re.flags}g`);
+  const hits: HeaderOccurrence[] = [];
   for (const m of line.text.matchAll(globalRe)) {
     const start = m.index ?? 0;
     const tokIdx = line.tokenCharRanges.findIndex((r) => r.end > start);
     if (tokIdx < 0) continue;
     const x = line.tokens[tokIdx]!.x;
-    if (xs.every((prev) => Math.abs(x - prev) >= 140)) {
-      xs.push(x);
+    const matchedStr = m[0];
+    const explicitCode = sig.explicitCodeRe.test(matchedStr);
+    // Keep distinct horizontal occurrences separated by >= 120pt; upgrade explicitCode if same column.
+    const existing = hits.find((h) => Math.abs(h.x - x) < 120);
+    if (existing === undefined) {
+      hits.push({ label: sig.label, x, y: line.y, explicitCode });
+    } else if (explicitCode && !existing.explicitCode) {
+      hits[hits.indexOf(existing)] = { ...existing, explicitCode: true };
     }
   }
-  return xs.sort((a, b) => a - b);
+  return hits;
 }
 
 export function detectPageFormInstances(pages: readonly PageData[]): PageFormInstance[] {
   const instances: PageFormInstance[] = [];
-  let prevForms = new Set<string>();
+  let prevForms = new Set<FormType>();
 
   for (const page of pages) {
     const lines = groupTokensIntoLines(page.tokens);
     const pageText = page.tokens.map((t) => t.str).join(' ');
-
-    const headerHits: { readonly label: string; readonly y: number; readonly copyXs: readonly number[] }[] = [];
-    const lastYByLabel = new Map<string, number>();
     const has1040OnPage = FORM_SIGNATURES.some((s) => s.label === '1040' && s.re.test(pageText));
 
+    const rawHits: HeaderOccurrence[] = [];
     for (let li = 0; li < lines.length; li += 1) {
       const line = lines[li]!;
       for (const sig of FORM_SIGNATURES) {
@@ -230,88 +245,118 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
         ) {
           continue;
         }
-        const prevY = lastYByLabel.get(sig.label);
-        if (prevY !== undefined) {
-          if (Math.abs(line.y - prevY) < 72) continue;
-          const trailingBodyLines = lines.slice(li + 1).filter(
-            (nl) =>
-              nl.text.trim().length > 0 &&
-              !/^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act)/i.test(
-                nl.text,
-              ),
-          );
-          if (trailingBodyLines.length === 0) continue;
+        // P1-02 sentinel: a numbered box caption ("1 Interest income", "1 Nonemployee compensation")
+        // is NOT a second form header when that form already has a title header on the page.
+        if (sig.boxCaptionRe !== undefined && sig.boxCaptionRe.test(line.text) && rawHits.some((h) => h.label === sig.label)) {
+          continue;
         }
-        lastYByLabel.set(sig.label, line.y);
-        const copyXs = findHorizontalHeaderCopies(line, sig.re);
-        headerHits.push({ label: sig.label, y: line.y, copyXs });
+
+        const occs = findHeaderOccurrencesOnLine(line, sig);
+        for (const occ of occs) {
+          // Check same-column duplicate (e.g., two-line title "Form W-2" + "Wage and Tax Statement" within 45pt)
+          const priorSameCol = rawHits.find(
+            (h) => h.label === occ.label && Math.abs(h.x - occ.x) < 120,
+          );
+          if (priorSameCol !== undefined) {
+            const dy = Math.abs(occ.y - priorSameCol.y);
+            // Subtitle line of the same form header (not an explicit repeated form code) within 45pt -> deduplicate.
+            if (dy < 16 || (!occ.explicitCode && dy < 48)) continue;
+            // Footer/copy boilerplate with no trailing body lines -> ignore.
+            const trailingBodyLines = lines.slice(li + 1).filter(
+              (nl) =>
+                nl.text.trim().length > 0 &&
+                !/^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act)/i.test(
+                  nl.text,
+                ),
+            );
+            if (trailingBodyLines.length === 0) continue;
+          }
+          rawHits.push(occ);
+        }
       }
     }
 
+    // Drop BROKERAGE_STATEMENT banner hit when a specific 1099/W-2 form shares the exact same header slot
+    // (e.g. "Charles Schwab - Consolidated Form 1099-B (2025)").
+    const hits = rawHits.filter((h) => {
+      if (h.label !== 'BROKERAGE_STATEMENT') return true;
+      return !rawHits.some(
+        (other) => other.label !== 'BROKERAGE_STATEMENT' && Math.abs(other.y - h.y) <= 24 && Math.abs(other.x - h.x) < 160,
+      );
+    });
+
     for (const label of detectFormTypesForPage(page)) {
-      if (!lastYByLabel.has(label)) {
+      if (label === 'BROKERAGE_STATEMENT' && hits.some((h) => h.label !== 'BROKERAGE_STATEMENT')) continue;
+      if (!hits.some((h) => h.label === label)) {
         if (label === 'W-2' && has1040OnPage && /\bform\(s\)\s*w-?2\b/i.test(pageText) && !/\bwage\s+and\s+tax\s+statement\b/i.test(pageText)) {
           continue;
         }
-        lastYByLabel.set(label, 0);
-        headerHits.push({ label, y: 0, copyXs: [0] });
-      }
-    }
-    headerHits.sort((a, b) => a.y - b.y);
-
-    const regions: { labels: string[]; yStart: number; copyXs: number[] }[] = [];
-    for (const hit of headerHits) {
-      const last = regions[regions.length - 1];
-      if (last !== undefined && Math.abs(hit.y - last.yStart) < 55) {
-        if (!last.labels.includes(hit.label)) last.labels.push(hit.label);
-        if (hit.copyXs.length > last.copyXs.length) last.copyXs = [...hit.copyXs];
-      } else {
-        regions.push({ labels: [hit.label], yStart: hit.y, copyXs: [...hit.copyXs] });
+        hits.push({ label, x: 0, y: 0, explicitCode: true });
       }
     }
 
-    if (regions.length === 0) {
+    if (hits.length === 0) {
       instances.push({ pageIndex: page.pageIndex, formTypes: [] });
       continue;
     }
 
-    const pageFormTypes = headerHits.map((h) => h.label);
+    // Partition page into 2D per-instance regions:
+    // Group hits into vertical bands ONLY when they sit at distinct horizontal columns (dx >= 120pt)
+    // and roughly similar top Y (within 55pt), OR separate vertical bands when stacked in the same column!
+    hits.sort((a, b) => a.y - b.y || a.x - b.x);
+    const bands: { yMin: number; hits: HeaderOccurrence[] }[] = [];
+    for (const hit of hits) {
+      const lastBand = bands[bands.length - 1];
+      const fitsInLastBandHorizontally =
+        lastBand !== undefined &&
+        Math.abs(hit.y - lastBand.yMin) < 55 &&
+        lastBand.hits.every((eh) => Math.abs(eh.x - hit.x) >= 120);
+      if (fitsInLastBandHorizontally) {
+        lastBand.hits.push(hit);
+      } else {
+        bands.push({ yMin: hit.y, hits: [hit] });
+      }
+    }
+
+    const pageFormTypes = [...new Set(hits.map((h) => h.label))];
     const sharesPrevForm = pageFormTypes.length > 0 && pageFormTypes.every((f) => prevForms.has(f));
     const isContinuationPage =
       page.pageIndex > 0 &&
-      regions.length === 1 &&
+      hits.length === 1 &&
       sharesPrevForm &&
       EXPLICIT_CONTINUATION_RE.test(pageText) &&
       !FULL_FORM_START_HEADER_RE.test(pageText);
 
-    for (let ri = 0; ri < regions.length; ri += 1) {
-      const reg = regions[ri]!;
-      const nextReg = regions[ri + 1];
-      const yMin = ri === 0 ? 0 : Math.max(0, reg.yStart - 10);
-      const yMax = nextReg !== undefined ? Math.max(yMin + 10, nextReg.yStart - 6) : page.height;
-      const regLines = lines.filter((l) => l.y + l.h >= yMin && l.y <= yMax);
-      const has1040 = reg.labels.includes('1040');
-      const f1040Meta = has1040 ? detect1040ExpectedPersonRows(regLines) : undefined;
-      const minTins = f1040Meta?.isJoint ? 2 : undefined;
+    for (let bi = 0; bi < bands.length; bi += 1) {
+      const band = bands[bi]!;
+      const nextBand = bands[bi + 1];
+      const yMin = bi === 0 ? 0 : Math.max(0, band.yMin - 8);
+      const yMax = nextBand !== undefined ? Math.max(yMin + 10, nextBand.yMin - 6) : page.height;
+      band.hits.sort((a, b) => a.x - b.x);
 
-      if (reg.copyXs.length > 1) {
-        for (let ci = 0; ci < reg.copyXs.length; ci += 1) {
-          const xMin = ci === 0 ? 0 : Math.max(0, reg.copyXs[ci]! - 12);
-          const xMax = ci + 1 < reg.copyXs.length ? Math.max(xMin + 10, reg.copyXs[ci + 1]! - 12) : page.width;
-          instances.push({
-            pageIndex: page.pageIndex,
-            formTypes: reg.labels,
-            ...(regions.length > 1 ? { yMin, yMax } : {}),
-            xMin,
-            xMax,
-            ...(isContinuationPage ? { isContinuation: true } : {}),
-          });
-        }
-      } else {
+      for (let ci = 0; ci < band.hits.length; ci += 1) {
+        const hit = band.hits[ci]!;
+        const nextHit = band.hits[ci + 1];
+        const hasCols = band.hits.length > 1;
+        const xMin = !hasCols ? undefined : ci === 0 ? 0 : Math.max(0, hit.x - 12);
+        const xMax = !hasCols ? undefined : nextHit !== undefined ? Math.max((xMin ?? 0) + 10, nextHit.x - 12) : page.width;
+        const instYMin = bands.length > 1 ? yMin : undefined;
+        const instYMax = bands.length > 1 ? yMax : undefined;
+
+        const regLines = lines.filter((l) => {
+          const yOk = instYMin === undefined || instYMax === undefined ? true : l.y + l.h >= instYMin && l.y <= instYMax;
+          const xOk = xMin === undefined || xMax === undefined ? true : l.xEnd >= xMin && l.x <= xMax;
+          return yOk && xOk;
+        });
+        const f1040Meta = hit.label === '1040' ? detect1040ExpectedPersonRows(regLines) : undefined;
+        const minTins = f1040Meta?.isJoint ? 2 : undefined;
+
+        // Every PageFormInstance owns EXACTLY ONE FormType (never pooled across multiple forms!).
         instances.push({
           pageIndex: page.pageIndex,
-          formTypes: reg.labels,
-          ...(regions.length > 1 ? { yMin, yMax } : {}),
+          formTypes: [hit.label],
+          ...(instYMin !== undefined && instYMax !== undefined ? { yMin: instYMin, yMax: instYMax } : {}),
+          ...(xMin !== undefined && xMax !== undefined ? { xMin, xMax } : {}),
           ...(isContinuationPage ? { isContinuation: true } : {}),
           ...(minTins !== undefined ? { minTins } : {}),
           ...(f1040Meta !== undefined && f1040Meta.rows.length > 0 ? { expectedPersonRows: f1040Meta.rows } : {}),
@@ -325,8 +370,8 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
 }
 
 /**
- * Evaluates form-level identifier minimums and returns coordinate-free `FormFloorMiss` entries
- * for `computeAssurance` (so `assurance.ts` never touches bounding boxes or geometry!).
+ * Evaluates per-instance form identifier minimums with STRICT 1-to-1 mask ownership:
+ * each redaction box on a page counts toward AT MOST ONE form instance (kills P1-01).
  */
 export function evaluateFormMinimums(
   formsByPage: readonly PageFormInstance[] | undefined,
@@ -337,79 +382,94 @@ export function evaluateFormMinimums(
   const misses: FormFloorMiss[] = [];
 
   if (formsByPage !== undefined && formsByPage.length > 0 && boxes !== undefined) {
+    const instancesByPage = new Map<number, PageFormInstance[]>();
+    for (const inst of formsByPage) {
+      if (inst.isContinuation === true || inst.formTypes.length === 0) continue;
+      const list = instancesByPage.get(inst.pageIndex);
+      if (list !== undefined) list.push(inst); else instancesByPage.set(inst.pageIndex, [inst]);
+    }
     const boxesByPage = new Map<number, PublicRedactionBox[]>();
     for (const box of boxes) {
       const list = boxesByPage.get(box.page);
-      if (list !== undefined) list.push(box);
-      else boxesByPage.set(box.page, [box]);
+      if (list !== undefined) list.push(box); else boxesByPage.set(box.page, [box]);
     }
-
-    for (const inst of formsByPage) {
-      if (inst.isContinuation === true) continue;
-      const allPageBoxes = boxesByPage.get(inst.pageIndex) ?? [];
-      const regionBoxes = allPageBoxes.filter((b) => {
-        const yOk =
-          inst.yMin === undefined || inst.yMax === undefined
-            ? true
-            : b.bbox.y + b.bbox.h >= inst.yMin && b.bbox.y <= inst.yMax;
-        const xOk =
-          inst.xMin === undefined || inst.xMax === undefined
-            ? true
-            : b.bbox.x + b.bbox.w * 0.5 >= inst.xMin && b.bbox.x + b.bbox.w * 0.5 <= inst.xMax;
-        return yOk && xOk;
-      });
-
-      let tin = 0;
-      let name = 0;
-      let addr = 0;
-      for (const box of regionBoxes) {
-        if (box.category === 'SSN' || box.category === 'ITIN') tin += 1;
-        else if (box.category === 'NAME') name += 1;
-        else if (box.category === 'STREET_ADDRESS' && box.source !== 'pattern') addr += 1;
+    for (const [pageIndex, pageInstances] of instancesByPage) {
+      const ownedBoxesByInst = new Map<PageFormInstance, PublicRedactionBox[]>();
+      for (const inst of pageInstances) ownedBoxesByInst.set(inst, []);
+      for (const box of boxesByPage.get(pageIndex) ?? []) {
+        const cx = box.bbox.x + box.bbox.w * 0.5;
+        const cy = box.bbox.y + box.bbox.h * 0.5;
+        let bestInst: PageFormInstance | undefined;
+        let bestDist = Infinity;
+        for (const inst of pageInstances) {
+          if (inst.yMin !== undefined && inst.yMax !== undefined && (cy < inst.yMin || cy > inst.yMax)) continue;
+          if (inst.xMin !== undefined && inst.xMax !== undefined && (cx < inst.xMin || cx > inst.xMax)) continue;
+          const icx = inst.xMin !== undefined && inst.xMax !== undefined ? (inst.xMin + inst.xMax) * 0.5 : cx;
+          const icy = inst.yMin !== undefined && inst.yMax !== undefined ? (inst.yMin + inst.yMax) * 0.5 : cy;
+          const dist = Math.abs(cx - icx) + Math.abs(cy - icy);
+          if (dist < bestDist) { bestDist = dist; bestInst = inst; }
+        }
+        if (bestInst !== undefined) ownedBoxesByInst.get(bestInst)!.push(box);
       }
 
-      for (const formType of inst.formTypes) {
-        const floor = FORM_FLOORS[formType];
-        if (floor === undefined) continue;
-        const missing: string[] = [];
-        const minTins = formType === '1040' && inst.minTins !== undefined ? inst.minTins : 1;
-        const depRows =
-          formType === '1040' && inst.expectedPersonRows !== undefined
-            ? inst.expectedPersonRows.filter((r) => r.role === 'dependent')
-            : [];
-        const boxCenterInRow = (b: PublicRedactionBox, row: { readonly yMin: number; readonly yMax: number }): boolean => {
-          const cy = b.bbox.y + b.bbox.h * 0.5;
-          return cy >= row.yMin && cy <= row.yMax;
-        };
-        const effectiveTin =
-          depRows.length > 0
-            ? regionBoxes.filter(
-                (b) =>
-                  (b.category === 'SSN' || b.category === 'ITIN') &&
-                  !depRows.some((dr) => boxCenterInRow(b, dr)),
-              ).length
-            : tin;
-
-        if (floor.requireTin && effectiveTin < minTins) {
-          missing.push(minTins > 1 ? `SSN/ITIN (expected >= ${minTins})` : 'SSN/ITIN');
+      for (const inst of pageInstances) {
+        const regionBoxes = ownedBoxesByInst.get(inst) ?? [];
+        let tin = 0;
+        let name = 0;
+        let addr = 0;
+        for (const box of regionBoxes) {
+          if (box.category === 'SSN' || box.category === 'ITIN') tin += 1;
+          else if (box.category === 'NAME') name += 1;
+          else if (box.category === 'STREET_ADDRESS' && box.source !== 'pattern') addr += 1;
         }
-        if (floor.requireName && name < 1) missing.push('NAME');
-        if (floor.requireStreetAddress && addr < 1) missing.push('STREET_ADDRESS');
 
-        if (formType === '1040' && inst.expectedPersonRows !== undefined) {
-          for (const row of inst.expectedPersonRows) {
-            const rowBoxes = regionBoxes.filter((b) => boxCenterInRow(b, row));
-            if (row.requireName !== false && !rowBoxes.some((b) => b.category === 'NAME')) {
-              missing.push(`${row.role} NAME`);
-            }
-            if (row.requireTin && !rowBoxes.some((b) => b.category === 'SSN' || b.category === 'ITIN')) {
-              missing.push(`${row.role} SSN/ITIN`);
+        // Strict single-type per instance (and exhaustive FORM_FLOORS lookup).
+        for (const rawType of inst.formTypes) {
+          if (!isKnownFormType(rawType)) {
+            misses.push({ formType: rawType, pageIndex: inst.pageIndex, missing: ['UNCONFIGURED_FORM_FLOOR'] });
+            continue;
+          }
+          const floor = FORM_FLOORS[rawType];
+          const missing: string[] = [];
+          const minTins = rawType === '1040' && inst.minTins !== undefined ? inst.minTins : 1;
+          const depRows =
+            rawType === '1040' && inst.expectedPersonRows !== undefined
+              ? inst.expectedPersonRows.filter((r) => r.role === 'dependent')
+              : [];
+          const boxCenterInRow = (b: PublicRedactionBox, row: { readonly yMin: number; readonly yMax: number }): boolean => {
+            const cy = b.bbox.y + b.bbox.h * 0.5;
+            return cy >= row.yMin && cy <= row.yMax;
+          };
+          const effectiveTin =
+            depRows.length > 0
+              ? regionBoxes.filter(
+                  (b) =>
+                    (b.category === 'SSN' || b.category === 'ITIN') &&
+                    !depRows.some((dr) => boxCenterInRow(b, dr)),
+                ).length
+              : tin;
+
+          if (floor.requireTin && effectiveTin < minTins) {
+            missing.push(minTins > 1 ? `SSN/ITIN (expected >= ${minTins})` : 'SSN/ITIN');
+          }
+          if (floor.requireName && name < 1) missing.push('NAME');
+          if (floor.requireStreetAddress && addr < 1) missing.push('STREET_ADDRESS');
+
+          if (rawType === '1040' && inst.expectedPersonRows !== undefined) {
+            for (const row of inst.expectedPersonRows) {
+              const rowBoxes = regionBoxes.filter((b) => boxCenterInRow(b, row));
+              if (row.requireName !== false && !rowBoxes.some((b) => b.category === 'NAME')) {
+                missing.push(`${row.role} NAME`);
+              }
+              if (row.requireTin && !rowBoxes.some((b) => b.category === 'SSN' || b.category === 'ITIN')) {
+                missing.push(`${row.role} SSN/ITIN`);
+              }
             }
           }
-        }
 
-        if (missing.length > 0) {
-          misses.push({ formType, pageIndex: inst.pageIndex, missing: [...new Set(missing)] });
+          if (missing.length > 0) {
+            misses.push({ formType: rawType, pageIndex: inst.pageIndex, missing: [...new Set(missing)] });
+          }
         }
       }
     }
@@ -419,14 +479,17 @@ export function evaluateFormMinimums(
   const tinCount = (countsByCategory.SSN ?? 0) + (countsByCategory.ITIN ?? 0);
   const nameCount = countsByCategory.NAME ?? 0;
   const addrCount = countsByCategory.STREET_ADDRESS ?? 0;
-  for (const formType of formTypesDetected) {
-    const floor = FORM_FLOORS[formType];
-    if (floor === undefined) continue;
+  for (const rawType of formTypesDetected) {
+    if (!isKnownFormType(rawType)) {
+      misses.push({ formType: rawType, pageIndex: -1, missing: ['UNCONFIGURED_FORM_FLOOR'] });
+      continue;
+    }
+    const floor = FORM_FLOORS[rawType];
     const missing: string[] = [];
     if (floor.requireTin && tinCount < 1) missing.push('SSN/ITIN');
     if (floor.requireName && nameCount < 1) missing.push('NAME');
     if (floor.requireStreetAddress && addrCount < 1) missing.push('STREET_ADDRESS');
-    if (missing.length > 0) misses.push({ formType, pageIndex: -1, missing });
+    if (missing.length > 0) misses.push({ formType: rawType, pageIndex: -1, missing });
   }
   return misses;
 }

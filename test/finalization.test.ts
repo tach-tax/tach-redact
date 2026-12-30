@@ -144,6 +144,7 @@ describe('Final document and raster ownership', () => {
       expect(Object.keys(t.rect).sort()).toEqual(['h', 'w', 'x', 'y']);
       expect(Object.isFrozen(t.rect) && Object.isFrozen(t) && Object.isFrozen(page.tokens)).toBe(true);
     }
+    // @ts-expect-error REDACT-S4 deletes checkInk from RedactOptions; runtime casts cannot bypass ink checks either.
     const unchecked = await core.redactPdf(bytes, adapters, { ocrMode: 'never', checkInk: false });
     expect(unchecked.verdict).toBe('review');
     expect(unchecked.withheld).toBe(true);

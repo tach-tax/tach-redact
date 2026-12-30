@@ -1,14 +1,12 @@
 import {
   hasLegalEntitySuffixSimple,
   isRedactedMarker,
-  isTaxFormBoilerplate,
 } from './captions.ts';
 import { bboxFromToken, groupTokensIntoLines, maskCoverage, type RasterBBox } from './geometry.ts';
 import { pixelImage, validOrientation, type OcrEngine, type OcrResult } from './ocrEngine.ts';
 import { ocrWordToToken } from './ocrText.ts';
 import { asOcrEngine } from './tesseractEngine.ts';
 import { intersectRanges, selection, type TextRange } from './textGeometry.ts';
-import { classifyPageTokens } from './tokenClass.ts';
 import type { UnigramTokenizer } from './tokenizer.ts';
 import type {
   CanvasSurface,
@@ -19,6 +17,7 @@ import type {
   RedactionCategory,
   RedactionSpan,
 } from './types.ts';
+import { findOutputIssuerBlockTokens, scanOutputPageIndependently } from './witnessChecks.ts';
 export { inspectOutputDocument, type OutputDocumentInspection } from './outputAudit.ts';
 
 /**
@@ -26,7 +25,7 @@ export { inspectOutputDocument, type OutputDocumentInspection } from './outputAu
  * STRICT DATA & MODULE BOUNDARY:
  *  - Receives ONLY final output rasterized surfaces, verified bar positions, and output-only config.
  *  - NEVER receives detector spans, redacted values, input protected lists, or burner expectations.
- *  - MUST NOT import detector, zoning, protection-policy, or exemption modules.
+ *  - MUST NOT import detector, zoning, protection-policy, `tokenClass.ts`, `disclosurePolicy.ts`, or exemption modules.
  */
 
 export interface WitnessPageSurface {
@@ -60,6 +59,26 @@ export interface OutputPixelVerificationResult {
   readonly inspectedPages: readonly number[];
 }
 
+// Exact reviewed IRS form phrases that can look title-cased to NER (NEVER a bag-of-words list that drops "Grant Page"!).
+const EXACT_IRS_CAPTION_PHRASES: ReadonlySet<string> = new Set([
+  'wage and tax statement',
+  'dividends and distributions',
+  'interest income',
+  'nonemployee compensation',
+  'mortgage interest statement',
+  'internal revenue service',
+  'department of the treasury',
+  'federal income tax withheld',
+  'social security tax withheld',
+  'medicare tax withheld',
+  'total ordinary dividends',
+  'qualified dividends',
+  'foreign tax paid',
+  'sales and other dispositions of capital assets',
+  'short-term transactions',
+  'long-term transactions',
+]);
+
 function titleCaseAllCapsLinePreserveLength(line: string): string {
   let letters = 0;
   let upper = 0;
@@ -80,11 +99,14 @@ async function runIndependentOutputNer(
   page: PageData,
   adapter: OnnxNerAdapter,
   tokenizer: UnigramTokenizer,
+  issuerTokens: ReadonlySet<number>,
 ): Promise<RedactionSpan[]> {
   const lines = groupTokensIntoLines(page.tokens);
   const chunks: { readonly text: string; readonly ranges: readonly TextRange[] }[] = [];
   for (const line of lines) {
-    const nonDollar = line.tokens.filter((t) => !/^\(?[-+]?\$\d/.test(t.str) && !isRedactedMarker(t.str));
+    const nonDollar = line.tokens.filter(
+      (t) => !issuerTokens.has(t.tokenIndex) && !/^\(?[-+]?\$\d/.test(t.str) && !isRedactedMarker(t.str),
+    );
     if (nonDollar.length === 0) continue;
     let built = '';
     const lineRanges: TextRange[] = [];
@@ -99,7 +121,10 @@ async function runIndependentOutputNer(
     chunks.push({ text: titleCaseAllCapsLinePreserveLength(built), ranges: lineRanges });
   }
 
+  // Mozilla smart-pii-redactor-v1-onnx label groups:
+  // Person: 1, 2 (B/I-PERSON) + 21, 22; Street/Location address: 3, 4 (B/I-STREET_ADDRESS) + 17, 18.
   const PERSON_LABEL_IDS = [1, 2, 21, 22] as const;
+  const ADDRESS_LABEL_IDS = [3, 4, 17, 18] as const;
   const out: RedactionSpan[] = [];
   const seen = new Set<string>();
   let counter = 0;
@@ -112,18 +137,29 @@ async function runIndependentOutputNer(
     if (hitRanges.length === 0) return;
     const loc = selection(page, hitRanges);
     const val = loc.value.trim();
+    const normVal = val.toLowerCase().replace(/\s+/g, ' ');
+    if (EXACT_IRS_CAPTION_PHRASES.has(normVal)) return;
     const alphaCount = (val.match(/\p{L}/gu) ?? []).length;
     const digitCount = (val.match(/\d/g) ?? []).length;
+    const words = val.split(/\s+/).filter((w) => /\p{L}/u.test(w));
+
+    // REDACT-S1: NEVER discard 1-word NAME hits with strong person score (e.g. "Grant" 0.96, "Garcia" 0.9936)
+    // and NEVER discard NAME hits using a word list (so "Grant Page" 98.6% ALWAYS flags!).
+    // For STREET_ADDRESS, require street-level evidence (house/box number + letters or street designator) so
+    // tax-relevant City/State tokens ("SAN FRANCISCO", Box 15 "CA") are not misread as street addresses.
+    const isStreetLevel =
+      (/\d/.test(val) && /\p{L}{2}/u.test(val) && !/^[A-Za-z][A-Za-z.\s-]{1,28},?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$/.test(val)) ||
+      /\b(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|way|place|pl|parkway|pkwy|circle|cir|terrace|ter|trail|trl|highway|hwy|broadway|turnpike|pike|plaza|alley|p\.?\s*o\.?\s*box)\b/i.test(val);
     const valid =
-      val.length >= 3 &&
-      alphaCount >= 3 &&
-      digitCount <= alphaCount * 1.5 &&
+      val.length >= 2 &&
+      alphaCount >= 2 &&
+      digitCount <= alphaCount * 2 &&
       !isRedactedMarker(val) &&
-      !isTaxFormBoilerplate(val) &&
-      (cat === 'STREET_ADDRESS' ||
-        (digitCount === 0 &&
+      (cat === 'STREET_ADDRESS'
+        ? isStreetLevel
+        : digitCount === 0 &&
           !hasLegalEntitySuffixSimple(val) &&
-          val.split(/\s+/).filter((w) => /\p{L}/u.test(w)).length >= 2));
+          (words.length >= 2 || (words.length === 1 && confidence >= 0.7)));
 
     if (!valid) return;
     const key = `${cat}:${Math.round(loc.bbox.x / 4)}:${Math.round(loc.bbox.y / 4)}`;
@@ -143,6 +179,7 @@ async function runIndependentOutputNer(
 
   for (const chunk of chunks) {
     const wordPersonProbs = new Float64Array(chunk.ranges.length);
+    const wordAddrProbs = new Float64Array(chunk.ranges.length);
     for (const win of tokenizer.encodeWindows(chunk.text)) {
       const res = await adapter.run({
         inputIds: win.inputIds,
@@ -158,18 +195,17 @@ async function runIndependentOutputNer(
       let activeCat: 'NAME' | 'STREET_ADDRESS' | null = null;
       let activeStart = -1;
       let activeEnd = -1;
-      let probSum = 0;
-      let probCount = 0;
+      let maxSubProb = 0;
 
       const emit = (): void => {
-        if (activeCat !== null && activeEnd > activeStart && probCount > 0 && probSum / probCount >= 0.6) {
-          emitSpan(activeCat, intersectRanges(chunk.ranges, activeStart, activeEnd), probSum / probCount);
+        // Use peak subtoken confidence (not diluted subtoken average — kills F1 subtoken averaging bug!).
+        if (activeCat !== null && activeEnd > activeStart && maxSubProb >= 0.6) {
+          emitSpan(activeCat, intersectRanges(chunk.ranges, activeStart, activeEnd), maxSubProb);
         }
         activeCat = null;
         activeStart = -1;
         activeEnd = -1;
-        probSum = 0;
-        probCount = 0;
+        maxSubProb = 0;
       };
 
       for (let t = 0; t < res.seqLen; t += 1) {
@@ -189,36 +225,41 @@ async function runIndependentOutputNer(
         if (sumExp > 0) {
           let personProb = 0;
           for (const c of PERSON_LABEL_IDS) {
-            if (c < res.numLabels) {
-              personProb += Math.exp((res.logits[t * res.numLabels + c] ?? -Infinity) - maxVal) / sumExp;
-            }
+            if (c < res.numLabels) personProb += Math.exp((res.logits[t * res.numLabels + c] ?? -Infinity) - maxVal) / sumExp;
+          }
+          let addrProb = 0;
+          for (const c of ADDRESS_LABEL_IDS) {
+            if (c < res.numLabels) addrProb += Math.exp((res.logits[t * res.numLabels + c] ?? -Infinity) - maxVal) / sumExp;
           }
           for (let r = 0; r < chunk.ranges.length; r += 1) {
             const rng = chunk.ranges[r]!;
-            if (rng.end > off.start && rng.start < off.end && personProb > wordPersonProbs[r]!) {
-              wordPersonProbs[r] = personProb;
+            if (rng.end > off.start && rng.start < off.end) {
+              if (personProb > wordPersonProbs[r]!) wordPersonProbs[r] = personProb;
+              if (addrProb > wordAddrProbs[r]!) wordAddrProbs[r] = addrProb;
             }
           }
         }
 
-        if (labelId === 1 || labelId === 3) {
-          const cat: 'NAME' | 'STREET_ADDRESS' = labelId === 1 ? 'NAME' : 'STREET_ADDRESS';
+        const isPersonStart = labelId === 1 || labelId === 21;
+        const isPersonCont = labelId === 2 || labelId === 22;
+        const isAddrStart = labelId === 3 || labelId === 17;
+        const isAddrCont = labelId === 4 || labelId === 18;
+
+        if (isPersonStart || isAddrStart) {
+          const cat: 'NAME' | 'STREET_ADDRESS' = isPersonStart ? 'NAME' : 'STREET_ADDRESS';
           if (activeCat === cat && off.start <= activeEnd + 1) {
             activeEnd = Math.max(activeEnd, off.end);
-            probSum += prob;
-            probCount += 1;
+            if (prob > maxSubProb) maxSubProb = prob;
           } else {
             emit();
             activeCat = cat;
             activeStart = off.start;
             activeEnd = off.end;
-            probSum = prob;
-            probCount = 1;
+            maxSubProb = prob;
           }
-        } else if ((labelId === 2 && activeCat === 'NAME') || (labelId === 4 && activeCat === 'STREET_ADDRESS')) {
+        } else if ((isPersonCont && activeCat === 'NAME') || (isAddrCont && activeCat === 'STREET_ADDRESS')) {
           activeEnd = Math.max(activeEnd, off.end);
-          probSum += prob;
-          probCount += 1;
+          if (prob > maxSubProb) maxSubProb = prob;
         } else {
           emit();
         }
@@ -226,15 +267,14 @@ async function runIndependentOutputNer(
       emit();
     }
 
-    // Summed per-word person probability pass: catches standalone short names (e.g. "Wei Zhang",
-    // "John Smith", "Robert Brown", "Anil Gupta") whose per-label argmax falls below 0.6.
+    // Per-word summed person probability pass (catches both 2+ word names AND high-confidence 1-word names!)
     let runRanges: TextRange[] = [];
     let runProbSum = 0;
     const flushWordRun = (): void => {
       if (runRanges.length >= 2) {
-        const start = runRanges[0]!.start;
-        const end = runRanges[runRanges.length - 1]!.end;
-        emitSpan('NAME', intersectRanges(chunk.ranges, start, end), runProbSum / runRanges.length);
+        emitSpan('NAME', intersectRanges(chunk.ranges, runRanges[0]!.start, runRanges[runRanges.length - 1]!.end), runProbSum / runRanges.length);
+      } else if (runRanges.length === 1 && runProbSum >= 0.7) {
+        emitSpan('NAME', intersectRanges(chunk.ranges, runRanges[0]!.start, runRanges[0]!.end), runProbSum);
       }
       runRanges = [];
       runProbSum = 0;
@@ -252,18 +292,37 @@ async function runIndependentOutputNer(
       }
     }
     flushWordRun();
+
+    // Per-word address probability pass (catches house-number + street spans where labels 3/4/17/18 split!)
+    let addrRun: TextRange[] = [];
+    let addrPeak = 0;
+    const flushAddrRun = (): void => {
+      if (addrRun.length >= 2 && addrPeak >= 0.6) {
+        const start = addrRun[0]!.start;
+        const end = addrRun[addrRun.length - 1]!.end;
+        const txt = chunk.text.slice(start, end);
+        if (/\d/.test(txt) && /\p{L}{2}/u.test(txt)) {
+          emitSpan('STREET_ADDRESS', intersectRanges(chunk.ranges, start, end), addrPeak);
+        }
+      }
+      addrRun = [];
+      addrPeak = 0;
+    };
+    for (let r = 0; r < chunk.ranges.length; r += 1) {
+      const rng = chunk.ranges[r]!;
+      const p = wordAddrProbs[r] ?? 0;
+      if (p >= 0.45) {
+        addrRun.push(rng);
+        if (p > addrPeak) addrPeak = p;
+      } else {
+        flushAddrRun();
+      }
+    }
+    flushAddrRun();
   }
   return out;
 }
 
-/**
- * Independent output-pixel witness:
- *  - Runs sparse OCR on every burned page surface
- *  - Enforces exact unique integer `0..N-1` page coverage (rejecting missing, duplicate, or out-of-range indices)
- *  - Propagates OCR `ambiguousFields`
- *  - Runs the pure same-row classifier (`classifyPageTokens`) with ZERO detector exemptions
- *  - Runs independent ONNX NER on output OCR text when available
- */
 export async function auditOutputPixels(
   pages: Iterable<WitnessPageSurface> | AsyncIterable<WitnessPageSurface>,
   ocrAdapter: OcrAdapter | OcrEngine,
@@ -328,6 +387,13 @@ export async function auditOutputPixels(
       continue;
     }
 
+    // P1-05: Zero or low mean OCR confidence on a non-blank output page makes verification inconclusive.
+    const meanConf = tokens.reduce((acc, t) => acc + (t.recognitionConfidence ?? 0), 0) / tokens.length;
+    if (meanConf < 55) {
+      unverifiedPages.push(bp.pageIndex);
+      issues.push(`Output pixel OCR mean confidence (${meanConf.toFixed(1)}%) was below 55% on page ${bp.pageIndex + 1}; verification inconclusive.`);
+    }
+
     const ocrPage: PageData = {
       pageIndex: bp.pageIndex,
       width: bp.pageWidth,
@@ -338,10 +404,7 @@ export async function auditOutputPixels(
       ocrUsed: true,
     };
 
-    const byIdx = new Map<number, PageToken>();
-    for (const t of tokens) byIdx.set(t.tokenIndex, t);
     const seenKeys = new Set<string>();
-
     const pushFinding = (category: RedactionCategory, tok: PageToken, reason: string, confidence = 0.92): void => {
       const key = `${Math.round(tok.x / 4)}:${Math.round(tok.y / 4)}:${category}`;
       if (seenKeys.has(key)) return;
@@ -359,24 +422,18 @@ export async function auditOutputPixels(
       issues.push(reason);
     };
 
-    const classified = classifyPageTokens(ocrPage, { redactEin: options.redactEin });
-    for (const c of classified) {
-      const tok = byIdx.get(c.tokenIndex);
-      if (tok === undefined) continue;
-      if (c.tokenClass === 'identifier') {
-        pushFinding(
-          c.identifierKind ?? 'SSN',
-          tok,
-          `Output pixel witness detected surviving ${c.identifierKind ?? 'identifier'} (${c.reason}) on page ${bp.pageIndex + 1}.`,
-        );
-      } else if (c.tokenClass === 'ambiguous') {
-        ambiguousOutputTokenCount += 1;
-        issues.push(`Output pixel witness observed ambiguous token (${c.reason}) on page ${bp.pageIndex + 1}.`);
-      }
+    const scan = scanOutputPageIndependently(ocrPage, { redactEin: options.redactEin });
+    for (const f of scan.findings) {
+      pushFinding(f.category, f.token, `Output pixel witness detected surviving ${f.category} (${f.reason}) on page ${bp.pageIndex + 1}.`);
+    }
+    ambiguousOutputTokenCount += scan.ambiguousCount;
+    for (const r of scan.ambiguousReasons) {
+      issues.push(`Output pixel witness observed ambiguous token (${r}) on page ${bp.pageIndex + 1}.`);
     }
 
     if (options.ner !== undefined) {
-      const spans = await runIndependentOutputNer(ocrPage, options.ner.adapter, options.ner.tokenizer);
+      const issuerToks = findOutputIssuerBlockTokens(groupTokensIntoLines(ocrPage.tokens));
+      const spans = await runIndependentOutputNer(ocrPage, options.ner.adapter, options.ner.tokenizer, issuerToks);
       for (const ns of spans) {
         nerFindings.push(ns);
         issues.push(`Output pixel NER detected surviving ${ns.category} on page ${bp.pageIndex + 1}.`);
@@ -384,7 +441,6 @@ export async function auditOutputPixels(
     }
   }
 
-  // Exact unique integer 0..N-1 page coverage enforcement (missing, duplicate, non-integer, or out-of-range -> unverified!)
   const seenCounts = new Map<number, number>();
   for (const p of inspectedPages) {
     if (!Number.isInteger(p) || p < 0 || (options.expectedPageCount !== undefined && p >= options.expectedPageCount)) {

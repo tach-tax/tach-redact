@@ -484,11 +484,17 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           }
         }
 
-        const staleOutputPresent =
-          !written &&
-          (existsSync(job.outputPath) || (job.textOutPath !== undefined && existsSync(job.textOutPath)));
+        const writtenSet = new Set(writtenFiles);
+        const requestedDestinations = [
+          job.outputPath,
+          ...(job.textOutPath !== undefined ? [job.textOutPath] : []),
+          ...(layoutPath !== undefined ? [layoutPath] : []),
+        ];
+        const staleOutputPresent = requestedDestinations.some(
+          (dest) => !writtenSet.has(dest) && existsSync(dest),
+        );
         if (staleOutputPresent) {
-          io.writeErr(`Warning: ${publicOutputFile} was withheld and not updated; a previously written output file remains on disk.`);
+          io.writeErr(`Warning: one or more requested outputs for ${publicOutputFile} were withheld and not updated; previously written output file(s) remain on disk.`);
         }
 
         summaries.push({

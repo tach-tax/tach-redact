@@ -3,6 +3,21 @@ export type { OcrEngine, OcrResult, OcrRun, OcrScope, PixelImage } from './ocrEn
 export { locateRange, type LocatedRange, type TextRange } from './textGeometry.ts';
 export type { CharacterSpan } from './types.ts';
 export type { AuditedDocument, SurvivingPage, SurvivingToken } from './document.ts';
+export { PrivacyClear, sealRelease, type PrivacyClearChecks } from './finalize.ts';
+export {
+  buildSignZoneLumaContext,
+  extractPageAmountReads,
+  parseMoneyToken,
+  reconcileDisplayedAmounts,
+  type AmountRead,
+  type AmountReconciliationResult,
+  type AmountSignEvidence,
+  type DisplayedAmount,
+  type DisplayedAmountId,
+  type SignZoneLumaContext,
+  type SignedCents,
+  type UnresolvedSignAmount,
+} from './displayedAmount.ts';
 export {
   LOW_OCR_CONFIDENCE_THRESHOLD,
   buildSafeOutputFilename,
@@ -16,6 +31,7 @@ export {
   detectPageFormInstances,
   evaluateFormMinimums,
   type FormIdentifierFloor,
+  type FormType,
 } from './forms.ts';
 export {
   auditOutputPixels,
@@ -27,6 +43,13 @@ export {
 } from './outputWitness.ts';
 export { inspectPdfStructure, type PdfStructureInspection } from './pdfStructure.ts';
 export { classifyPageTokens } from './tokenClass.ts';
+export {
+  MODEL_SIGNAL_THRESHOLD,
+  decide,
+  type KeepProof,
+  type Signal,
+  type TokenDecision,
+} from './disclosurePolicy.ts';
 export {
   boundedLevenshtein,
   collectBurnedTokenKeys,
@@ -194,6 +217,7 @@ export {
   type PublicRedactionBox,
   type RedactOptions,
   type RedactResult,
+  type Release,
   type RedactionCategory,
   type RedactionReport,
   type RedactionSource,
@@ -223,6 +247,16 @@ export {
   type Cell, type LayoutOptions, type LayoutProvider, type TableProposal,
 } from './layout.ts';
 export {
-  formatAuditedFiguresText, prepareAuditedDocument,
-  type FigureLine, type PreparedDocument, type PreparedField, type PreparedFormType,
+  FORM_MANIFESTS,
+  extractPageYearTokens,
+  resolveDocumentCalendarYear,
+  type CalendarYear,
+  type FormBoxSpec,
+  type FormManifest,
+  type PageYearToken,
+  type RevisionDate,
+} from './formManifests.ts';
+export {
+  extractFormBoxReads, formatAuditedFiguresText, prepareAuditedDocument,
+  type BoxRead, type FigureLine, type PreparedDocument, type PreparedField, type PreparedFormType,
 } from './prepare.ts';

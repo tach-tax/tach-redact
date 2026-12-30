@@ -1,11 +1,12 @@
-import { computeAssurance } from './assurance.ts';
+import { computeAssurance, LOW_OCR_CONFIDENCE_THRESHOLD } from './assurance.ts';
 import type { BurnOutput } from './burn.ts';
 import type { SurvivingPage } from './document.ts';
 import { formatAuditedText } from './layout.ts';
-import type { RedactionReport, RedactResult } from './types.ts';
+import type { AssuranceReason, RedactionReport, RedactResult, Release } from './types.ts';
 
-// Keep the issuer private even at runtime, including via an instance's .constructor.
+// Keep the issuers private even at runtime, including via an instance's .constructor.
 const issuer = Symbol();
+const privacyIssuer = Symbol();
 
 export class AuditedDocument {
   readonly #pages: readonly SurvivingPage[];
@@ -37,10 +38,111 @@ export class AuditedDocument {
 Object.freeze(AuditedDocument.prototype);
 Object.freeze(AuditedDocument);
 
+export interface PrivacyClearChecks {
+  readonly inkChecked: true;
+  readonly pixelsVerified: true;
+  readonly nerRan: true;
+  readonly formsCovered: true;
+}
+
+/**
+ * Sealed proof that EVERY compulsory privacy check (ink, output pixels, NER, per-instance form floors)
+ * ran and passed. Cannot be minted if any required check was skipped, disabled, or failed.
+ */
+export class PrivacyClear {
+  readonly #checks: PrivacyClearChecks;
+
+  constructor(key: typeof privacyIssuer, checks: PrivacyClearChecks) {
+    if (key !== privacyIssuer) throw new TypeError('Only finalization can mint PrivacyClear.');
+    this.#checks = Object.freeze({ ...checks });
+    Object.freeze(this);
+  }
+
+  get checks(): PrivacyClearChecks {
+    return this.#checks;
+  }
+
+  static is(value: unknown): value is PrivacyClear {
+    return typeof value === 'object' && value !== null && #checks in value;
+  }
+}
+
+Object.freeze(PrivacyClear.prototype);
+Object.freeze(PrivacyClear);
+
+function canMintPrivacyClear(
+  evidence: Omit<RedactionReport, 'assurance'>,
+  conditions: {
+    readonly imageDecodeErrorPages: readonly number[];
+    readonly documentInspectFailed: boolean;
+    readonly hasXfa: boolean;
+    readonly checkInk: boolean;
+  },
+): boolean {
+  if (!conditions.checkInk) return false;
+  if (conditions.imageDecodeErrorPages.length > 0 || conditions.documentInspectFailed || conditions.hasXfa) return false;
+  if (evidence.imageOnlyUnscannedPages.length > 0) return false;
+  if (evidence.nerStatus !== 'loaded') return false;
+  if (evidence.totalRedactions <= 0) return false;
+  if ((evidence.formFloorMisses?.length ?? 0) > 0) return false;
+  if ((evidence.rejectedProtectedCount ?? 0) > 0) return false;
+  if (evidence.ledger !== undefined && (evidence.ledger.identifierKept > 0 || evidence.ledger.ambiguousKept > 0)) {
+    return false;
+  }
+  const cov = evidence.coverage ?? [];
+  if (cov.some((c) => c.unexplained > 0 || c.ambiguousFields === true)) return false;
+  if (cov.some((c) => c.ocrMeanConf !== null && c.ocrMeanConf < LOW_OCR_CONFIDENCE_THRESHOLD)) return false;
+
+  const audit = evidence.selfAudit;
+  if (audit.pixelVerificationRun !== true) return false;
+  if ((audit.unverifiedPixelPages?.length ?? 0) > 0) return false;
+  if ((audit.ambiguousOcrPages?.length ?? 0) > 0) return false;
+  if ((audit.pixelReburnCount ?? 0) > 0) return false;
+  if (audit.leakedValueCount > 0 || audit.leakedBytesCount > 0 || audit.residualPatternCount > 0) return false;
+  if ((audit.residualPixelFindings ?? 0) > 0 || (audit.outputNerFindings ?? 0) > 0) return false;
+  if ((audit.ambiguousOutputTokenCount ?? 0) > 0 || (audit.residualSuspiciousCount ?? 0) > 0) return false;
+  if (!audit.structuralClean || !audit.metadataClean || !audit.visualBarsVerified || audit.barStraddleClean === false) {
+    return false;
+  }
+  return true;
+}
+
+/** Projects a sealed `RedactResult` into the strict `Release` union where `withheld` has zero byte/preview fields. */
+export function sealRelease(result: RedactResult): Release {
+  if (result.verdict === 'verified') {
+    if (!PrivacyClear.is(result.privacy)) throw new TypeError('Verified release requires PrivacyClear.');
+    return {
+      verdict: 'verified',
+      privacy: result.privacy,
+      pdf: result.pdf,
+      auditedText: result.auditedText,
+      audited: result.audited,
+    };
+  }
+  if (result.verdict === 'review' && !result.privacyUncertain) {
+    if (!PrivacyClear.is(result.privacy)) throw new TypeError('Fidelity preview release requires PrivacyClear.');
+    return {
+      verdict: 'review',
+      privacy: result.privacy,
+      misses: result.reasons,
+      preview: result.previewPdf,
+    };
+  }
+  const reasons = result.reasons.length > 0
+    ? (result.reasons as readonly [AssuranceReason, ...AssuranceReason[]])
+    : ([{
+        code: 'UNVERIFIED_RESIDUAL_CONTENT',
+        severity: 'review',
+        privacyUncertain: true,
+        message: 'Release withheld because privacy clearance was not established.',
+      }] as const);
+  return { verdict: 'withheld', reasons };
+}
+
 /**
  * Single sealed release boundary producing the 3-way discriminated union:
- *  - `verified` (`pdf`, `auditedText`, `audited`)
- *  - `review` (`privacyUncertain: true` -> withhold shareable PDF/text; `privacyUncertain: false` -> local preview only)
+ *  - `verified` (`privacy: PrivacyClear`, `pdf`, `auditedText`, `audited`)
+ *  - `review` (`privacyUncertain: true` -> withhold ALL bytes/previews; `privacyUncertain: false` -> local preview ONLY with `PrivacyClear`)
  *  - `blocked` (reasons only; zero bytes)
  */
 export function finalizeRedaction(
@@ -70,22 +172,21 @@ export function finalizeRedaction(
     hasXfa,
   });
 
-  // Ink checking is mandatory for `verified`; without it, privacy cannot be verified.
-  const effectiveAssurance =
-    assurance.level === 'verified' && !checkInk
-      ? {
-          level: 'review' as const,
-          privacyUncertain: true,
-          reasons: [
-            {
-              code: 'UNREAD_REGIONS' as const,
-              severity: 'review' as const,
-              privacyUncertain: true,
-              message: 'Visibility ink check was disabled; document requires manual review.',
-            },
-          ],
-        }
-      : assurance;
+  // Ink checking is ALWAYS compulsory for PrivacyClear — even alongside a fidelity miss (kills P1-06)!
+  const inkDisabledReason: AssuranceReason = {
+    code: 'UNREAD_REGIONS',
+    severity: 'review',
+    privacyUncertain: true,
+    message: 'Visibility ink check was disabled; privacy cannot be verified and all outputs are withheld.',
+  };
+
+  const effectiveAssurance = !checkInk
+    ? {
+        level: assurance.level === 'blocked' ? ('blocked' as const) : ('review' as const),
+        ...(assurance.level !== 'blocked' ? { privacyUncertain: true as const } : {}),
+        reasons: [...assurance.reasons, inkDisabledReason],
+      }
+    : assurance;
 
   const report: RedactionReport = { ...evidence, assurance: effectiveAssurance };
 
@@ -101,8 +202,12 @@ export function finalizeRedaction(
     };
   }
 
+  const privacyClear = canMintPrivacyClear(evidence, conditions)
+    ? new PrivacyClear(privacyIssuer, { inkChecked: true, pixelsVerified: true, nerRan: true, formsCovered: true })
+    : null;
+
   if (effectiveAssurance.level === 'review') {
-    if (effectiveAssurance.privacyUncertain !== false) {
+    if (effectiveAssurance.privacyUncertain !== false || privacyClear === null) {
       return {
         verdict: 'review',
         privacyUncertain: true,
@@ -110,13 +215,17 @@ export function finalizeRedaction(
         pdfBytes: new Uint8Array(0),
         redactedText: '',
         pageTexts: [],
-        report,
+        report:
+          effectiveAssurance.privacyUncertain === false
+            ? { ...report, assurance: { ...effectiveAssurance, privacyUncertain: true } }
+            : report,
         withheld: true,
       };
     }
     return {
       verdict: 'review',
       privacyUncertain: false,
+      privacy: privacyClear,
       reasons: effectiveAssurance.reasons,
       previewPdf: burned.pdfBytes,
       pdfBytes: burned.pdfBytes,
@@ -127,10 +236,32 @@ export function finalizeRedaction(
     };
   }
 
+  if (privacyClear === null) {
+    const fallbackReasons: readonly AssuranceReason[] = effectiveAssurance.reasons.length > 0
+      ? effectiveAssurance.reasons
+      : [{
+          code: 'UNVERIFIED_RESIDUAL_CONTENT',
+          severity: 'review',
+          privacyUncertain: true,
+          message: 'Required privacy checks did not all complete; release withheld.',
+        }];
+    return {
+      verdict: 'review',
+      privacyUncertain: true,
+      reasons: fallbackReasons,
+      pdfBytes: new Uint8Array(0),
+      redactedText: '',
+      pageTexts: [],
+      report: { ...evidence, assurance: { level: 'review', privacyUncertain: true, reasons: fallbackReasons } },
+      withheld: true,
+    };
+  }
+
   const audited = new AuditedDocument(issuer, burned.survivingPages);
   const auditedText = formatAuditedText(audited);
   return {
     verdict: 'verified',
+    privacy: privacyClear,
     pdf: burned.pdfBytes,
     auditedText,
     audited,

@@ -86,8 +86,9 @@ describe('Audited preparation', () => {
       const token = handle.pages[0]!.tokens.find(t => t.text === value)!;
       expect(prepared.fields[i]).toMatchObject({
         formType: 'W-2', box: String(i + 1), value, page: 1, tokenIds: [token.id],
-        bounds: token.rect, sourceLabel: 'doc-1', confidence: 'medium',
+        bounds: token.rect, sourceLabel: 'doc-1',
       });
+      expect('confidence' in prepared.fields[i]!).toBe(false);
       expect(cells.find(c => c.tokenIds.includes(token.id))?.text).toBe(value);
       expect(formatAuditedFiguresText(prepared)).toContain(value);
     }
@@ -107,8 +108,8 @@ describe('Audited preparation', () => {
     const prepared = await prepareAuditedDocument(result.audited!, 'doc-2');
     const token = result.audited!.pages[0]!.tokens.find(t => t.text === '$2,345.67')!;
     expect(prepared.fields).toEqual([{
-      formType, box, label, value: token.text, sourceLabel: 'doc-2', page: 1,
-      tokenIds: [token.id], bounds: token.rect, confidence: 'high',
+      formType, box, label, value: token.text, cents: 234567, sourceLabel: 'doc-2', page: 1,
+      tokenIds: [token.id], bounds: token.rect,
     }]);
     expect(JSON.stringify(prepared) + formatAuditedFiguresText(prepared)).not.toMatch(privateData);
   });

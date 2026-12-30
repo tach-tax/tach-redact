@@ -14,7 +14,8 @@ const GENERAL_MASKED_SSN_RE = /(?<![A-Za-z0-9])(X{3}[-.\s]?X{2}[-.\s]?(?:X{0,3}\
 const LAST4_SSN_RE = /\b(?:ssn|social\s+security(?:\s+number)?|tin)\s+(?:ending\s+in|last\s+4(?:\s+digits)?)\s*[:#-]?\s*(\d{4})\b/gi;
 /** OCR-tolerant anchored SSN/TIN matcher (handles extra-digit OCR slips like "SSN: 000-004-1004"). */
 const OCR_ANCHORED_SSN_RE = /\b(?:ssn|tin|social\s+security(?:\s+number)?)\s*[:#-]?\s*(\d{2,4}[-.\s]\d{2,3}[-.\s]\d{3,5}|\d{9})\b/gi;
-const RECIPIENT_TIN_EIN_SHAPE_RE = /\b(?:recipient(?:'s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:'s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?))\s*[:#-]?\s*(\d{2}-\d{7})\b/gi;
+const RECIPIENT_TIN_EIN_SHAPE_RE = /\b(?:recipient(?:'s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:'s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?)|taxpayer\s+id(?:entification)?(?:\s+(?:number|no\.?))?)\s*[:#-]?\s*(\d{2}-\d{7})\b/gi;
+const LABELLED_NON_EMPLOYER_ID_RE = /\b(?:employee\s+id|participant\s+id|student\s+id|claim\s+(?:number|no\.?|#)|case\s+(?:number|no\.?|#)|reference\s*(?:number|no\.?|#)|ref\.?\s*(?:number|no\.?|#))\s*[:#-]?\s*(\d{2}-\d{7}|\d{2,8}\.\d{2,6})\b/gi;
 const EIN_RE = /\b(\d{2})-(\d{7})\b/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const PHONE_PAREN_RE = /(?:\+?1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}\b/g;
@@ -423,6 +424,16 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       if (!isValidAbaRouting(val)) continue;
       const start = (m.index ?? 0) + full.lastIndexOf(val);
       pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.96, 'routing');
+    }
+
+    // Labelled non-employer IDs with EIN or decimal shapes (kills F3: Employee ID 12-3456781, Participant ID 8421.9034)
+    for (const m of normText.matchAll(LABELLED_NON_EMPLOYER_ID_RE)) {
+      const full = m[0];
+      const val = m[1] ?? '';
+      const start = (m.index ?? 0) + full.lastIndexOf(val);
+      const toks = tokensForCharRange(line, start, start + val.length);
+      if (!tokensInSameSegment(toks)) continue;
+      pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.96, 'labelled_id');
     }
 
     // Grouped account numbers ("Account 1234 5678 9012 3456") + OCR splits ("SRB-101 0-2025")

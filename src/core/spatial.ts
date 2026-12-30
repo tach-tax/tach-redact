@@ -198,8 +198,8 @@ function extractInlineAfterColon(seg: LineSegment): readonly PageToken[] {
   return seg.tokens.slice(colonIdx + 1);
 }
 
-const INLINE_STOP_TOKEN_RE = /^(?:\||ssn:?|tin:?|ein:?|ptin:?|firm'?s:?|account:?|acct:?|address:?|dob:?|box|stock:?|plan:?|page|date:?)$/i;
-const INLINE_NAME_LABEL_RE = /^(?:recipient|employee|taxpayer|spouse|dependent|child|payee|borrower|student|participant|beneficiary|holder|owner|partner|shareholder|account):$/i;
+const INLINE_STOP_TOKEN_RE = /^(?:\||ssn:?|tin:?|ein:?|ptin:?|firm'?s:?|account:?|acct:?|address:?|dob:?|box|stock:?|plan:?|date:?)$/i;
+const INLINE_NAME_LABEL_RE = /^(?:recipient|employee|taxpayer|spouse|dependent|child|payee|borrower|student|participant|beneficiary|preparer|holder|owner|partner|shareholder|account):$/i;
 const INLINE_ADDR_LABEL_RE = /^(?:address|street|property|residence|premises):$/i;
 
 /**
@@ -372,6 +372,7 @@ function extractInlineLabeledSpans(
         /^street$/i.test(next.str.trim()) && /^address:?$/i.test(tokens[j + 1]?.str.trim() ?? '')
       ) break;
       if (INLINE_STOP_TOKEN_RE.test(next.str.trim()) || /^[A-Za-z]{2,15}:$/.test(next.str.trim())) break;
+      if (/^page$/i.test(next.str.trim()) && /^\d+$/.test(tokens[j + 1]?.str.trim() ?? '')) break;
       collected.push(next);
     }
     if (collected.length === 0) continue;
@@ -389,7 +390,10 @@ function extractInlineLabeledSpans(
         if (next) collected.push(next);
       }
       const value = collected.map((t) => t.str).join(' ');
-      const singleAllowed = isMultiTokenNameLabel || recipient;
+      const singleAllowed =
+        isMultiTokenNameLabel ||
+        recipient ||
+        /^(?:spouse|beneficiary|dependent|preparer|payee|borrower|employee|taxpayer):$/i.test(raw);
       if (looksLikePersonName(value, true) || (singleAllowed && isValidSingleWordName(value, true))) {
         addSpatialSpan(out, counter, line.page, 'NAME', collected, 0.95, `inline_${raw.slice(0, -1).toLowerCase()}`);
       }
@@ -1004,6 +1008,9 @@ function detectUnanchoredAddressBlocks(
         }
         if (capPrefix.length >= 2) ownerTokens = capPrefix;
       }
+      // Never burn a form field caption ending with ':' (e.g. "Employee Name:") as a mailing_block_name!
+      const colonIdx = ownerTokens.findIndex((t) => t.str.trim().endsWith(':'));
+      if (colonIdx >= 0) ownerTokens = ownerTokens.slice(colonIdx + 1);
       const ownerText = ownerTokens
         .map((t) => t.str.replace(/^[^\p{L}&]+|[^\p{L}&]+$/gu, ''))
         .filter((s) => s.length > 0)

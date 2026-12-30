@@ -339,6 +339,17 @@ export function computeAssurance(report: AssuranceInput): AssuranceVerdict {
     );
   }
 
+  if ((audit.unresolvedSignCount ?? 0) > 0 || (audit.amountSignMismatches ?? 0) > 0) {
+    const signIssues = (audit.unresolvedSignCount ?? 0) + (audit.amountSignMismatches ?? 0);
+    addReason(
+      reasons,
+      'UNRESOLVED_AMOUNT_SIGN',
+      'review',
+      `${signIssues} monetary amount(s) had unresolved or mismatched sign polarity.`,
+      { privacyUncertain: false },
+    );
+  }
+
   // Precedence: blocked > review > verified
   let level: AssuranceLevel = 'verified';
   if (reasons.some((r) => r.severity === 'blocked') || audit.verdict === 'fail') {

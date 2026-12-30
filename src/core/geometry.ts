@@ -596,3 +596,19 @@ export function estimatePageSkewDegrees(tokens: readonly PageToken[]): number {
   }
   return Math.round(coarseMed * 10) / 10;
 }
+
+/** Splits a visual text line into contiguous horizontal column segments separated by wide gaps. */
+export function splitLineIntoSegments(line: TextLine): readonly (readonly PageToken[])[] {
+  if (line.tokens.length === 0) return [];
+  const segs: PageToken[][] = [[line.tokens[0]!]];
+  for (let i = 1; i < line.tokens.length; i += 1) {
+    const prev = line.tokens[i - 1]!;
+    const cur = line.tokens[i]!;
+    if (readingGapBetweenTokens(prev, cur) > Math.max(prev.fontSize * 2.5, 22)) {
+      segs.push([cur]);
+    } else {
+      segs[segs.length - 1]!.push(cur);
+    }
+  }
+  return segs;
+}

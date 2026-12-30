@@ -205,6 +205,11 @@ export const ANCHOR_RULES: readonly AnchorRule[] = [
     id: 'recipient_address',
     category: 'STREET_ADDRESS',
     phrases: [
+      'address or description of property securing mortgage',
+      'address of property securing mortgage',
+      'property securing mortgage',
+      'property address',
+      'address of property',
       'street address including apt no',
       'street address',
       'recipient s street address',
