@@ -2,8 +2,10 @@ import { createCanvas } from '@napi-rs/canvas';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
 import { createNodeAdapters } from '../src/cli/index.ts';
+import { extractPageAmountReads, reconcileDisplayedAmounts } from '../src/core/displayedAmount.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { prepareAuditedDocument } from '../src/core/prepare.ts';
+import type { PageData } from '../src/core/types.ts';
 
 async function buildForm8949NativePdf(opts: {
   readonly signStyle: 'attached' | 'detached' | 'paren';
@@ -204,6 +206,59 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       expect(res.verdict, 'Filled financial widgets under --ocr never MUST NOT silently verify 0/0').not.toBe('verified');
       expect(res.report.selfAudit.protectedTokensExpected ?? 0).toBeGreaterThanOrEqual(3);
       expect(res.report.selfAudit.protectedTokensPreserved).toBe(0);
+    } finally {
+      await managed.dispose();
+    }
+  }, 60_000);
+
+  it('Round-1 regressions: swapped signs 20pt apart (Astra P0-3), gray-0.94 minus (Astra P0-4), and Social security tax + drawn minus (Opus P0-4)', async () => {
+    // 1. Astra P0-3: +$100.00 at y=100 and -$100.00 at y=120 trade signs -> MUST report 2 sign_mismatches!
+    const inPage: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$100.00', x: 200, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-$100.00', x: 200, y: 120, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+      ],
+    };
+    const swappedOutPage: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '-$100.00', x: 200, y: 100, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '$100.00', x: 200, y: 120, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+      ],
+    };
+    const recon = reconcileDisplayedAmounts(
+      extractPageAmountReads(inPage),
+      extractPageAmountReads(swappedOutPage),
+      new Set(),
+    );
+    expect(recon.preserved).toBe(0);
+    expect(recon.mismatches.filter((m) => m.reason === 'sign_mismatch')).toHaveLength(2);
+
+    // 2. Opus P0-4 & Astra P0-4: "4 Social security tax withheld" + faint/drawn minus + "1,620.00" MUST NOT verify positive!
+    const managed = await createNodeAdapters({ enableNer: true, ocrMode: 'auto', ocrEngine: 'tesseract', verifyOutputPixels: true });
+    try {
+      const doc = await PDFDocument.create();
+      const page = doc.addPage([612, 792]);
+      const font = await doc.embedFont(StandardFonts.Helvetica);
+      const draw = (t: string, x: number, y: number, sz = 10, g = 0) =>
+        page.drawText(t, { x, y: 792 - y, size: sz, font, color: rgb(g, g, g) });
+      draw('Form W-2 Wage and Tax Statement 2025', 40, 42, 12);
+      draw("a Employee's social security number: 900-00-1234", 40, 80);
+      draw("e Employee's name: ALEXANDER J VANCE", 40, 100);
+      draw('742 EVERGREEN TERRACE', 40, 116);
+      draw('SAN FRANCISCO, CA 94105', 40, 132);
+      draw('4 Social security tax withheld', 40, 180);
+      // Faint gray-0.94 drawn minus right before "1,620.00" (no '$' sign!)
+      page.drawRectangle({ x: 222, y: 792 - 177, width: 7, height: 1.5, color: rgb(0.94, 0.94, 0.94) });
+      draw('1,620.00', 236, 180);
+      const res = await redactPdf(new Uint8Array(await doc.save()), managed.adapters, {
+        enableNer: true,
+        ocrMode: 'auto',
+        verifyOutputPixels: true,
+      });
+      expect(res.verdict, 'Drawn/faint gray-0.94 minus after Social security tax MUST NOT verify positive!').not.toBe('verified');
+      expect(res.report.assurance.reasons.some((r) => r.code === 'UNRESOLVED_AMOUNT_SIGN')).toBe(true);
     } finally {
       await managed.dispose();
     }

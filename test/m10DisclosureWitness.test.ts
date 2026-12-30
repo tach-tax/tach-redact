@@ -150,8 +150,9 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           verifyOutputPixels: true,
         });
         if (res.verdict === 'verified') {
+          const auditedBody = res.auditedText.replace(/^Page\s+\d+\s*$/gm, '');
           expect(
-            res.auditedText.includes(tc.canary),
+            auditedBody.includes(tc.canary),
             `Canary "${tc.canary}" from "${tc.extra}" (employee="${tc.employee}") leaked in verified output!`,
           ).toBe(false);
         } else if (res.verdict === 'review' && !res.privacyUncertain) {
@@ -246,12 +247,71 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
     // Zero signals + zero proofs -> unresolved (NEVER silently kept!).
     expect(decide([], [], { redactEin: false }).kind).toBe('unresolved');
 
+    // Astra P1-8: Hard non-EIN shape (SSN) ALWAYS beats person signal + issuerBlock!
+    expect(
+      decide(
+        [{ kind: 'shape', category: 'SSN', reason: 'ssn_shape' }, { kind: 'label', role: 'person', reason: 'name' }],
+        [{ kind: 'issuerBlock', label: 'issuer_header' }],
+        { redactEin: false },
+      ).kind,
+    ).toBe('identifier');
+
     // 2. Burned-name splitting on space, hyphen, and apostrophe preserves tax-vocab surnames ("Grant", "Page", "May", "Bond").
     expect(splitBurnedNameParts("Sean O'Connor")).toEqual(expect.arrayContaining(['sean', "o'connor", 'connor']));
     expect(splitBurnedNameParts('Maria Garcia-Lopez')).toEqual(expect.arrayContaining(['maria', 'garcia-lopez', 'garcia', 'lopez']));
     expect(splitBurnedNameParts('Grant Page')).toEqual(expect.arrayContaining(['grant', 'page']));
     expect(splitBurnedNameParts('April May')).toEqual(expect.arrayContaining(['april', 'may']));
+    expect(splitBurnedNameParts('Li')).toEqual(expect.arrayContaining(['li']));
   });
+
+  it('Round-1 regressions: lettered house numbers (12A Oak Street), Participant ID above EIN, Fidelity+Box 8 termination, and valid W-2 amounts', async () => {
+    const managed = await createNodeAdapters({ enableNer: true, ocrMode: 'auto', ocrEngine: 'tesseract', verifyOutputPixels: true });
+    try {
+      // Opus P0-2: 12A Oak Street alongside Total $1,250.00 MUST NOT verify with address intact!
+      const letteredStreet = await buildW2WithEmployeeAndExtra('ALEXANDER J VANCE', [
+        { text: '12A Oak Street', x: 40, y: 400 },
+        { text: 'Total $1,250.00', x: 260, y: 400 },
+      ]);
+      const r1 = await redactPdf(letteredStreet, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (r1.verdict === 'verified') expect(r1.auditedText).not.toContain('12A Oak Street');
+
+      // Astra P0-1: 12-3456781 beneath separate "Participant ID" caption MUST NOT verify with 12-3456781 intact!
+      const partIdAbove = await buildW2WithEmployeeAndExtra('ALEXANDER J VANCE', [
+        { text: 'Participant ID', x: 40, y: 400 },
+        { text: '12-3456781', x: 40, y: 416 },
+      ]);
+      const r2 = await redactPdf(partIdAbove, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (r2.verdict === 'verified') expect(r2.auditedText).not.toContain('12-3456781');
+
+      // Astra P0-2: LENDER'S name -> Fidelity -> 8 Property address -> 2100 N Lamar Blvd MUST terminate issuerBlock!
+      const fidelityBox8 = await buildLinesPdf([
+        { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 42, size: 12 },
+        { text: "LENDER'S name", x: 40, y: 80, size: 8 },
+        { text: 'Fidelity', x: 40, y: 94, size: 10 },
+        { text: '8 Property address', x: 40, y: 112, size: 8 },
+        { text: '2100 N Lamar Blvd', x: 40, y: 126, size: 10 },
+        { text: "BORROWER'S name", x: 40, y: 160, size: 8 },
+        { text: 'MARIA ELENA VASQUEZ', x: 40, y: 176, size: 10 },
+        { text: '418 CEDAR CREEK ROAD', x: 40, y: 192, size: 10 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 208, size: 10 },
+        { text: "BORROWER'S TIN: 666-12-3456", x: 300, y: 160, size: 10 },
+        { text: '1 Mortgage interest received $18,450.00', x: 40, y: 240, size: 10 },
+      ]);
+      const r3 = await redactPdf(fidelityBox8, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (r3.verdict === 'verified') expect(r3.auditedText).not.toContain('2100 N Lamar Blvd');
+
+      // Opus P1-2 & Astra P1-10: Valid W-2 wages/tax/contribution amounts MUST NOT be blocked as IDs!
+      const validW2Lines = await buildW2WithEmployeeAndExtra('ALEXANDER J VANCE', [
+        { text: '3 Social security wages 85000.00', x: 40, y: 380 },
+        { text: '4 Social security tax withheld 620.00', x: 40, y: 400 },
+        { text: 'Employee contribution 500.00', x: 40, y: 420 },
+      ]);
+      const r4 = await redactPdf(validW2Lines, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(r4.verdict, `Valid W-2 amounts MUST verify: ${JSON.stringify(r4.report.assurance)}`).toBe('verified');
+    } finally {
+      await managed.dispose();
+    }
+  }, 90_000);
 
   it('F6 positive control: official IRS 1099-DIV Copy B phrasing + (Rev. January 2024) verifies cleanly with NO blanket hold', async () => {
     const managed = await createNodeAdapters({

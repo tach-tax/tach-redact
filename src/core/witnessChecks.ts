@@ -35,7 +35,7 @@ import {
   isValidIsin,
   normalizeTextDashesAndMasks,
 } from './captions.ts';
-import { groupTokensIntoLines, readingGapBetweenTokens, splitLineIntoSegments, type TextLine } from './geometry.ts';
+import { columnCaptionAbove, groupTokensIntoLines, readingGapBetweenTokens, splitLineIntoSegments, type TextLine } from './geometry.ts';
 import type { PageData, PageToken, RedactionCategory } from './types.ts';
 
 /**
@@ -90,10 +90,10 @@ const PAGE_GLUED_RE = /^(?:page\d{1,3}|of\d{1,3})$/i;
 const FORM_GLUED_RE = /^form[.\s-]?(?:w-?2[cg]?|w-?4|w-?9|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|1040(?:-[a-z]+)?|1042-s|8949|5498(?:-sa)?|k-1)$/i;
 const UNIT_ALNUM_RE = /^(?:\d{1,3}[A-Za-z]|[A-Za-z]\d{1,3})$/;
 
-const EMPLOYER_EIN_CTX_RE = /\b(?:employer|payer|filer|lender)(?:'s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|id|identification|ein)\b|\bfed\s*id\b|\bein\b/i;
-const KNOWN_ISSUER_INSTITUTION_RE = /\b(?:edward\s+jones|charles\s+schwab|fidelity|vanguard|morgan\s+stanley|goldman\s+sachs|merrill\s+lynch|jpmorgan|wells\s+fargo|bank\s+of\s+america|citibank|e\*?trade|robinhood|betterment|wealthfront|raymond\s+james|ameriprise)\b/i;
+const EMPLOYER_EIN_CTX_RE = /\b(?:employer|payer|filer|lender)(?:'s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|id|identification|ein)\b|\bfed(?:eral)?\s*id\b|\bein\b/i;
+const KNOWN_ISSUER_INSTITUTION_RE = /^(?:edward\s+jones|charles\s+schwab|fidelity|vanguard|morgan\s+stanley|goldman\s+sachs|merrill\s+lynch|jpmorgan|wells\s+fargo|bank\s+of\s+america|citibank|e\*?trade|robinhood|betterment|wealthfront|raymond\s+james|ameriprise)(?:\s+[&a-z.,]+){0,3}$/i;
 const NON_EMPLOYER_ID_LABEL_RE =
-  /\b(?:(?:employee|participant|student|claim|case|taxpayer|recipient|borrower|member|client|customer|file|serial|tracking|confirmation|badge|clock|control|loan|policy|account|acct\.?|a\/c|ssn|tin|itin|social\s+security)\s*(?:id|identifier|number|no\.?|#)?|(?:reference|ref\.?)\s*(?:id|identifier|number|no\.?|#|:))(?=\s|$|:)/i;
+  /\b(?:(?:employee|participant|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security)\s*(?:id|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)?|\b(?:ssn|tin|itin)\b)(?=\s|$|:)/i;
 
 const WITNESS_INLINE_ROLE_NAME_RE =
   /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer|beneficiary|payee|borrower)(?:'s|s)?\s+name|spouse|preparer|beneficiary|dependent)\s*[:#]\s*([^\n]+)$/i;
@@ -184,8 +184,8 @@ export function findOutputIssuerBlockTokens(lines: readonly TextLine[]): Readonl
         const colToks = cand.tokens.filter((t) => t.x >= colMinX && t.x <= colMaxX);
         if (colToks.length === 0) continue;
         const colText = colToks.map((t) => t.str).join(' ');
-        if (/\b(?:employee|recipient|borrower|taxpayer|spouse|dependent|box\s*8|property\s+securing)\b/i.test(colText)) break;
-        if (hasLegalEntitySuffixSimple(colText) || KNOWN_ISSUER_INSTITUTION_RE.test(colText)) sawCorporate = true;
+        if (/^\s*\d{1,2}[a-z]?[.:]?\s+[A-Za-z]/.test(colText) || /\b(?:employee|recipient|borrower|taxpayer|spouse|dependent|box\s*\d+|property\s+address|address\s+of\s+property|property\s+securing)\b/i.test(colText)) break;
+        if (hasLegalEntitySuffixSimple(colText) || (j === i + 1 && KNOWN_ISSUER_INSTITUTION_RE.test(colText.trim()))) sawCorporate = true;
         if (sawCorporate) { for (const t of colToks) allowed.add(t.tokenIndex); }
         lastY = cand.y + cand.h;
       }
@@ -225,7 +225,8 @@ export function scanOutputPageIndependently(
     findings.push({ tokenIndex: tok.tokenIndex, token: tok, category, reason });
   };
 
-  for (const line of lines) {
+  for (let li = 0; li < lines.length; li += 1) {
+    const line = lines[li]!;
     const normLine = normalizeTextDashesAndMasks(line.text);
     const lineIsIrsTemplate = IRS_TEMPLATE_LINE_RE.test(line.text);
 
@@ -366,10 +367,17 @@ export function scanOutputPageIndependently(
       const segText = segTokens.map((t) => t.str).join(' ');
       const prefixText = segTokens.slice(0, localIdx).map((t) => t.str).join(' ');
       const segHasBirthCue = BIRTH_CUE_RE.test(segText);
-      const hasEmployerEinCue = EMPLOYER_EIN_CTX_RE.test(prefixText);
+      const aboveCap = EIN_RE.test(norm) ? columnCaptionAbove(lines, li, tok) : '';
+      const hasEmployerEinCue =
+        EMPLOYER_EIN_CTX_RE.test(prefixText) ||
+        (EMPLOYER_EIN_CTX_RE.test(aboveCap) && !NON_EMPLOYER_ID_LABEL_RE.test(prefixText));
+      const aboveHasIdCue = !EMPLOYER_EIN_CTX_RE.test(aboveCap) && NON_EMPLOYER_ID_LABEL_RE.test(aboveCap);
+      const explicitIdCue =
+        !(hasEmployerEinCue && EIN_RE.test(norm)) &&
+        (NON_EMPLOYER_ID_LABEL_RE.test(prefixText) || aboveHasIdCue || /\bending\b/i.test(segText));
       const segHasIdCue =
         !(hasEmployerEinCue && EIN_RE.test(norm)) &&
-        (SEGMENT_IDENTIFIER_CUE_RE.test(prefixText) || NON_EMPLOYER_ID_LABEL_RE.test(prefixText) || /\bending\b/i.test(segText));
+        (explicitIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
 
       // Hard identifier shapes first
       if (SSN_RE.test(norm) || /(?:^|[^\d])\d{3}-\d{2}-\d{4}(?=[^\d]|$)/.test(norm)) {
@@ -393,46 +401,27 @@ export function scanOutputPageIndependently(
         continue;
       }
 
-      // F3: Explicit non-employer ID label OVERRIDES EIN shape AND decimal shape!
-      if (segHasIdCue && /\d/.test(norm) && !/^\(?[-+]?\$/.test(raw) && !(ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, false))) {
+      // F3: Explicit non-employer ID label OVERRIDES EIN shape AND decimal shape (never W-2 wages/tax!).
+      if (explicitIdCue && /\d/.test(norm) && !/^\(?[-+]?\$/.test(raw) && !(ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, false))) {
         if (EIN_RE.test(norm) || DECIMAL_QTY_RE.test(clean) || /^\d+\.\d+$/.test(clean) || /^\d{4,}$/.test(clean)) {
-          const isTinCue = /\b(?:taxpayer\s+id|ssn|tin|itin|social\s+security)\b/i.test(prefixText);
-          pushFinding(tok, isTinCue ? 'SSN' : 'ACCOUNT_NUMBER', 'witness_labelled_id');
-          continue;
+          const isTinCue = /\b(?:taxpayer\s+id|ssn|tin|itin|social\s+security)\b/i.test(`${prefixText} ${aboveCap}`);
+          pushFinding(tok, isTinCue ? 'SSN' : 'ACCOUNT_NUMBER', 'witness_labelled_id'); continue;
         }
       }
-
-      // EIN shape (allowed ONLY when !redactEin and no conflicting ID cue)
+      // EIN shape (allowed ONLY when !redactEin AND explicit employer/payer/lender/EIN header — kills Astra P0-1!)
       if (EIN_RE.test(norm)) {
-        if (options.redactEin) {
-          pushFinding(tok, 'EIN', 'witness_ein');
-        }
+        if (options.redactEin) pushFinding(tok, 'EIN', 'witness_ein');
+        else if (!hasEmployerEinCue) { ambiguousCount += 1; ambiguousReasons.push('unanchored_ein_or_id'); }
         continue;
       }
-
-      // ZIP+4
-      if (ZIP_PLUS4_RE.test(norm) && isPrecededByState(segTokens, localIdx, segHasIdCue)) {
-        pushFinding(tok, 'STREET_ADDRESS', 'witness_zip_plus4');
+      if (ZIP_PLUS4_RE.test(norm) && isPrecededByState(segTokens, localIdx, segHasIdCue)) { pushFinding(tok, 'STREET_ADDRESS', 'witness_zip_plus4'); continue; }
+      if (ZIP_EXT_RE.test(norm) && localIdx > 0 && ZIP5_RE.test(stripEdge(segTokens[localIdx - 1]!.str)) && isPrecededByState(segTokens, localIdx - 1, segHasIdCue)) { pushFinding(tok, 'STREET_ADDRESS', 'witness_zip_plus4_suffix'); continue; }
+      // F1 + Opus P0-2: Street address run (incl. lettered house numbers "12A Oak Street") BEFORE box-code rules!
+      if (/^\d{1,5}[A-Za-z]?$/.test(clean) && isStreetRun(segTokens, localIdx)) {
+        if (!issuerTokens.has(tok.tokenIndex)) pushFinding(tok, 'STREET_ADDRESS', 'witness_street_run');
         continue;
       }
-      if (ZIP_EXT_RE.test(norm) && localIdx > 0 && ZIP5_RE.test(stripEdge(segTokens[localIdx - 1]!.str)) && isPrecededByState(segTokens, localIdx - 1, segHasIdCue)) {
-        pushFinding(tok, 'STREET_ADDRESS', 'witness_zip_plus4_suffix');
-        continue;
-      }
-
-      // F1: Street address run outside a visibly labeled corporate issuer block -> STREET_ADDRESS finding!
-      if (/^\d{1,5}$/.test(clean) && isStreetRun(segTokens, localIdx)) {
-        if (!issuerTokens.has(tok.tokenIndex)) {
-          pushFinding(tok, 'STREET_ADDRESS', 'witness_street_run');
-        }
-        continue;
-      }
-
-      if (ambigRuns.has(tok.tokenIndex)) {
-        ambiguousCount += 1;
-        ambiguousReasons.push(ambigRuns.get(tok.tokenIndex)!);
-        continue;
-      }
+      if (ambigRuns.has(tok.tokenIndex)) { ambiguousCount += 1; ambiguousReasons.push(ambigRuns.get(tok.tokenIndex)!); continue; }
 
       // Financial values (never reached if segHasIdCue fired above!)
       if (DOLLAR_RE.test(raw) || LABELED_DOLLAR_RE.test(raw) || (page.ocrUsed && OCR_S_DOLLAR_RE.test(raw))) continue;

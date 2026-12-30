@@ -70,7 +70,17 @@ export function decide(
       return { kind: 'identifier', category: cat, reason: idLabel.kind === 'label' ? idLabel.reason : 'id_label', signals: nonEmptySignals };
     }
 
-    // 3. Explicit person label or strong NER NAME signal -> only issuerBlock or exact templateText can answer.
+    // 3. Non-EIN hard identifier shapes (SSN, ITIN, EMAIL, PHONE, DOB, ACCOUNT_NUMBER) ALWAYS win —
+    // even if a person/address signal + issuerBlock also appear on the same token (strict monotonicity!).
+    const nonEinShapes = nonEmptySignals.filter(
+      (s): s is Extract<Signal, { readonly kind: 'shape' }> => s.kind === 'shape' && s.category !== 'EIN',
+    );
+    if (nonEinShapes.length > 0) {
+      const primary = nonEinShapes[0]!;
+      return { kind: 'identifier', category: primary.category, reason: primary.reason, signals: nonEmptySignals };
+    }
+
+    // 4. Explicit person label or strong NER NAME signal -> only issuerBlock or exact templateText can answer.
     const personSignal = nonEmptySignals.find(
       (s) =>
         (s.kind === 'label' && s.role === 'person') ||
@@ -83,7 +93,7 @@ export function decide(
       return { kind: 'identifier', category: 'NAME', reason, signals: nonEmptySignals };
     }
 
-    // 4. Street run, address label, or NER STREET_ADDRESS signal -> only issuerBlock or exact templateText can answer.
+    // 5. Street run, address label, or NER STREET_ADDRESS signal -> only issuerBlock or exact templateText can answer.
     const addrSignal = nonEmptySignals.find(
       (s) =>
         s.kind === 'streetRun' ||
@@ -102,14 +112,15 @@ export function decide(
       return { kind: 'identifier', category: 'STREET_ADDRESS', reason, signals: nonEmptySignals };
     }
 
-    // 5. Hard identifier shape signals (SSN, ITIN, EIN, EMAIL, PHONE, ACCOUNT_NUMBER, DOB, etc.).
-    const shapeSignals = nonEmptySignals.filter((s): s is Extract<Signal, { readonly kind: 'shape' }> => s.kind === 'shape');
-    if (shapeSignals.length > 0) {
-      const onlyEin = shapeSignals.every((s) => s.category === 'EIN');
-      if (onlyEin && !options.redactEin && employerIdProof !== undefined) {
+    // 6. EIN shape signal: kept ONLY when !redactEin AND explicit employerIdLabel proof is present.
+    const einShapes = nonEmptySignals.filter(
+      (s): s is Extract<Signal, { readonly kind: 'shape' }> => s.kind === 'shape' && s.category === 'EIN',
+    );
+    if (einShapes.length > 0) {
+      if (!options.redactEin && employerIdProof !== undefined) {
         return { kind: 'keep', proof: employerIdProof };
       }
-      const primary = shapeSignals[0]!;
+      const primary = einShapes[0]!;
       return { kind: 'identifier', category: primary.category, reason: primary.reason, signals: nonEmptySignals };
     }
 

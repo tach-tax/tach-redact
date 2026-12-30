@@ -147,9 +147,12 @@ async function runIndependentOutputNer(
     // and NEVER discard NAME hits using a word list (so "Grant Page" 98.6% ALWAYS flags!).
     // For STREET_ADDRESS, require street-level evidence (house/box number + letters or street designator) so
     // tax-relevant City/State tokens ("SAN FRANCISCO", Box 15 "CA") are not misread as street addresses.
+    const hasStreetDesignator = /\b(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|way|place|pl|parkway|pkwy|circle|cir|terrace|ter|trail|trl|highway|hwy|broadway|turnpike|pike|plaza|alley|p\.?\s*o\.?\s*box)\b/i.test(val);
+    const isNumberedBoxCaption = !hasStreetDesignator && /^\d{1,2}[a-g]?\.?\s+(?:wages|tips|federal|social|medicare|state|local|interest|dividends|ordinary|qualified|nonemployee|mortgage|other|total|foreign)\b/i.test(val);
     const isStreetLevel =
-      (/\d/.test(val) && /\p{L}{2}/u.test(val) && !/^[A-Za-z][A-Za-z.\s-]{1,28},?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$/.test(val)) ||
-      /\b(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|way|place|pl|parkway|pkwy|circle|cir|terrace|ter|trail|trl|highway|hwy|broadway|turnpike|pike|plaza|alley|p\.?\s*o\.?\s*box)\b/i.test(val);
+      !isNumberedBoxCaption &&
+      ((/\d/.test(val) && /\p{L}{2}/u.test(val) && !/^[A-Za-z][A-Za-z.\s-]{1,28},?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$/.test(val)) ||
+        hasStreetDesignator);
     const valid =
       val.length >= 2 &&
       alphaCount >= 2 &&

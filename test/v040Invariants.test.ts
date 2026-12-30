@@ -139,7 +139,8 @@ describe('1. Default-ambiguous same-row token classifier table', () => {
     { row: 'Form W-2 2025', target: 'W-2', expected: 'structural' },
     { row: 'Form W-2 2025', target: '2025', expected: 'structural' },
     { row: 'SAN FRANCISCO, CA 94105', target: '94105', expected: 'structural' },
-    { row: '12-3456789', target: '12-3456789', expected: 'structural' },
+    { row: 'Employer EIN: 12-3456789', target: '12-3456789', expected: 'structural' },
+    { row: '12-3456789', target: '12-3456789', expected: 'identifier' },
     // Ambiguous defaults (force review whether burned or kept)
     { row: '125000', target: '125000', expected: 'ambiguous' },
     { row: '7654321', target: '7654321', expected: 'ambiguous' },

@@ -612,3 +612,22 @@ export function splitLineIntoSegments(line: TextLine): readonly (readonly PageTo
   }
   return segs;
 }
+
+/** Returns the caption text in the horizontal column segment directly above `tok` (within 28pt), if any. */
+export function columnCaptionAbove(lines: readonly TextLine[], lineIdx: number, tok: PageToken): string {
+  const maxDy = Math.max(tok.h * 3.0, 28);
+  for (let k = lineIdx - 1; k >= Math.max(0, lineIdx - 2); k -= 1) {
+    const prev = lines[k]!;
+    const dy = tok.y - (prev.y + prev.h);
+    if (dy < -4) continue;
+    if (dy > maxDy) break;
+    for (const seg of splitLineIntoSegments(prev)) {
+      const sMin = seg[0]!.x;
+      const sMax = seg[seg.length - 1]!.x + seg[seg.length - 1]!.w;
+      if (sMin <= tok.x + tok.w + 16 && sMax >= tok.x - 16) {
+        return seg.map((t) => t.str).join(' ');
+      }
+    }
+  }
+  return '';
+}

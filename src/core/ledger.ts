@@ -271,7 +271,7 @@ export function findFuzzyPixelLeaks(
       const nameParts = s.category === 'NAME' ? splitBurnedNameParts(s.value ?? '') : [];
       return { category: s.category, raw, parts, nameParts };
     })
-    .filter((e) => e.raw.length >= 3);
+    .filter((e) => e.raw.length >= (e.category === 'NAME' ? 2 : 3));
   if (entries.length === 0) return { findings: [], issues: [] };
 
   const findings: RedactionSpan[] = [];
@@ -372,10 +372,11 @@ export function reconcileOutputAudit(
   const burnedNameParts = new Set<string>();
   for (const span of approvedSpans) {
     const raw = span.value?.trim();
-    if (raw === undefined || raw.length < 3) continue;
+    if (raw === undefined || raw.length < (span.category === 'NAME' ? 2 : 3)) continue;
     if (span.category === 'NAME') {
       for (const np of splitBurnedNameParts(raw)) burnedNameParts.add(np);
     }
+    if (raw.length < 3) continue;
     if (span.category === 'STREET_ADDRESS' && BARE_ZIP_OR_SHORT_NUM_RE.test(raw)) continue;
     const rawLower = raw.toLowerCase();
     const key = `${span.category}:${rawLower}`;
@@ -435,39 +436,32 @@ export function reconcileOutputAudit(
   if (opts.visuallyOccludedProtectedTokens !== undefined) {
     for (const t of opts.visuallyOccludedProtectedTokens) occludedKeys.add(tokenKey(t.page, t.tokenIndex));
   }
-  let protectedTokensPreserved = 0;
-  let occluded = 0;
+  let protectedTokensPreserved = 0, occluded = 0;
   for (const tok of frozenValueTokens) {
     if (occludedKeys.has(tokenKey(tok.page, tok.tokenIndex))) { occluded += 1; continue; }
     const key = `${tok.page}\0${tok.str.trim()}`;
     const count = outTokenCounts.get(key) ?? 0;
     if (count > 0) { protectedTokensPreserved += 1; outTokenCounts.set(key, count - 1); }
   }
-  const protectedTokensExpected = frozenValueTokens.length;
+  let protectedTokensExpected = frozenValueTokens.length;
   const visuallyOccluded = Math.max(occluded, opts.visuallyOccludedProtectedCount ?? 0);
   if (visuallyOccluded > 0) {
     protectedTokensPreserved = Math.max(0, protectedTokensPreserved - (visuallyOccluded - occluded));
     issues.push(`${visuallyOccluded} frozen tax value token(s) were visually occluded by a burned redaction bar.`);
   }
-
-  let unresolvedSignCount = 0;
-  let amountSignMismatches = 0;
+  let unresolvedSignCount = 0, amountSignMismatches = 0, amountMissingCount = 0;
   if (opts.inputAmountReads !== undefined && opts.inputAmountReads.length > 0) {
-    const outAmountReads = inspection.outPages.flatMap((p) =>
-      extractPageAmountReads(p, undefined, { includeInvisibleText: true }),
-    );
+    const outAmountReads = inspection.outPages.flatMap((p) => extractPageAmountReads(p, undefined, { includeInvisibleText: true }));
     const recon = reconcileDisplayedAmounts(opts.inputAmountReads, outAmountReads, opts.burnedTokenKeys ?? new Set<string>(), occludedKeys);
     unresolvedSignCount = recon.unresolvedSigns.length;
     amountSignMismatches = recon.mismatches.filter((m) => m.reason === 'sign_mismatch').length;
+    amountMissingCount = recon.mismatches.length;
     if (unresolvedSignCount > 0) issues.push(`${unresolvedSignCount} monetary amount(s) had unexplained sign-zone ink; polarity could not be verified.`);
     if (amountSignMismatches > 0) issues.push(`${amountSignMismatches} monetary amount(s) flipped sign polarity in the rebuilt output.`);
-    if (recon.mismatches.length > 0) {
-      protectedTokensPreserved = Math.min(protectedTokensPreserved, Math.max(0, protectedTokensExpected - recon.mismatches.length));
-    }
+    if (recon.expected > protectedTokensExpected) { protectedTokensExpected = recon.expected; protectedTokensPreserved = Math.max(protectedTokensPreserved, recon.preserved); }
+    if (amountMissingCount > 0) protectedTokensPreserved = Math.min(protectedTokensPreserved, Math.max(0, protectedTokensExpected - amountMissingCount));
   }
-  if (protectedTokensPreserved < protectedTokensExpected) {
-    issues.push(`${protectedTokensExpected - protectedTokensPreserved} frozen tax value token(s) were not preserved in the rebuilt output.`);
-  }
+  if (protectedTokensPreserved < protectedTokensExpected) issues.push(`${protectedTokensExpected - protectedTokensPreserved} frozen tax value token(s) were not preserved in the rebuilt output.`);
 
   const checksClean =
     leakedValueCount === 0 && leakedBytesCount === 0 && inspection.residualPatternCount === 0 &&
@@ -475,7 +469,7 @@ export function reconcileOutputAudit(
     inspection.metadataClean && visualBarsVerified && barStraddleClean && unscannedPageCount === 0;
   const hasUnresolvedReviewCondition =
     !pixelVerificationRun || unverifiedPixelPages.length > 0 || ambiguousOutputTokenCount > 0 ||
-    outputNerFindings > 0 || unresolvedSignCount > 0 || amountSignMismatches > 0 ||
+    outputNerFindings > 0 || unresolvedSignCount > 0 || amountSignMismatches > 0 || amountMissingCount > 0 ||
     protectedTokensPreserved < protectedTokensExpected;
   const verdict: AuditVerdict = !checksClean ? 'fail' : hasUnresolvedReviewCondition ? 'unverified' : 'pass';
 

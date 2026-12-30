@@ -183,8 +183,15 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
   const out: PageYearToken[] = [];
   const consumedTokenIds = new Set<number>();
 
-  // Pass 1: Identify ALL RevisionDate spans across every line and reserve their token IDs!
-  for (const { line, tokens } of rows) {
+  // Pass 1: Identify ALL RevisionDate spans (both single-line AND cross-line wrapped "(Rev. January" / "2024)")
+  // and reserve their token IDs so they can NEVER mint a CalendarYear!
+  const OPEN_REV_TAIL_RE =
+    /\(?\b(?:rev\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s*)?$/i;
+  const MONTH_WORD_RE =
+    /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?$/i;
+
+  for (let ri = 0; ri < rows.length; ri += 1) {
+    const { line, tokens } = rows[ri]!;
     if (tokens.length === 0) continue;
     // Build exact char ranges for tokens on this line.
     const ranges: { readonly token: SurvivingToken; readonly start: number; readonly end: number }[] = [];
@@ -211,6 +218,35 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
         tokenIds: spanTokens.map((t) => t.id),
         bounds: lineBounds(spanTokens),
       });
+    }
+
+    // Wrapped cross-line revision date: e.g. "(Rev. January" on row ri and "2024)" on row ri+1 (or ri+2).
+    const openMatch = OPEN_REV_TAIL_RE.exec(line.text);
+    if (openMatch !== null) {
+      const mStart = openMatch.index;
+      const headToks = ranges.filter((r) => r.end > mStart).map((r) => r.token);
+      const headRect = headToks.length > 0 ? lineBounds(headToks) : line.bounds;
+      for (let k = ri + 1; k < Math.min(rows.length, ri + 3); k += 1) {
+        const nextRow = rows[k]!;
+        for (const nt of nextRow.tokens) {
+          if (consumedTokenIds.has(nt.id)) continue;
+          const dy = nt.rect.y - (headRect.y + headRect.h);
+          if (dy < -4 || dy > Math.max(headRect.h * 3, 28)) continue;
+          const clean = nt.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
+          if (YEAR_TOKEN_RE.test(clean) || /^(?:\d{1,2}[-/])?(?:19|20)\d{2}$/.test(clean)) {
+            const combined = [...headToks, nt];
+            for (const t of combined) consumedTokenIds.add(t.id);
+            out.push({
+              kind: 'revisionDate',
+              revision: mintRevisionDate(`${openMatch[0].trim()} ${nt.text.trim()}`),
+              page: page.pageIndex + 1,
+              tokenIds: combined.map((t) => t.id),
+              bounds: lineBounds(combined),
+            });
+            break;
+          }
+        }
+      }
     }
   }
 
@@ -289,6 +325,9 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
         if (!YEAR_TOKEN_RE.test(clean)) continue;
         const prevWindow = tokens.slice(Math.max(0, ti - 3), ti).map((p) => p.text).join(' ');
         if (NON_CALENDAR_YEAR_CTX_RE.test(prevWindow)) continue;
+        // Reject parenthesized month-year strings like "(January 2024)" without an explicit calendar-year label.
+        const prevTokClean = ti > 0 ? tokens[ti - 1]!.text.replace(/^[(\s]+|[)\s:.,]+$/g, '') : '';
+        if (MONTH_WORD_RE.test(prevTokClean)) continue;
         consumedTokenIds.add(t.id);
         out.push({
           kind: 'calendarYear',

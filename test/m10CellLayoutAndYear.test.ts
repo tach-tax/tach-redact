@@ -246,7 +246,7 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     ] as const;
 
     const hShifts = [-20, -8, 0, 12, 24];
-    const pitches = [24, 34, 44];
+    const pitches = [28, 36, 46];
     const fontPairs: readonly (readonly [number, number])[] = [[6, 11], [8, 10], [10, 12]];
     const blankModes = ['filled', 'targetBlank', 'rightAlignedBaseline'] as const;
     const neighborVals = ['$7,440.00', '$999,888.77'] as const;
@@ -294,7 +294,7 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
 
                 if (mode === 'targetBlank') {
                   if (gotVal !== undefined) wrongAttributions += 1;
-                } else if (gotVal !== undefined && gotVal !== form.targetVal) {
+                } else if (gotVal !== form.targetVal) {
                   wrongAttributions += 1;
                 }
               }
@@ -308,6 +308,64 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
 
     expect(totalLayouts).toBe(1080);
     expect(wrongAttributions, '1,080-layout oracle had wrong attributions!').toBe(0);
+
+    // Opus P1-1 & Astra P0-6: Abbreviated ("4 Social security tax") and wrapped ("4 Social security" / "tax withheld")
+    // competing captions MUST create cell boundaries so blank Box 2 NEVER steals Box 4 ($7,440.00)!
+    const abbrevAndWrappedCases = [
+      buildLayoutPage([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+        { text: '2 Federal income tax withheld', x: 420, y: 180, size: 6 },
+        { text: '4 Social security tax', x: 420, y: 204, size: 6 },
+        { text: '$7,440.00', x: 420, y: 214, size: 11 },
+      ]),
+      buildLayoutPage([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+        { text: '2 Federal income tax withheld', x: 420, y: 180, size: 6 },
+        { text: '4 Social security', x: 420, y: 204, size: 6 },
+        { text: 'tax withheld', x: 420, y: 212, size: 6 },
+        { text: '$7,440.00', x: 420, y: 222, size: 11 },
+      ]),
+    ];
+    for (const pg of abbrevAndWrappedCases) {
+      const box2Read = extractFormBoxReads(pg).boxReads.find((r) => r.box === '2');
+      expect(box2Read?.kind, 'Blank Box 2 stole Box 4 across abbreviated/wrapped caption!').toBe('blank');
+    }
+
+    // Opus P0-3 & P1-3 & Astra P0-5: prepare uses canonical DisplayedAmount sign parser (no sign flip, no false blank!)
+    const signCases: readonly [string, number][] = [
+      ['1 Interest income $1,250.00 -', -125000],
+      ['1 Interest income -$ 1,250.00', -125000],
+      ['1 Interest income – $1,250.00', -125000],
+      ['1 Interest income $ (1,250.00)', -125000],
+    ];
+    for (const [lineText, expectedCents] of signCases) {
+      const pg = buildLayoutPage([
+        { text: 'Form 1099-INT Interest Income 2025', x: 40, y: 40, size: 11 },
+        { text: lineText, x: 40, y: 180, size: 10 },
+      ]);
+      const read = extractFormBoxReads(pg).boxReads.find((r) => r.box === '1');
+      expect(read?.kind, `Expected read for "${lineText}"`).toBe('read');
+      if (read?.kind === 'read') expect(read.cents, `Wrong sign for "${lineText}"`).toBe(expectedCents);
+    }
+    // Left-column trailing dash ("Acct type -") NEVER flips right-column Box 1 ($1,250.00) negative!
+    const leftDashPg = buildLayoutPage([
+      { text: 'Form 1099-INT Interest Income 2025', x: 40, y: 40, size: 11 },
+      { text: 'Acct type -', x: 40, y: 196, size: 10 },
+      { text: '1 Interest income', x: 260, y: 180, size: 9 },
+      { text: '$1,250.00', x: 260, y: 196, size: 10 },
+    ]);
+    const leftDashRead = extractFormBoxReads(leftDashPg).boxReads.find((r) => r.box === '1');
+    expect(leftDashRead?.kind).toBe('read');
+    if (leftDashRead?.kind === 'read') expect(leftDashRead.cents).toBe(125000);
+
+    // Astra P1-12 & Opus P2: Wrapped "(Rev. January" / "2024)" and "(January 2024)" NEVER mint CalendarYear!
+    const wrappedRev = buildLayoutPage([
+      { text: 'Form 1099-DIV (Rev. January', x: 40, y: 40, size: 10 },
+      { text: '2024)', x: 40, y: 54, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([wrappedRev])).toBeUndefined();
+    const monthYearOnly = buildLayoutPage([{ text: 'Form 1099-DIV (January 2024)', x: 40, y: 40, size: 10 }]);
+    expect(resolveDocumentCalendarYear([monthYearOnly])).toBeUndefined();
 
     // RevisionDate vs CalendarYear invariance across 12 revision formats x calendar year placements
     const revFormats = [

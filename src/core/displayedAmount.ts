@@ -1,12 +1,9 @@
 import {
-  asUprightBBox,
-  bboxFromToken,
-  bboxUnion,
-  groupTokensIntoLines,
-  unrotateBBoxFromUpright,
+  asUprightBBox, bboxFromToken, bboxUnion, groupTokensIntoLines, unrotateBBoxFromUpright,
 } from './geometry.ts';
+import type { SurvivingToken } from './document.ts';
 import { buildInkMask, removeGridRules } from './inkMap.ts';
-import { SEGMENT_IDENTIFIER_CUE_RE, normalizeTextDashesAndMasks } from './captions.ts';
+import { normalizeTextDashesAndMasks } from './captions.ts';
 import type { BBox, LumaImage, PageData, PageToken, RotationDegrees } from './types.ts';
 
 declare const SignedCentsBrand: unique symbol;
@@ -112,6 +109,10 @@ export function parseMoneyToken(
     inlineSign = 'negative';
     style = 'paren';
     body = body.slice(1, -1).trim();
+  } else if (body.startsWith('$(') && body.endsWith(')')) {
+    inlineSign = 'negative';
+    style = 'paren';
+    body = `$${body.slice(2, -1).trim()}`;
   } else if (body.startsWith('-')) {
     inlineSign = 'negative';
     style = 'minus';
@@ -181,17 +182,23 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
   const rh = y1 - y0;
   if (rw < 3 || rh < 2) return false;
 
-  // Compute local background luma from the top/bottom border of the zone so tinted/shaded cells don't false-trigger.
-  let bgSum = 0;
-  let bgCount = 0;
+  // Adaptive background + noise check: catches faint gray-0.94 minus signs (luma ~240) on clean white paper
+  // while rejecting 2x2 speckle noise on degraded scans!
+  let bgSum = 0, bgCount = 0, bgMin = 255, bgMax = 0;
   const { data, width } = ctx.luma;
   for (let x = x0; x < x1; x += 1) {
-    bgSum += data[y0 * width + x] ?? 255;
-    bgSum += data[(y1 - 1) * width + x] ?? 255;
-    bgCount += 2;
+    const t = data[y0 * width + x] ?? 255;
+    const b = data[(y1 - 1) * width + x] ?? 255;
+    bgSum += t + b; bgCount += 2;
+    if (t < bgMin) bgMin = t; if (b < bgMin) bgMin = b;
+    if (t > bgMax) bgMax = t; if (b > bgMax) bgMax = b;
   }
   const bgLuma = bgCount > 0 ? bgSum / bgCount : 255;
-  const contrastCutoff = Math.min(SIGN_CHECK_LUMA_THRESHOLD, Math.round(bgLuma - 18));
+  const bgNoise = bgMax - bgMin;
+  const contrastCutoff =
+    bgNoise <= 4 && bgLuma >= 250
+      ? Math.min(SIGN_CHECK_LUMA_THRESHOLD, Math.round(bgLuma - 10))
+      : Math.min(240, Math.round(bgLuma - Math.max(18, bgNoise * 1.5)));
 
   // Scan the vertical middle band (where minus signs and parens live) for a contiguous sign stroke.
   const midY0 = y0 + Math.floor(rh * 0.15);
@@ -315,25 +322,39 @@ export function extractPageAmountReads(
       const parsed = parseMoneyToken(tok.str, page.ocrUsed);
       if (parsed === null) continue;
 
-      // Never treat an explicitly labelled ID (e.g. "Employee ID 8421.90") as a DisplayedAmount.
-      const prefixText = line.tokens.slice(Math.max(0, i - 4), i).map((t) => t.str).join(' ');
-      if (SEGMENT_IDENTIFIER_CUE_RE.test(prefixText) && !tok.str.includes('$')) continue;
-
       const glyphTokens: PageToken[] = [tok];
       let signKind = parsed.inlineSign;
       let signStyle = parsed.style;
       const signMarkKeys: string[] = [];
 
+      // Attach immediate detached '$' to the left (e.g. "$ (1,250.00)" or "$ 1,250.00").
+      let leadIdx = i;
+      if (!tok.str.includes('$') && leadIdx > 0) {
+        const left = line.tokens[leadIdx - 1]!;
+        const gap = tok.x - (left.x + left.w);
+        if (left.str.trim() === '$' && gap >= -2 && gap <= Math.max(tok.fontSize * 1.8, 16)) {
+          glyphTokens.unshift(left);
+          leadIdx -= 1;
+        }
+      }
+
       if (signKind !== 'none') {
         signMarkKeys.push(tokKey(page.pageIndex, tok.tokenIndex));
       } else {
-        // Check detached sign token immediately to the left (up to 26pt gap; reproduces 16pt Form 8949 gap!).
-        const prev = i > 0 ? line.tokens[i - 1] : undefined;
+        // Check detached sign token immediately to the left (up to 26pt gap; NEVER bound to an earlier word across a gap!).
+        const leadTok = glyphTokens[0]!;
+        const prev = leadIdx > 0 ? line.tokens[leadIdx - 1] : undefined;
+        const prev2 = leadIdx > 1 ? line.tokens[leadIdx - 2] : undefined;
         const maxSignGap = Math.max(tok.fontSize * 2.6, 26);
         if (prev !== undefined) {
-          const gap = tok.x - (prev.x + prev.w);
+          const gap = leadTok.x - (prev.x + prev.w);
           const prevTrim = prev.str.trim();
-          if (gap >= -2 && gap <= maxSignGap) {
+          const boundToEarlierWord =
+            prev2 !== undefined &&
+            /\p{L}$/u.test(prev2.str.trim()) &&
+            gap > 10 &&
+            prev.x - (prev2.x + prev2.w) < gap * 0.4;
+          if (gap >= -2 && gap <= maxSignGap && !boundToEarlierWord) {
             if (DETACHED_MINUS_RE.test(prevTrim)) {
               signKind = 'negative';
               signStyle = 'minus';
@@ -356,11 +377,11 @@ export function extractPageAmountReads(
             }
           }
         }
-        // Check trailing detached minus (accounting style: "$1,250.00 -")
+        // Check trailing detached minus (accounting style: "$1,250.00 -" or "1,250.00 -")
         if (signKind === 'none' && i + 1 < line.tokens.length) {
           const next = line.tokens[i + 1]!;
           const nextGap = next.x - (tok.x + tok.w);
-          if (nextGap >= -2 && nextGap <= Math.max(tok.fontSize * 1.2, 12) && /^[-−]$/.test(next.str.trim())) {
+          if (nextGap >= -2 && nextGap <= Math.max(tok.fontSize * 1.4, 14) && /^[-−–—]$/.test(next.str.trim())) {
             signKind = 'negative';
             signStyle = 'minus';
             glyphTokens.push(next);
@@ -426,9 +447,37 @@ export function extractPageAmountReads(
   return Object.freeze(reads);
 }
 
+/** Canonical signed amount extraction over surviving audited tokens (shared by prepare.ts — single sign parser!). */
+export function extractSurvivingAmountReads(
+  tokens: readonly SurvivingToken[],
+  pageIndex: number,
+  width: number,
+  height: number,
+): readonly { readonly read: DisplayedAmount; readonly tokens: readonly SurvivingToken[] }[] {
+  const byId = new Map(tokens.map((t) => [t.id, t]));
+  const pageData: PageData = {
+    pageIndex, width, height, rawCharCount: 0, isImageOnly: false, ocrUsed: false,
+    tokens: tokens.map((t) => ({
+      str: t.text, x: t.rect.x, y: t.rect.y, w: t.rect.w, h: t.rect.h,
+      fontSize: Math.max(t.rect.h, 6), page: pageIndex, tokenIndex: t.id,
+      provenance: t.source === 'ocr' ? 'ocr' : 'text',
+    })),
+  };
+  const out: { readonly read: DisplayedAmount; readonly tokens: readonly SurvivingToken[] }[] = [];
+  for (const ar of extractPageAmountReads(pageData)) {
+    if (ar.kind !== 'amount') continue;
+    const matched = ar.amount.glyphs
+      .map((k) => byId.get(Number(k.split(':')[1])))
+      .filter((t): t is SurvivingToken => t !== undefined);
+    if (matched.length > 0) out.push({ read: ar.amount, tokens: matched });
+  }
+  return out;
+}
+
 /**
  * Reconciles frozen input `AmountRead` obligations against output `AmountRead` observations
- * strictly by exact signed cents and position (NEVER normalizing to absolute values).
+ * by POSITIONAL identity FIRST (tight row/column bounds) and exact signed cents SECOND,
+ * so nearby rows can NEVER trade opposite signs (kills Astra P0-3 & P0-01).
  */
 export function reconcileDisplayedAmounts(
   inputReads: readonly AmountRead[],
@@ -449,54 +498,46 @@ export function reconcileDisplayedAmounts(
   for (const read of inputReads) {
     if (read.kind === 'unresolvedSign') {
       const wasBurned = read.glyphKeys.every((k) => burnedKeys.has(k));
-      if (!wasBurned) {
-        expected += 1;
-        unresolvedSigns.push(read);
-      }
+      if (!wasBurned) { expected += 1; unresolvedSigns.push(read); }
       continue;
     }
 
     const amt = read.amount;
     expected += 1;
-    const isBurnedOrOccluded = amt.glyphs.some((k) => burnedKeys.has(k) || occludedKeys?.has(k) === true);
-    if (isBurnedOrOccluded) {
+    if (amt.glyphs.some((k) => burnedKeys.has(k) || occludedKeys?.has(k) === true)) {
       mismatches.push({ input: amt, reason: 'burned' });
       continue;
     }
 
-    // Match by exact signed cents + nearest position on the same page.
+    // Match by POSITION FIRST (regardless of sign!) within tight vertical row tolerance so nearby rows NEVER swap signs.
+    const maxDy = Math.max(amt.bbox.h * 1.5, 13);
+    const maxDx = Math.max(amt.bbox.w * 1.5, 95);
     let bestIdx = -1;
     let bestDist = Infinity;
     for (let j = 0; j < outAmounts.length; j += 1) {
       if (usedOut.has(j)) continue;
       const cand = outAmounts[j]!;
-      if (cand.page !== amt.page || cand.cents !== amt.cents) continue;
+      if (cand.page !== amt.page) continue;
+      if (Math.abs(cand.cents) !== Math.abs(amt.cents)) continue;
       const dx = Math.abs(cand.bbox.x - amt.bbox.x);
       const dy = Math.abs(cand.bbox.y - amt.bbox.y);
-      const dist = dx + dy * 1.5;
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestIdx = j;
-      }
+      if (dy > maxDy || dx > maxDx) continue;
+      const dist = dx + dy * 2;
+      if (dist < bestDist) { bestDist = dist; bestIdx = j; }
     }
 
-    if (bestIdx >= 0 && bestDist <= 160) {
+    if (bestIdx >= 0) {
       usedOut.add(bestIdx);
-      preserved += 1;
+      const cand = outAmounts[bestIdx]!;
+      if (cand.cents === amt.cents) {
+        preserved += 1;
+      } else {
+        mismatches.push({ input: amt, reason: 'sign_mismatch' });
+      }
       continue;
     }
 
-    // Detect explicit sign flip at the same position (e.g. -$1,250.00 -> +$1,250.00).
-    const flippedAtSamePos = outAmounts.some(
-      (cand, j) =>
-        !usedOut.has(j) &&
-        cand.page === amt.page &&
-        Math.abs(cand.cents) === Math.abs(amt.cents) &&
-        cand.cents !== amt.cents &&
-        Math.abs(cand.bbox.x - amt.bbox.x) <= 45 &&
-        Math.abs(cand.bbox.y - amt.bbox.y) <= 28,
-    );
-    mismatches.push({ input: amt, reason: flippedAtSamePos ? 'sign_mismatch' : 'missing' });
+    mismatches.push({ input: amt, reason: 'missing' });
   }
 
   return { expected, preserved, unresolvedSigns, mismatches };

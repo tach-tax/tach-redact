@@ -82,7 +82,7 @@ export const BIRTH_CUE_RE = /\b(?:birth\w*|d\.?o\.?b\.?|born)\b/i;
 export const OMB_LINE_RE = /\bomb\b/i;
 export const EMPLOYER_STATE_ID_LINE_RE = /\bemployer(?:'s|s)?\s+state\s+id\b|\bbox\s*15\b/i;
 export const SEGMENT_IDENTIFIER_CUE_RE =
-  /\b(?:ssn|tin|itin|social\s+security|account|acct\.?|a\/c|id|identifier|badge|pin|routing|aba|loan|policy|member|client|customer|control|passport|licen[cs]e|ending|last\s+4|last\s+four|clock|(?:employee|participant|student|case|reference|ref\.?|file|claim|serial|tracking|confirmation)\s*(?:number|no\.?|#))(?!\w)/i;
+  /\b(?:ssn|tin|itin|social\s+security(?!\s+(?:wages|tips|tax|medicare|benefits))|account|acct\.?|a\/c|id|identifier|badge|pin|routing|aba|loan|policy|member|client|customer|control|passport|licen[cs]e|ending|last\s+4|last\s+four|clock|(?:employee|participant|student|case|reference|ref\.?|file|claim|serial|tracking|confirmation)\s*(?:number|no\.?|#|id))(?!\w)/i;
 
 export const FUZZY_STREET_WORDS: ReadonlySet<string> = new Set([
   'street', 'avenue', 'boulevard', 'drive', 'terrace', 'court', 'place', 'circle',

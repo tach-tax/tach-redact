@@ -253,15 +253,17 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
 
         const occs = findHeaderOccurrencesOnLine(line, sig);
         for (const occ of occs) {
-          // Check same-column duplicate (e.g., two-line title "Form W-2" + "Wage and Tax Statement" within 45pt)
-          const priorSameCol = rawHits.find(
-            (h) => h.label === occ.label && Math.abs(h.x - occ.x) < 120,
-          );
-          if (priorSameCol !== undefined) {
-            const dy = Math.abs(occ.y - priorSameCol.y);
-            // Subtitle line of the same form header (not an explicit repeated form code) within 45pt -> deduplicate.
-            if (dy < 16 || (!occ.explicitCode && dy < 48)) continue;
-            // Footer/copy boilerplate with no trailing body lines -> ignore.
+          // Astra P1-11: Check against ANY nearby same-column header (not just the first one!),
+          // so stacked 2-line titles on 3-up W-2s deduplicate each panel's subtitle cleanly!
+          const sameColHits = rawHits.filter((h) => h.label === occ.label && Math.abs(h.x - occ.x) < 120);
+          if (sameColHits.some((h) => Math.abs(occ.y - h.y) < 16 || (!occ.explicitCode && Math.abs(occ.y - h.y) < 48))) {
+            continue;
+          }
+          const lastSameCol = sameColHits[sameColHits.length - 1];
+          if (lastSameCol !== undefined) {
+            // Opus P0-1: Only treat a trailing form title as a non-instance footer if there are NO trailing body lines
+            // AND no new form-body anchor appeared between the previous title and this one (bottom-titled 2-up/3-up W-2s
+            // HAVE a full form body between prior title and bottom title!).
             const trailingBodyLines = lines.slice(li + 1).filter(
               (nl) =>
                 nl.text.trim().length > 0 &&
@@ -269,7 +271,14 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
                   nl.text,
                 ),
             );
-            if (trailingBodyLines.length === 0) continue;
+            const hasNewFormBodyBetween = lines.some(
+              (ml) =>
+                ml.y > lastSameCol.y + 12 &&
+                ml.y < occ.y - 8 &&
+                Math.abs(ml.x - occ.x) < 260 &&
+                FULL_FORM_START_HEADER_RE.test(ml.text),
+            );
+            if (trailingBodyLines.length === 0 && !hasNewFormBodyBetween) continue;
           }
           rawHits.push(occ);
         }
@@ -327,11 +336,23 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       EXPLICIT_CONTINUATION_RE.test(pageText) &&
       !FULL_FORM_START_HEADER_RE.test(pageText);
 
+    // Opus P0-1: Detect bottom-titled multi-up forms (official IRS W-2 prints "Form W-2 Wage and Tax Statement"
+    // at the BOTTOM of each panel!). When form-body anchors appear strictly above the first band's title,
+    // each band owns the vertical panel ABOVE its bottom title instead of below it!
+    const bottomTitled =
+      bands.length > 1 &&
+      lines.some((l) => l.y < bands[0]!.yMin - 24 && FULL_FORM_START_HEADER_RE.test(l.text));
+
     for (let bi = 0; bi < bands.length; bi += 1) {
       const band = bands[bi]!;
+      const prevBand = bi > 0 ? bands[bi - 1] : undefined;
       const nextBand = bands[bi + 1];
-      const yMin = bi === 0 ? 0 : Math.max(0, band.yMin - 8);
-      const yMax = nextBand !== undefined ? Math.max(yMin + 10, nextBand.yMin - 6) : page.height;
+      const yMin = bottomTitled
+        ? bi === 0 ? 0 : Math.min(page.height, prevBand!.yMin + 14)
+        : bi === 0 ? 0 : Math.max(0, band.yMin - 8);
+      const yMax = bottomTitled
+        ? nextBand === undefined ? page.height : Math.max(yMin + 10, band.yMin + 14)
+        : nextBand !== undefined ? Math.max(yMin + 10, nextBand.yMin - 6) : page.height;
       band.hits.sort((a, b) => a.x - b.x);
 
       for (let ci = 0; ci < band.hits.length; ci += 1) {
@@ -423,53 +444,30 @@ export function evaluateFormMinimums(
           else if (box.category === 'STREET_ADDRESS' && box.source !== 'pattern') addr += 1;
         }
 
-        // Strict single-type per instance (and exhaustive FORM_FLOORS lookup).
         for (const rawType of inst.formTypes) {
-          if (!isKnownFormType(rawType)) {
-            misses.push({ formType: rawType, pageIndex: inst.pageIndex, missing: ['UNCONFIGURED_FORM_FLOOR'] });
-            continue;
-          }
+          if (!isKnownFormType(rawType)) { misses.push({ formType: rawType, pageIndex: inst.pageIndex, missing: ['UNCONFIGURED_FORM_FLOOR'] }); continue; }
           const floor = FORM_FLOORS[rawType];
           const missing: string[] = [];
           const minTins = rawType === '1040' && inst.minTins !== undefined ? inst.minTins : 1;
-          const depRows =
-            rawType === '1040' && inst.expectedPersonRows !== undefined
-              ? inst.expectedPersonRows.filter((r) => r.role === 'dependent')
-              : [];
+          const depRows = rawType === '1040' && inst.expectedPersonRows !== undefined ? inst.expectedPersonRows.filter((r) => r.role === 'dependent') : [];
           const boxCenterInRow = (b: PublicRedactionBox, row: { readonly yMin: number; readonly yMax: number }): boolean => {
             const cy = b.bbox.y + b.bbox.h * 0.5;
             return cy >= row.yMin && cy <= row.yMax;
           };
-          const effectiveTin =
-            depRows.length > 0
-              ? regionBoxes.filter(
-                  (b) =>
-                    (b.category === 'SSN' || b.category === 'ITIN') &&
-                    !depRows.some((dr) => boxCenterInRow(b, dr)),
-                ).length
-              : tin;
-
-          if (floor.requireTin && effectiveTin < minTins) {
-            missing.push(minTins > 1 ? `SSN/ITIN (expected >= ${minTins})` : 'SSN/ITIN');
-          }
+          const effectiveTin = depRows.length > 0
+            ? regionBoxes.filter((b) => (b.category === 'SSN' || b.category === 'ITIN') && !depRows.some((dr) => boxCenterInRow(b, dr))).length
+            : tin;
+          if (floor.requireTin && effectiveTin < minTins) missing.push(minTins > 1 ? `SSN/ITIN (expected >= ${minTins})` : 'SSN/ITIN');
           if (floor.requireName && name < 1) missing.push('NAME');
           if (floor.requireStreetAddress && addr < 1) missing.push('STREET_ADDRESS');
-
           if (rawType === '1040' && inst.expectedPersonRows !== undefined) {
             for (const row of inst.expectedPersonRows) {
               const rowBoxes = regionBoxes.filter((b) => boxCenterInRow(b, row));
-              if (row.requireName !== false && !rowBoxes.some((b) => b.category === 'NAME')) {
-                missing.push(`${row.role} NAME`);
-              }
-              if (row.requireTin && !rowBoxes.some((b) => b.category === 'SSN' || b.category === 'ITIN')) {
-                missing.push(`${row.role} SSN/ITIN`);
-              }
+              if (row.requireName !== false && !rowBoxes.some((b) => b.category === 'NAME')) missing.push(`${row.role} NAME`);
+              if (row.requireTin && !rowBoxes.some((b) => b.category === 'SSN' || b.category === 'ITIN')) missing.push(`${row.role} SSN/ITIN`);
             }
           }
-
-          if (missing.length > 0) {
-            misses.push({ formType: rawType, pageIndex: inst.pageIndex, missing: [...new Set(missing)] });
-          }
+          if (missing.length > 0) misses.push({ formType: rawType, pageIndex: inst.pageIndex, missing: [...new Set(missing)] });
         }
       }
     }

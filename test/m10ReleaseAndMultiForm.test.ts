@@ -76,6 +76,28 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       });
       expect(stackedRes.verdict, 'Second 1099-DIV 32pt lower MUST NOT borrow masks from first 1099-DIV!').not.toBe('verified');
       expect(stackedRes.withheld).toBe(true);
+
+      // Opus P0-1: Bottom-titled 2-up W-2 (official IRS W-2 puts title at BOTTOM of each panel!)
+      // Form 1 is complete; Form 2 has GRANT PAGE with NO SSN -> MUST NOT verify or leak GRANT PAGE!
+      const bottomTitled2Up = await buildLinesPdf([
+        { text: "a Employee's social security number: 900-00-1234", x: 40, y: 50, size: 9 },
+        { text: "e Employee's name: ALEXANDER J VANCE", x: 40, y: 70, size: 9 },
+        { text: '742 EVERGREEN TERRACE, SAN FRANCISCO, CA 94105', x: 40, y: 86, size: 9 },
+        { text: '1 Wages $120,000.00', x: 40, y: 110, size: 9 },
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 220, size: 10 },
+        // Second W-2 panel below (incomplete: NO SSN, unlabelled GRANT PAGE, bottom title at y=460!)
+        { text: "a Employee's social security number", x: 40, y: 280, size: 9 },
+        { text: 'GRANT PAGE', x: 40, y: 310, size: 10 },
+        { text: '1 Wages $95,000.00', x: 40, y: 340, size: 9 },
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 460, size: 10 },
+      ]);
+      const btRes = await redactPdf(bottomTitled2Up, managed.adapters, {
+        enableNer: true,
+        ocrMode: 'auto',
+        verifyOutputPixels: true,
+      });
+      expect(btRes.verdict, 'Bottom-titled 2-up W-2 MUST NOT borrow Form 1 masks to verify incomplete Form 2!').not.toBe('verified');
+      expect(btRes.withheld).toBe(true);
     } finally {
       await managed.dispose();
     }
@@ -192,6 +214,8 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     const relVer = sealRelease(ver);
     expect(relVer.verdict).toBe('verified');
     if (relVer.verdict === 'verified') expect(PrivacyClear.is(relVer.privacy)).toBe(true);
+    // Opus P2: PrivacyClear bound to one PDF payload CANNOT authorize different bytes!
+    expect(() => sealRelease({ ...ver, pdf: new Uint8Array([1, 2, 3, 4]) })).toThrow(TypeError);
 
     const rev = await redactPdf(bytes, { pdf, canvas, ocr: mockOcr, ner }, { ocrMode: 'never', enableNer: false });
     expect(rev.verdict).toBe('review');

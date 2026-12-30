@@ -45,16 +45,32 @@ export interface PrivacyClearChecks {
   readonly formsCovered: true;
 }
 
+function fingerprintBytes(bytes: Uint8Array): string {
+  // Deterministic 128-bit dual FNV-1a fingerprint (zero Node crypto imports; browser-safe).
+  let h1 = 0xcbf29ce484222325n;
+  let h2 = 0x84222325cbf29ce4n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    const b = BigInt(bytes[i]!);
+    h1 = ((h1 ^ b) * 0x100000001b3n) & mask;
+    h2 = ((h2 ^ (b + BigInt(i & 0xff))) * 0x100000001b3n) & mask;
+  }
+  return `${bytes.byteLength}:${h1.toString(16)}:${h2.toString(16)}`;
+}
+
 /**
  * Sealed proof that EVERY compulsory privacy check (ink, output pixels, NER, per-instance form floors)
- * ran and passed. Cannot be minted if any required check was skipped, disabled, or failed.
+ * ran and passed for one specific output byte payload. Cannot be minted outside finalization or reused
+ * across different PDF bytes.
  */
 export class PrivacyClear {
   readonly #checks: PrivacyClearChecks;
+  readonly #bytesFingerprint: string;
 
-  constructor(key: typeof privacyIssuer, checks: PrivacyClearChecks) {
+  constructor(key: typeof privacyIssuer, checks: PrivacyClearChecks, pdfBytes: Uint8Array) {
     if (key !== privacyIssuer) throw new TypeError('Only finalization can mint PrivacyClear.');
     this.#checks = Object.freeze({ ...checks });
+    this.#bytesFingerprint = fingerprintBytes(pdfBytes);
     Object.freeze(this);
   }
 
@@ -64,6 +80,10 @@ export class PrivacyClear {
 
   static is(value: unknown): value is PrivacyClear {
     return typeof value === 'object' && value !== null && #checks in value;
+  }
+
+  static matchesBytes(value: unknown, pdfBytes: Uint8Array): value is PrivacyClear {
+    return PrivacyClear.is(value) && value.#bytesFingerprint === fingerprintBytes(pdfBytes);
   }
 }
 
@@ -110,7 +130,9 @@ function canMintPrivacyClear(
 /** Projects a sealed `RedactResult` into the strict `Release` union where `withheld` has zero byte/preview fields. */
 export function sealRelease(result: RedactResult): Release {
   if (result.verdict === 'verified') {
-    if (!PrivacyClear.is(result.privacy)) throw new TypeError('Verified release requires PrivacyClear.');
+    if (!PrivacyClear.matchesBytes(result.privacy, result.pdf)) {
+      throw new TypeError('Verified release requires a PrivacyClear bound to these exact PDF bytes.');
+    }
     return {
       verdict: 'verified',
       privacy: result.privacy,
@@ -120,7 +142,9 @@ export function sealRelease(result: RedactResult): Release {
     };
   }
   if (result.verdict === 'review' && !result.privacyUncertain) {
-    if (!PrivacyClear.is(result.privacy)) throw new TypeError('Fidelity preview release requires PrivacyClear.');
+    if (!PrivacyClear.matchesBytes(result.privacy, result.previewPdf)) {
+      throw new TypeError('Fidelity preview release requires a PrivacyClear bound to these exact preview bytes.');
+    }
     return {
       verdict: 'review',
       privacy: result.privacy,
@@ -203,7 +227,7 @@ export function finalizeRedaction(
   }
 
   const privacyClear = canMintPrivacyClear(evidence, conditions)
-    ? new PrivacyClear(privacyIssuer, { inkChecked: true, pixelsVerified: true, nerRan: true, formsCovered: true })
+    ? new PrivacyClear(privacyIssuer, { inkChecked: true, pixelsVerified: true, nerRan: true, formsCovered: true }, burned.pdfBytes)
     : null;
 
   if (effectiveAssurance.level === 'review') {
