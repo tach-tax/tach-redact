@@ -484,6 +484,76 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         expect(scanOutputPageIndependently(acctPg, { redactEin: false }).ambiguousCount, `${acctTok} must not trigger witness hold`).toBe(0);
       }
 
+      // 3d. Round-10 Seam C regressions (Opus P1-1, Codex P0-2, Codex P1-2, Opus P2 #3):
+      // 1. Comma-grouped & trailing-dash labelled IDs ("Employee ID 48,213", "1,048,213", "Participant ID 4821.33-") -> identifier!
+      for (const [tokens, target] of [
+        [[
+          { str: 'Employee', x: 40, y: 100, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 86, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '48,213', x: 100, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ], '48,213'],
+        [[
+          { str: 'Employee', x: 40, y: 100, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 86, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1,048,213', x: 100, y: 100, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ], '1,048,213'],
+        [[
+          { str: 'Employee', x: 40, y: 100, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 86, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '48,213', x: 40, y: 116, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ], '48,213'],
+        [[
+          { str: 'Participant', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 92, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '4821.33-', x: 106, y: 100, w: 38, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ], '4821.33-'],
+      ] as const) {
+        const pg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false, tokens };
+        expect(classifyPageTokens(pg, { redactEin: false }).find((c) => c.text === target)?.tokenClass, `${target} must be identifier`).toBe('identifier');
+        expect(scanOutputPageIndependently(pg, { redactEin: false }).findings.some((f) => f.token.str === target), `witness must flag ${target}`).toBe(true);
+      }
+
+      // 2. Codex P0-2: "Box 15" / "OMB No." NEVER exempt preceding personal-data tokens!
+      for (const [tokens, target] of [
+        [[
+          { str: 'Participant', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 93, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1250', x: 108, y: 100, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'Box', x: 137, y: 100, w: 18, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: '15', x: 160, y: 100, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        ], '1250'],
+        [[
+          { str: 'Born', x: 40, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '3-1985', x: 67, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'Box', x: 104, y: 100, w: 18, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '15', x: 127, y: 100, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        ], '3-1985'],
+        [[
+          { str: 'Participant', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 93, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1545-1234', x: 108, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'OMB', x: 161, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: 'No.', x: 188, y: 100, w: 14, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+          { str: '1545-0008', x: 207, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        ], '1545-1234'],
+      ] as const) {
+        const pg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false, tokens };
+        expect(classifyPageTokens(pg, { redactEin: false }).find((c) => c.text === target)?.tokenClass, `${target} leaked via Box 15 / OMB!`).toBe('ambiguous');
+        expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount, `witness missed ${target}!`).toBeGreaterThanOrEqual(1);
+      }
+
+      // 3. End-to-end W-2 with Employee ID 48,213 and Participant ID 8421.90 verifies cleanly with BOTH IDs scrubbed (Opus P1-1 + Codex P1-2)!
+      const labelledNumericIdsPdf = await buildW2WithEmployeeAndExtra('ALEXANDER J VANCE', [
+        { text: 'Employee ID 48,213', x: 40, y: 390 },
+        { text: 'Participant ID 8421.90', x: 40, y: 406 },
+      ]);
+      const rLabNum = await redactPdf(labelledNumericIdsPdf, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(rLabNum.verdict, `Labelled numeric IDs should scrub and verify: ${JSON.stringify(rLabNum.report.assurance)}`).toBe('verified');
+      if (rLabNum.verdict === 'verified') {
+        expect(rLabNum.auditedText).not.toContain('48,213');
+        expect(rLabNum.auditedText).not.toContain('8421.90');
+      }
+
       // 4. Opus P2 (2nd row of Participant ID decimal column): BOTH row 1 and row 2 MUST classify as identifier!
       const pTwoRowId: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,

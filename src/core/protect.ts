@@ -698,7 +698,7 @@ function isAllowedProtectedOverride(candidate: RedactionSpan, prot: ProtectedSpa
   if (
     candidate.category === 'ACCOUNT_NUMBER' &&
     (candidate.source === 'spatial' || candidate.anchorLabel !== undefined) &&
-    (prot.kind === 'SHARE_COUNT' || prot.kind === 'CUSIP' || prot.kind === 'ISIN')
+    (prot.kind === 'SHARE_COUNT' || prot.kind === 'CUSIP' || prot.kind === 'ISIN' || (prot.kind === 'DOLLAR' && !prot.label.includes('$')))
   ) {
     return true;
   }

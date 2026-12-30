@@ -258,7 +258,9 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
               if (sig.boxCaptionRe.test(occSeg.slice(startI).map((t) => t.str).join(' '))) continue;
             }
           }
-          const sameColHits = rawHits.filter((h) => h.label === occ.label && Math.abs(h.x - occ.x) < 120);
+          const sameColHits = rawHits.filter(
+            (h) => h.label === occ.label && Math.abs(h.x - occ.x) < (h.explicitCode !== occ.explicitCode ? 160 : 120),
+          );
           if (sameColHits.some((h) => Math.abs(occ.y - h.y) < 16 || (!occ.explicitCode && Math.abs(occ.y - h.y) < 48))) {
             continue;
           }

@@ -74,11 +74,20 @@ export function freezePreservationObligations(
     classifiedEntries.push([page.pageIndex, classified]);
     const byIdx = new Map<number, PageToken>();
     for (const tok of page.tokens) byIdx.set(tok.tokenIndex, tok);
+    const identifierKeys = new Set<string>();
+    for (const entry of classified) {
+      if (entry.tokenClass === 'identifier') identifierKeys.add(tokenKey(entry.page, entry.tokenIndex));
+    }
 
     const pageAmounts = page.amountReads ?? extractPageAmountReads(page);
     for (const ar of pageAmounts) {
+      const glyphs = ar.kind === 'amount' ? ar.amount.glyphs : ar.glyphKeys;
+      const isLabelledNonDollarId =
+        glyphs.every((k) => identifierKeys.has(k)) &&
+        !(ar.kind === 'amount' && ar.amount.text.includes('$'));
+      if (isLabelledNonDollarId) continue;
       amountReads.push(ar);
-      for (const k of ar.kind === 'amount' ? ar.amount.glyphs : ar.glyphKeys) frozenValueKeysList.push(k);
+      for (const k of glyphs) frozenValueKeysList.push(k);
     }
 
     for (const entry of classified) {

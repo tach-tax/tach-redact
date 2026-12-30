@@ -620,6 +620,11 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       'Total federal tax',
       'Total federal income tax',
       'Total taxes withheld',
+      'Total payroll taxes',
+      'Total employee deductions',
+      'Net direct deposit',
+      'Total taxable wages',
+      'Total Medicare tax',
       'Net tax',
       'Take-home pay',
       'Take home',
@@ -663,6 +668,34 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       { text: '2024) Form 1099-DIV', x: 40, y: 68, size: 10 },
     ]);
     expect(resolveDocumentCalendarYear([colGapRevPg])).toBe('2025');
+
+    // Round-10 Seam B regressions (Opus P1-2, Opus P1-3, Codex P0-3):
+    // 1. Matched parenthetical title years MUST resolve cleanly to '2025'!
+    for (const title of [
+      'Form W-2 Wage and Tax Statement (Tax Year 2025)',
+      'Consolidated Form 1099-DIV (Tax Year 2025)',
+      '(Form 1099-DIV 2025)',
+    ] as const) {
+      const parenTitlePg = buildLayoutPage([{ text: title, x: 40, y: 40, size: 10 }]);
+      expect(resolveDocumentCalendarYear([parenTitlePg]), `"${title}" lost taxYear!`).toBe('2025');
+    }
+    // 2. Opus P1-3: "(Rev. January [30pt] 2024)" between "For calendar year" and "2025" -> '2025'!
+    const wideClosedRevPg = buildLayoutPage([
+      { text: 'For calendar year', x: 40, y: 40, size: 10 },
+      { text: '(Rev. January', x: 40, y: 54, size: 10 },
+      { text: '2024)', x: 135, y: 54, size: 10 },
+      { text: '2025', x: 40, y: 68, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([wideClosedRevPg])).toBe('2025');
+    // 3. Codex P0-3: Tight 20pt gutter between "(Rev. January" and "2025" with "2024)" below -> '2025'!
+    const tightColGapRevPg = buildLayoutPage([
+      { text: 'Form 1099-DIV', x: 40, y: 20, size: 10 },
+      { text: 'For calendar year', x: 110, y: 40, size: 10 },
+      { text: '(Rev. January', x: 40, y: 54, size: 10 },
+      { text: '2025', x: 125, y: 54, size: 10 },
+      { text: '2024)', x: 80, y: 68, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([tightColGapRevPg])).toBe('2025');
 
     // Positive control: non-core captions like "Home State" MUST NOT blank Box 2!
     const homeStatePg = buildLayoutPage([

@@ -322,12 +322,14 @@ function buildCanonicalSignedText(
 function followingAmountLead(tokens: readonly PageToken[], startIdx: number, ocrUsed: boolean): PageToken | undefined {
   const t1 = tokens[startIdx];
   if (t1 === undefined) return undefined;
-  if (parseMoneyToken(t1.str, ocrUsed) !== null) return t1;
-  // Codex P0-4 & P0-5: NEVER claim a trailing '-' when immediately followed by '$' (or '(') leading another amount!
-  if (t1.str.trim() === '$' || DETACHED_OPEN_PAREN_RE.test(t1.str.trim())) {
+  const p1 = parseMoneyToken(t1.str, ocrUsed);
+  if (p1 !== null) return p1.inlineSign === 'none' ? t1 : undefined;
+  // Codex P0-1/P0-4/P0-5: NEVER suppress trailing '-' for an already-signed token like "($500.00)"; only for unsigned '$' leading an unsigned amount!
+  if (t1.str.trim() === '$') {
     const t2 = tokens[startIdx + 1];
-    if (t2 !== undefined && (parseMoneyToken(t2.str, ocrUsed) !== null || t2.str.trim() === '$' || /\d/.test(t2.str))) {
-      return t1;
+    if (t2 !== undefined) {
+      const p2 = parseMoneyToken(t2.str, ocrUsed);
+      if ((p2 !== null && p2.inlineSign === 'none') || (p2 === null && /\d/.test(t2.str))) return t1;
     }
   }
   return undefined;
@@ -596,7 +598,7 @@ export function extractPageAmountReads(
       const trailX = rightmost.x + rightmost.w + 1.5;
       const maxTrailRight = Math.min(
         page.width,
-        trailX + Math.max(tok.h * 1.4, 14),
+        trailX + Math.max(tok.h * 2.2, 22),
         rightNeighbor !== undefined ? rightNeighbor.x - 1.5 : page.width,
       );
       const trailingSignZone: BBox | undefined =

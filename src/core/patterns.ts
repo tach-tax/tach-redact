@@ -15,7 +15,7 @@ const LAST4_SSN_RE = /\b(?:ssn|social\s+security(?:\s+number)?|tin)\s+(?:ending\
 /** OCR-tolerant anchored SSN/TIN matcher (handles extra-digit OCR slips like "SSN: 000-004-1004"). */
 const OCR_ANCHORED_SSN_RE = /\b(?:ssn|tin|social\s+security(?:\s+number)?)\s*[:#-]?\s*(\d{2,4}[-.\s]\d{2,3}[-.\s]\d{3,5}|\d{9})\b/gi;
 const RECIPIENT_TIN_EIN_SHAPE_RE = /\b(?:recipient(?:'s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:'s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?)|taxpayer\s+id(?:entification)?(?:\s+(?:number|no\.?))?)\s*[:#-]?\s*(\d{2}-\d{7})\b/gi;
-const LABELLED_NON_EMPLOYER_ID_RE = /\b(?:employee\s+id|participant\s+id|student\s+id|claim\s+(?:number|no\.?|#)|case\s+(?:number|no\.?|#)|reference\s*(?:number|no\.?|#)|ref\.?\s*(?:number|no\.?|#))\s*[:#-]?\s*(\d{2}-\d{7}|\d{2,8}\.\d{2,6})\b/gi;
+const LABELLED_NON_EMPLOYER_ID_RE = /\b(?:employee\s+id|participant\s+id|student\s+id|claim\s+(?:number|no\.?|#)|case\s+(?:number|no\.?|#)|reference\s*(?:number|no\.?|#)|ref\.?\s*(?:number|no\.?|#))\s*[:#-]?\s*(\d{2}-\d{7}|\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?-?|\d{2,8}\.\d{2,6}-?)(?=\s|$|[,;.)])/gi;
 const EIN_RE = /\b(\d{2})-(\d{7})\b/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const PHONE_PAREN_RE = /(?:\+?1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}\b/g;

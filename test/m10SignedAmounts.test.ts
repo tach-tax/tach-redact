@@ -616,5 +616,32 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
         expect(rt?.magnitudeCents).toBe(125000);
       }
     }
+
+    // Round-10 Seam C regressions (Codex P0-1 & P1-1):
+    // 1. Codex P0-1: Detached '-' before already-signed "($500.00)" MUST NOT be silently discarded!
+    const beforeSignedPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$85,000.00', x: 230, y: 204, w: 52, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 288, y: 204, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '($500.00)', x: 300, y: 204, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    const bsReads = extractPageAmountReads(beforeSignedPg);
+    expect(bsReads).toHaveLength(2);
+    expect(bsReads[0]?.kind === 'amount' ? bsReads[0].amount.cents : null).toBe(-8500000);
+    expect(bsReads[1]?.kind === 'amount' ? bsReads[1].amount.cents : null).toBe(-50000);
+
+    // 2. Codex P1-1: Drawn trailing 5x1pt black minus stroke at 16pt gap (x=166, y=34.5 on 2x luma surface) -> unresolvedSign!
+    const w2 = 400, h2 = 160;
+    const d2 = new Uint8Array(w2 * h2).fill(255);
+    for (let y = 69; y <= 70; y += 1) for (let x = 332; x <= 341; x += 1) d2[y * w2 + x] = 0;
+    const luma2x = buildSignZoneLumaContext({ data: d2, width: w2, height: h2 }, 2, 2, 200, 80, 0);
+    const drawnTrail16Pg: PageData = {
+      pageIndex: 0, width: 200, height: 80, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+      tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
+    };
+    const dt16 = extractPageAmountReads(drawnTrail16Pg, luma2x);
+    expect(dt16[0]?.kind).toBe('unresolvedSign');
   });
 });

@@ -157,7 +157,7 @@ function mintRevisionDate(raw: string): RevisionDate {
 }
 
 const REVISION_SPAN_RE =
-  /\(?\b(?:rev\.?|revised|revision)\s*(?:[a-z]+\.?\s+)?(?:\d{1,2}[-/])?(?:19|20)\d{2}\)?/gi;
+  /\(?\b(?:rev\.?|revised|revision)\s*(?:[a-z]+\.?\s+)?(?:\d{1,2}[-/])?(?:19|20)\d{2}\s*\)?/gi;
 const NON_CALENDAR_YEAR_CTX_RE =
   /\b(?:rev\.?|revised|revision|omb\s+no\.?|cat\.?\s*no\.?|copyright|©|printed|effective|expires?)\b/i;
 const EXPLICIT_CALENDAR_LABEL_RE = /\b(?:for\s+calendar\s+year|calendar\s+year|tax\s+year)\b/i;
@@ -166,6 +166,27 @@ const YEAR_TOKEN_RE = /^(20\d{2})$/;
 
 function lineBounds(tokens: readonly SurvivingToken[]): BBox {
   return tokens.length === 1 ? tokens[0]!.rect : bboxUnion(tokens.map((t) => t.rect));
+}
+
+/** True iff `tokens[ti]` ends with `)` that has no matching opening `(` in the same contiguous horizontal segment. */
+function hasUnmatchedCloseParen(tokens: readonly SurvivingToken[], ti: number): boolean {
+  const trimmed = tokens[ti]!.text.trim();
+  if (!trimmed.endsWith(')') || trimmed.startsWith('(')) return false;
+  let depth = 1;
+  for (let j = ti - 1; j >= 0; j -= 1) {
+    const prev = tokens[j]!;
+    const next = tokens[j + 1]!;
+    if (next.rect.x - (prev.rect.x + prev.rect.w) > Math.max(prev.rect.h * 2.5, 24)) break;
+    for (let ci = prev.text.length - 1; ci >= 0; ci -= 1) {
+      const ch = prev.text[ci];
+      if (ch === ')') depth += 1;
+      else if (ch === '(') {
+        depth -= 1;
+        if (depth === 0) return false;
+      }
+    }
+  }
+  return true;
 }
 
 /**
@@ -210,12 +231,22 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       const mEnd = mStart + m[0].length;
       const spanTokens = ranges.filter((r) => r.end > mStart && r.start < mEnd).map((r) => r.token);
       if (spanTokens.length === 0) continue;
-      // Codex P0-3: Require horizontal continuity across matched tokens so "(Rev. January" NEVER spans across a column gap!
+      // Seam B — Paren-aware horizontal continuity (Opus P1-3 + Codex P0-3):
+      // Closed parenthetical "(Rev. January ... 2024)" may span wider inner spacing (up to 60pt);
+      // unclosed "(Rev. January" must stay within normal word spacing (<= 12pt) so it NEVER steals another column's "2025"!
+      const opensParen = spanTokens[0]!.text.trim().startsWith('(');
+      const closesParen = spanTokens[spanTokens.length - 1]!.text.trim().endsWith(')');
       let hasColumnGap = false;
       for (let si = 1; si < spanTokens.length; si += 1) {
         const prevT = spanTokens[si - 1]!;
         const currT = spanTokens[si]!;
-        if (currT.rect.x - (prevT.rect.x + prevT.rect.w) > Math.max(prevT.rect.h * 2.5, 24)) {
+        const maxGap =
+          opensParen && closesParen
+            ? Math.max(prevT.rect.h * 6.0, 60)
+            : opensParen && !closesParen
+              ? Math.max(prevT.rect.h * 1.2, 12)
+              : Math.max(prevT.rect.h * 2.2, 22);
+        if (currT.rect.x - (prevT.rect.x + prevT.rect.w) > maxGap) {
           hasColumnGap = true;
           break;
         }
@@ -307,10 +338,11 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
 
       // Check inline year right after the label on the same line (not consumed by RevisionDate).
       let foundInline = false;
-      for (const t of tokens) {
+      for (let ti = 0; ti < tokens.length; ti += 1) {
+        const t = tokens[ti]!;
         if (consumedTokenIds.has(t.id)) continue;
-        // Never treat a stray closing revision paren like "2024)" as an inline calendar year!
-        if (/\)$/.test(t.text.trim()) && !/^\(/.test(t.text.trim())) continue;
+        // Never treat an unmatched closing revision paren like "2024)" as an inline calendar year (while keeping "(Tax Year 2025)")!
+        if (hasUnmatchedCloseParen(tokens, ti)) continue;
         const clean = t.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
         if (!YEAR_TOKEN_RE.test(clean)) continue;
         if (t.rect.x >= labelRect.x - 4 && t.rect.x <= labelRect.x + labelRect.w + 80) {
@@ -332,8 +364,10 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
         const candidates: SurvivingToken[] = [];
         for (let k = ri + 1; k < Math.min(rows.length, ri + 6); k += 1) {
           const nextRow = rows[k]!;
-          for (const t of nextRow.tokens) {
+          for (let ni = 0; ni < nextRow.tokens.length; ni += 1) {
+            const t = nextRow.tokens[ni]!;
             if (consumedTokenIds.has(t.id)) continue;
+            if (hasUnmatchedCloseParen(nextRow.tokens, ni)) continue;
             const clean = t.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
             if (!YEAR_TOKEN_RE.test(clean)) continue;
             const dy = t.rect.y - (labelRect.y + labelRect.h);
@@ -359,14 +393,14 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       }
     }
 
-    // 2b. Form title line year (e.g. "Form W-2 Wage and Tax Statement 2025", "Form 1099-INT 2025"),
+    // 2b. Form title line year (e.g. "Form W-2 Wage and Tax Statement 2025", "Form W-2 (Tax Year 2025)"),
     // STRICTLY excluding any token consumed by a RevisionDate span or preceded by Rev/OMB/Cat/Copyright!
     if (FORM_TITLE_RE.test(line.text)) {
       for (let ti = 0; ti < tokens.length; ti += 1) {
         const t = tokens[ti]!;
         if (consumedTokenIds.has(t.id)) continue;
-        // Codex P0-3: Never treat an unmatched closing revision paren like "2024)" as a title calendar year!
-        if (/\)$/.test(t.text.trim()) && !/^\(/.test(t.text.trim())) continue;
+        // Reject unmatched closing revision parens ("2024)") while allowing matched parentheticals ("(Tax Year 2025)")!
+        if (hasUnmatchedCloseParen(tokens, ti)) continue;
         const clean = t.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
         if (!YEAR_TOKEN_RE.test(clean)) continue;
         const prevWindow = tokens.slice(Math.max(0, ti - 3), ti).map((p) => p.text).join(' ');

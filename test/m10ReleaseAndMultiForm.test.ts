@@ -403,6 +403,13 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       ],
     };
     expect(detectPageFormInstances([splitBannerW2])).toHaveLength(1);
+
+    // Round-10 Codex P1-3 & Opus P2 #2: Cross-line split banner ("Form W-2" at y=40 + "Wage and Tax Statement 2025" at y=52, 130pt apart) -> 1 instance!
+    const splitBannerCrossRowW2: PageData = {
+      ...splitBannerW2,
+      tokens: splitBannerW2.tokens.map((t) => (t.tokenIndex === 1 ? { ...t, y: 52 } : t)),
+    };
+    expect(detectPageFormInstances([splitBannerCrossRowW2])).toHaveLength(1);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {
