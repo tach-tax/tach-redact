@@ -612,6 +612,7 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         ['Fidelity', 'Brokerage', 'Account:'],
         ['Money', 'Market', 'Account:'],
         ['Direct', 'Deposit', 'Account:'],
+        ['Direct', 'Deposit', 'to', 'Account:'],
         ['Deposit', 'Account:'],
         ['Payroll', 'Deposit', 'Account:'],
         ['Cash', 'Management', 'Account:'],
@@ -675,6 +676,7 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         ['PAYER', 'ID', 'CLIENT', 'TAX', 'ID:'],
         ['PAYER', 'ID', 'RECIPIENT', 'TAX', 'ID:'],
         ['PAYER', 'ID', 'RECIPIENT', 'IDENTIFICATION', '#:'],
+        ['RECIPIENT', 'FEDERAL', 'ID:'],
       ] as const) {
         const proximityEinPg: PageData = {
           pageIndex: 0, width: 612, height: 792, rawCharCount: 50, isImageOnly: false, ocrUsed: false,
@@ -699,19 +701,34 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       expect(classifyPageTokens(clientEmpEinPg, { redactEin: false }).find((c) => c.text === '12-3456789')?.tokenClass).toBe('structural');
       expect(scanOutputPageIndependently(clientEmpEinPg, { redactEin: false }).findings).toHaveLength(0);
 
-      // Ordinary words & colon/record ID labels after a comma ("Record, Id/ID:/ID 48213", "Record, or/in/me 48213") MUST stay ambiguous,
+      // Account: above a 6-digit two-decimal account suffix ("482139.01") MUST stay identifier (not exempted as a balance)!
+      const acct6DecPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Account:', x: 40, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '482139.01', x: 40, y: 114, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        ],
+      };
+      expect(classifyPageTokens(acct6DecPg, { redactEin: false }).find((c) => c.text === '482139.01')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(acct6DecPg, { redactEin: false }).findings.some((f) => f.token.str === '482139.01')).toBe(true);
+
+      // Ordinary words, non-Idaho IDs ("Employee, ID 48213", "Jane Doe, ID 48213"), and "ACME WIDGET CO. 48213" MUST stay ambiguous,
       // while legitimate city/state/ZIP ("Boise, ID 83702", "Sacramento, CA. 95814") pass as structural!
-      for (const word of ['Id', 'ID:', 'ID', 'or', 'in', 'me'] as const) {
+      for (const toks of [
+        [{ str: 'Record,', x: 40, w: 34 }, { str: 'Id', x: 78, w: 12 }, { str: '48213', x: 94, w: 28 }],
+        [{ str: 'Record,', x: 40, w: 34 }, { str: 'ID:', x: 78, w: 14 }, { str: '48213', x: 96, w: 28 }],
+        [{ str: 'Employee,', x: 40, w: 44 }, { str: 'ID', x: 88, w: 12 }, { str: '48213', x: 104, w: 28 }],
+        [{ str: 'Jane', x: 40, w: 22 }, { str: 'Doe,', x: 66, w: 22 }, { str: 'ID', x: 92, w: 12 }, { str: '48213', x: 108, w: 28 }],
+        [{ str: 'ACME', x: 40, w: 28 }, { str: 'WIDGET', x: 72, w: 36 }, { str: 'CO.', x: 112, w: 16 }, { str: '48213', x: 132, w: 28 }],
+        [{ str: 'Record,', x: 40, w: 34 }, { str: 'or', x: 78, w: 12 }, { str: '48213', x: 94, w: 28 }],
+      ] as const) {
         const fakeStatePg: PageData = {
           pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
-          tokens: [
-            { str: 'Record,', x: 40, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
-            { str: word, x: 78, y: 100, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
-            { str: '48213', x: 94, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
-          ],
+          tokens: toks.map((t, idx) => ({ ...t, y: 100, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
         };
-        expect(classifyPageTokens(fakeStatePg, { redactEin: false }).find((c) => c.text === '48213')?.tokenClass, `", ${word} 48213" MUST stay ambiguous`).toBe('ambiguous');
-        expect(scanOutputPageIndependently(fakeStatePg, { redactEin: false }).ambiguousCount, `", ${word} 48213" MUST be witness-ambiguous`).toBeGreaterThanOrEqual(1);
+        const label = toks.map((t) => t.str).join(' ');
+        expect(classifyPageTokens(fakeStatePg, { redactEin: false }).find((c) => c.text === '48213')?.tokenClass, `"${label}" MUST stay ambiguous`).toBe('ambiguous');
+        expect(scanOutputPageIndependently(fakeStatePg, { redactEin: false }).ambiguousCount, `"${label}" MUST be witness-ambiguous`).toBeGreaterThanOrEqual(1);
       }
       for (const [city, st, zip] of [['Boise,', 'ID', '83702'], ['Sacramento,', 'CA.', '95814']] as const) {
         const realZipPg: PageData = {
@@ -726,18 +743,34 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         expect(scanOutputPageIndependently(realZipPg, { redactEin: false }).ambiguousCount, `${city} ${st} ${zip}`).toBe(0);
       }
 
-      // Role-name match is evaluated per horizontal segment so a neighboring amount column NEVER suppresses it!
-      const spouseWideColPg: PageData = {
-        pageIndex: 0, width: 612, height: 792, rawCharCount: 35, isImageOnly: false, ocrUsed: false,
+      // Role & salutation names caught BOTH with gap AFTER name ("Spouse: Grant Page    $1,250.00") AND gap BEFORE name ("Spouse:    Grant Page", "Dear    Page", "Attn:    Grant")!
+      for (const [label, toks, target] of [
+        ['gap-after', [{ str: 'Spouse:', x: 40, w: 34 }, { str: 'Grant', x: 78, w: 26 }, { str: 'Page', x: 108, w: 22 }, { str: '$1,250.00', x: 320, w: 46 }], 'Grant'],
+        ['gap-before-spouse', [{ str: 'Spouse:', x: 40, w: 34 }, { str: 'Grant', x: 180, w: 26 }, { str: 'Page', x: 210, w: 22 }], 'Grant'],
+        ['gap-before-dear', [{ str: 'Dear', x: 40, w: 24 }, { str: 'Page', x: 180, w: 22 }], 'Page'],
+        ['gap-before-attn', [{ str: 'Attn:', x: 40, w: 24 }, { str: 'Grant', x: 180, w: 26 }], 'Grant'],
+      ] as const) {
+        const rolePg: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 35, isImageOnly: false, ocrUsed: false,
+          tokens: toks.map((t, idx) => ({ ...t, y: 100, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
+        };
+        expect(classifyPageTokens(rolePg, { redactEin: false }).find((c) => c.text === target)?.tokenClass, label).toBe('identifier');
+        expect(scanOutputPageIndependently(rolePg, { redactEin: false }).findings.some((f) => f.token.str === target), label).toBe(true);
+      }
+
+      // Detached "$ 500" bare integer & Unicode en-dash revision "(Rev. 1–2024)" are clean value/structural in both scanners!
+      const dollarBarePg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
         tokens: [
-          { str: 'Spouse:', x: 40, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
-          { str: 'Grant', x: 78, y: 100, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
-          { str: 'Page', x: 108, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
-          { str: '$1,250.00', x: 320, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: '$', x: 40, y: 100, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '500', x: 50, y: 100, w: 18, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '(Rev.', x: 140, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '1\u20132024)', x: 166, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
         ],
       };
-      expect(classifyPageTokens(spouseWideColPg, { redactEin: false }).find((c) => c.text === 'Grant')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(spouseWideColPg, { redactEin: false }).findings.some((f) => f.token.str === 'Grant')).toBe(true);
+      expect(classifyPageTokens(dollarBarePg, { redactEin: false }).find((c) => c.text === '500')?.tokenClass).toBe('value');
+      expect(classifyPageTokens(dollarBarePg, { redactEin: false }).find((c) => c.text === '1\u20132024)')?.tokenClass).toBe('structural');
+      expect(scanOutputPageIndependently(dollarBarePg, { redactEin: false }).ambiguousCount).toBe(0);
 
       // Codex P1: Curly apostrophe in street name ("12 O’Connor Road") + witness grouped-digits ("2024 2025 2024 2025")
       const curlyStreetPg: PageData = {

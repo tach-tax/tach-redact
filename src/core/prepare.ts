@@ -342,7 +342,7 @@ function extractPage(
   const byId = new Map(page.tokens.map((t) => [t.id, t]));
   const rows = page.lines.map((line) => line.tokenIds.map((id) => byId.get(id)!).filter((t): t is SurvivingToken => t !== undefined));
 
-  const ocrUsed = page.tokens.some((t) => t.source === 'ocr');
+  const ocrUsed = page.ocrUsed === true || page.tokens.some((t) => t.source === 'ocr');
   if (!formType) {
     for (const row of rows) {
       const reads = extractSurvivingAmountReads(row, page.pageIndex, page.width, page.height, ocrUsed);
@@ -396,13 +396,9 @@ function extractPage(
       (m) => m.toLowerCase().replace(/\s+/g, '_'),
     );
     const words = norm.split(/\s+/);
-    const contentWords = words.filter((w) => !/^(?:for|this|of|to|in|on|at|by|the|a|an|and|or|from|per|all)$/i.test(w));
-    const sumCount = contentWords.filter((w) => SUMMARY_NOUN_RE.test(w)).length;
-    if (/^(?:take_home|year_to_date|amount_due|grand_total)\b/i.test(norm)) {
-      return contentWords.length <= 1 || sumCount >= Math.max(2, contentWords.length - 1);
-    }
-    if (contentWords.length <= 1) return SUMMARY_HEAD_RE.test(norm);
-    return SUMMARY_HEAD_RE.test(norm) && sumCount >= 2 && sumCount >= contentWords.length - 1;
+    if (/^(?:take_home|year_to_date|amount_due|grand_total)\b/i.test(norm)) return true;
+    if (words.length === 1) return SUMMARY_HEAD_RE.test(norm);
+    return SUMMARY_HEAD_RE.test(norm) && words.filter((w) => SUMMARY_NOUN_RE.test(w)).length >= 2;
   };
   const hasCompetingSummaryRow = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;

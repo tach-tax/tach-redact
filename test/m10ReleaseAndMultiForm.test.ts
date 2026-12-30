@@ -7,7 +7,7 @@ import { createNodeAdapters, runCli } from '../src/cli/index.ts';
 import { NodeCanvasAdapter } from '../src/cli/canvasAdapter.ts';
 import { NodePdfJsAdapter } from '../src/cli/pdfjsAdapter.ts';
 import { PrivacyClear, sealRelease } from '../src/core/finalize.ts';
-import { FORM_FLOORS, detectPageFormInstances } from '../src/core/forms.ts';
+import { FORM_FLOORS, detectPageFormInstances, evaluateFormMinimums } from '../src/core/forms.ts';
 import { auditOutputPixels } from '../src/core/outputWitness.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { buildRedactWorkerResponse } from '../src/core/workerProtocol.ts';
@@ -545,8 +545,8 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     };
     expect(detectPageFormInstances([twoFormTopRightBottomLeft])).toHaveLength(2);
 
-    // Footer with spelled-out month "(Rev./Revised/Revision April 2025)" OR "www.irs.gov/Form1099INT" alone -> 1 instance!
-    for (const footerTail of ['(Rev. April 2025)', '(Revised April 2025)', '(Revision April 2025)', 'www.irs.gov/Form1099INT'] as const) {
+    // Footer with spelled-out month "(Rev./Revised/Revision April 2025)", Unicode en-dash "(Rev. 1–2024)", OR "www.irs.gov/Form1099INT" -> 1 instance!
+    for (const footerTail of ['(Rev. April 2025)', '(Revised April 2025)', '(Revision April 2025)', '(Rev. 1\u20132024)', 'www.irs.gov/Form1099INT'] as const) {
       const monthRevFooterPg: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 80, isImageOnly: false, ocrUsed: false,
         tokens: [
@@ -587,7 +587,7 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     };
     expect(detectPageFormInstances([official1099bSegPg])).toHaveLength(1);
 
-    // Staggered 2-up bottom-titled 1099-INT (both 45pt and 60pt vertical offset, EVEN WITH "(Rev. April 2025)") -> MUST stay 2 instances!
+    // Staggered 2-up bottom-titled 1099-INT (45pt & 60pt vertical offset, WITH horizontal column isolation & 1-to-1 floor enforcement)!
     for (const rightY of [145, 160] as const) {
       const staggered2Up: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 100, isImageOnly: false, ocrUsed: false,
@@ -601,8 +601,38 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
           { str: '(Rev. April 2025)', x: 442, y: rightY, w: 68, h: 10, fontSize: 10, page: 0, tokenIndex: 6 },
         ],
       };
-      expect(detectPageFormInstances([staggered2Up]), `staggered 2-up rightY=${rightY}`).toHaveLength(2);
+      const stInsts = detectPageFormInstances([staggered2Up]);
+      expect(stInsts, `staggered 2-up rightY=${rightY}`).toHaveLength(2);
+      // Both staggered columns MUST have distinct non-overlapping horizontal bounds (xMin/xMax)!
+      expect(stInsts[0]?.xMax).toBeLessThanOrEqual(stInsts[1]?.xMin ?? 0);
+      // A mask in column 1 ONLY MUST NOT satisfy column 2's identifier floor!
+      const misses = evaluateFormMinimums(
+        stInsts,
+        [
+          { id: 'b1', page: 0, category: 'SSN', bbox: { x: 80, y: 70, w: 50, h: 10 }, normalizedBBox: { x: 0.13, y: 0.09, w: 0.08, h: 0.01 }, confidence: 1, source: 'pattern' },
+          { id: 'b2', page: 0, category: 'NAME', bbox: { x: 80, y: 82, w: 50, h: 10 }, normalizedBBox: { x: 0.13, y: 0.1, w: 0.08, h: 0.01 }, confidence: 1, source: 'ner' },
+          { id: 'b3', page: 0, category: 'STREET_ADDRESS', bbox: { x: 80, y: 92, w: 50, h: 10 }, normalizedBBox: { x: 0.13, y: 0.12, w: 0.08, h: 0.01 }, confidence: 1, source: 'spatial' },
+        ],
+        ['1099-INT'],
+        { SSN: 1, ITIN: 0, EIN: 0, NAME: 1, STREET_ADDRESS: 1, DOB: 0, PHONE: 0, EMAIL: 0, ACCOUNT_NUMBER: 0, BARCODE: 0 },
+      );
+      expect(misses.length, `rightY=${rightY} column 2 MUST still report missing identifiers`).toBeGreaterThanOrEqual(1);
     }
+
+    // Mirrored right-to-left staggered bottom-titled 1099-INT with separate "Keep for your records" segment -> MUST stay 2 instances!
+    const mirroredStaggered: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 120, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'RECIPIENT\u2019S TIN', x: 366, y: 60, w: 72, h: 8, fontSize: 8, page: 0, tokenIndex: 0 },
+        { str: 'Form', x: 366, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '1099-INT', x: 392, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: 'RECIPIENT\u2019S TIN', x: 66, y: 200, w: 72, h: 8, fontSize: 8, page: 0, tokenIndex: 3 },
+        { str: 'Form', x: 66, y: 240, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        { str: '1099-INT', x: 92, y: 240, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        { str: '(Keep for your records)', x: 260, y: 240, w: 96, h: 8, fontSize: 8, page: 0, tokenIndex: 6 },
+      ],
+    };
+    expect(detectPageFormInstances([mirroredStaggered])).toHaveLength(2);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

@@ -755,7 +755,7 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       ]);
       expect(resolveDocumentCalendarYear([commaRevPg]), `"${revLine}" reversed calendar year!`).toBe('2025');
     }
-    for (const splitRevTitle of ['Form 1099-INT (Rev . 1 - 2024)', 'Form 1099-INT (Rev . 1 \u2013 2024)'] as const) {
+    for (const splitRevTitle of ['Form 1099-INT (Rev . 1 - 2024)', 'Form 1099-INT (Rev . 1 \u2013 2024)', 'Form 1099-INT (Rev . April \u2013 2024)'] as const) {
       const splitNumTitlePg = buildLayoutPage([{ text: splitRevTitle, x: 40, y: 40, size: 10 }]);
       expect(resolveDocumentCalendarYear([splitNumTitlePg]), splitRevTitle).toBeUndefined();
     }
@@ -792,6 +792,11 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       'Insurance deductions',
       'Total group insurance deductions',
       'Year-to-date group insurance deductions',
+      'New York state income tax',
+      'Net pay deposited to checking',
+      'Total union dues deductions',
+      'Total long-term disability deductions',
+      'Year-to-date bonus',
       'Taxes withheld',
       'Payroll taxes',
       'Payroll tax',
@@ -864,6 +869,12 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     const ocrReads = extractFormBoxReads(ocrLabelOnlyPg).boxReads;
     expect(ocrReads.find((b) => b.box === '1')?.kind === 'read' ? (ocrReads.find((b) => b.box === '1') as { cents: number }).cents : null).toBe(8500000);
     expect(ocrReads.find((b) => b.box === '2')?.kind === 'read' ? (ocrReads.find((b) => b.box === '2') as { cents: number }).cents : null).toBe(-125000);
+
+    // Page-level ocrUsed survives even when ALL surviving tokens are native (every OCR token was redacted)!
+    const pageLevelOcrPg = { ...ocrParityPg, ocrUsed: true };
+    const plOcrReads = extractFormBoxReads(pageLevelOcrPg).boxReads;
+    expect(plOcrReads.find((b) => b.box === '1')?.kind === 'read' ? (plOcrReads.find((b) => b.box === '1') as { cents: number }).cents : null).toBe(8500000);
+    expect(plOcrReads.find((b) => b.box === '2')?.kind === 'read' ? (plOcrReads.find((b) => b.box === '2') as { cents: number }).cents : null).toBe(-125000);
 
     // Positive controls: portfolio/REIT/employer/admin/medical/index org & fund names MUST NEVER blank real Box 1a / Box 2 amounts!
     for (const orgName of [

@@ -63,12 +63,12 @@ const PAGE_GLUED_RE = /^(?:page\d{1,3}|of\d{1,3})$/i;
 const FORM_GLUED_RE = /^form[.\s-]?(?:w-?2[cg]?|w-?4|w-?9|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|1040(?:-[a-z]+)?|1042-s|8949|5498(?:-sa)?|k-1)$/i;
 const UNIT_ALNUM_RE = /^(?:\d{1,3}[A-Za-z]|[A-Za-z]\d{1,3})$/;
 
-const EMPLOYER_EIN_CTX_RE = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|id|identification|ein)\b|\bfed(?:eral)?\s*id\b|\bein\b/i;
+const EMPLOYER_EIN_CTX_RE = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|id|identification|ein)\b|(?<!\b(?:employee|participant|worker|student|taxpayer|recipient|borrower|member|client|customer)(?:['’]s|s)?\s+)\bfed(?:eral)?\s*id\b|\bein\b/i;
 const KNOWN_ISSUER_INSTITUTION_RE = /^(?:edward\s+jones|charles\s+schwab|fidelity|vanguard|morgan\s+stanley|goldman\s+sachs|merrill\s+lynch|jpmorgan|wells\s+fargo|bank\s+of\s+america|citibank|e\*?trade|robinhood|betterment|wealthfront|raymond\s+james|ameriprise)(?:\s+[&a-z.,]+){0,3}$/i;
 const NON_EMPLOYER_ID_LABEL_RE =
-  /\b(?:(?:employee|participant|worker|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security)(?:['’]s|s)?\s*(?:(?:tax\s+)?id(?:entification\s*(?:number|no\.?|#))?|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)|\b(?:ssn|tin|itin)\b)(?=\s|$|:|#)/i;
+  /\b(?:(?:employee|participant|worker|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security)(?:['’]s|s)?\s*(?:(?:(?:tax|fed(?:eral)?)\s+)?id(?:entification\s*(?:number|no\.?|#))?|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)|\b(?:ssn|tin|itin)\b)(?=\s|$|:|#)/i;
 const ACCOUNT_COLON_RE = /\b(?:account|acct\.?|a\/c)\s*[:#]/gi;
-const VALUE_PROSE_RE = /\b(?:value|balance|cash|total|amount|equity|net|gross|interest|dividends?|yield|gain|loss|income|contributions?|distributions?|withdrawals?|deposits?|payments?|fees?|charges?|cost|basis|proceeds)(?:\s+\w+){0,2}\s+(?:of|in|into|to|from|for|on|per|by)\b/i;
+const VALUE_PROSE_RE = /\b(?:value|balance|cash|total|amount|equity|net|gross|interest|dividends?|yield|gain|loss|income|fees?|charges?|cost|basis|proceeds)(?:\s+\w+){0,2}\s+(?:of|in|from|for|on|per|by)\b/i;
 function lastAccountColonEnd(text: string): number {
   let best = -1;
   for (const m of text.matchAll(ACCOUNT_COLON_RE)) {
@@ -116,10 +116,10 @@ function isPrecededByState(segTokens: readonly PageToken[], localIdx: number, se
   if (localIdx < 2) return false;
   const rawState = segTokens[localIdx - 1]!.str.trim();
   if (/[:#]$/.test(rawState)) return false;
-  const stateNoDot = stripEdge(rawState).replace(/\.$/, ''), stateTok = stateNoDot === 'Fl' ? 'FL' : stateNoDot, beforeRaw = segTokens[localIdx - 2]!.str.trim();
+  const endsDot = /\.$/.test(rawState), stateNoDot = stripEdge(rawState).replace(/\.$/, ''), stateTok = stateNoDot === 'Fl' ? 'FL' : stateNoDot, beforeRaw = segTokens[localIdx - 2]!.str.trim();
   if ((US_STATE_CODES.has(stateTok) || US_STATE_NAMES.has(stateTok.toLowerCase())) && beforeRaw.endsWith(','))
-    return !(stateTok === 'ID' && (/^(?:record|file|case|claim|account|acct|ref|reference|doc|document|entry|item|line|row|form),$/i.test(beforeRaw) || SEGMENT_IDENTIFIER_CUE_RE.test(segTokens.slice(0, localIdx - 1).map((t) => t.str).join(' '))));
-  if (!segHasIdCue && US_STATE_CODES.has(stateTok) && stateTok !== 'ID' && /^[A-Za-z]{2,}$/.test(stripEdge(beforeRaw))) return true;
+    return stateTok !== 'ID' || /^83[2-8]\d{2}(?:-\d{4})?$/.test(stripEdge(segTokens[localIdx]!.str));
+  if (!segHasIdCue && !endsDot && US_STATE_CODES.has(stateTok) && stateTok !== 'ID' && /^[A-Za-z]{2,}$/.test(stripEdge(beforeRaw))) return true;
   return localIdx >= 3 && US_STATE_NAMES.has(`${stripEdge(segTokens[localIdx - 2]!.str)} ${stateTok}`.toLowerCase()) && segTokens[localIdx - 3]!.str.trim().endsWith(',');
 }
 
@@ -251,23 +251,27 @@ export function scanOutputPageIndependently(
       tagRange(start, start + val.length, 'ACCOUNT_NUMBER', 'witness_inline_account');
     }
 
-    // 2. Role & salutation names per horizontal segment (never dropped across column gaps!)
-    for (const seg of splitLineIntoSegments(line)) {
-      const segText = seg.map((t) => t.str).join(' ');
-      const tagSeg = (m: RegExpExecArray, reason: string): void => {
-        const start = (m.index ?? 0) + m[0].lastIndexOf(m[1]!), end = start + m[1]!.length;
-        let off = 0;
-        for (const tok of seg) { const tEnd = off + tok.str.length; if (tEnd > start && off < end && !isRedactedMarker(tok.str)) pushFinding(tok, 'NAME', reason); off = tEnd + 1; }
-      };
-      const roleMatch = WITNESS_INLINE_ROLE_NAME_RE.exec(segText);
-      if (roleMatch?.[1] !== undefined) {
-        const rhs = roleMatch[1].trim();
-        if (rhs.length >= 2 && !isRedactedMarker(rhs) && !DOLLAR_RE.test(rhs) && !/^\d+$/.test(rhs) && !/^(?:n\/a|none|see\s+instructions|optional|required|box\b|line\b|and\s+(?:address|middle|initial|zip)|address\b|social\s+security)/i.test(rhs)) tagSeg(roleMatch, 'witness_role_name');
+    // 2. Role & salutation names: union of whole-line (gap before name) + per-segment (gap after name)
+    const scanRoleNames = (text: string, tagFn: (s: number, e: number, r: string) => void): void => {
+      const rm = WITNESS_INLINE_ROLE_NAME_RE.exec(text);
+      if (rm?.[1] !== undefined) {
+        const rhs = rm[1].trim();
+        if (rhs.length >= 2 && !isRedactedMarker(rhs) && !DOLLAR_RE.test(rhs) && !/^\d+$/.test(rhs) && !/^(?:n\/a|none|see\s+instructions|optional|required|box\b|line\b|and\s+(?:address|middle|initial|zip)|address\b|social\s+security)/i.test(rhs))
+          tagFn((rm.index ?? 0) + rm[0].lastIndexOf(rm[1]), (rm.index ?? 0) + rm[0].lastIndexOf(rm[1]) + rm[1].length, 'witness_role_name');
       }
-      const salMatch = WITNESS_SALUTATION_RE.exec(segText);
-      if (salMatch?.[1] !== undefined && !isRedactedMarker(salMatch[1].trim()) && !/^(?:taxpayer|employee|recipient|sir|madam|customer|client)$/i.test(salMatch[1].trim())) tagSeg(salMatch, 'witness_salutation_name');
-      const prepMatch = INLINE_PREPARED_FOR_RE.exec(segText);
-      if (prepMatch?.[1] !== undefined && !isTaxFormBoilerplate(prepMatch[1]) && !hasLegalEntitySuffixSimple(prepMatch[1])) tagSeg(prepMatch, 'witness_prepared_for');
+      const sm = WITNESS_SALUTATION_RE.exec(text);
+      if (sm?.[1] !== undefined && !isRedactedMarker(sm[1].trim()) && !/^(?:taxpayer|employee|recipient|sir|madam|customer|client)$/i.test(sm[1].trim()))
+        tagFn((sm.index ?? 0) + sm[0].lastIndexOf(sm[1]), (sm.index ?? 0) + sm[0].lastIndexOf(sm[1]) + sm[1].length, 'witness_salutation_name');
+      const pm = INLINE_PREPARED_FOR_RE.exec(text);
+      if (pm?.[1] !== undefined && !isTaxFormBoilerplate(pm[1]) && !hasLegalEntitySuffixSimple(pm[1]))
+        tagFn((pm.index ?? 0) + pm[0].lastIndexOf(pm[1]), (pm.index ?? 0) + pm[0].lastIndexOf(pm[1]) + pm[1].length, 'witness_prepared_for');
+    };
+    scanRoleNames(line.text, (s, e, r) => tagRange(s, e, 'NAME', r));
+    for (const seg of splitLineIntoSegments(line)) {
+      scanRoleNames(seg.map((t) => t.str).join(' '), (s, e, r) => {
+        let off = 0;
+        for (const tok of seg) { const tEnd = off + tok.str.length; if (tEnd > s && off < e && !isRedactedMarker(tok.str)) pushFinding(tok, 'NAME', r); off = tEnd + 1; }
+      });
     }
 
     // 3. Parenthesized phone & spaced SSN
@@ -401,7 +405,7 @@ export function scanOutputPageIndependently(
       }
 
       // F3 + Opus P1-1: Explicit non-employer ID label OVERRIDES EIN, decimal, comma-grouped, and trailing-dash shapes (bare digits stay ambiguous!).
-      if (explicitIdCue && /\d/.test(norm) && !/^\(?[-+]?\$/.test(raw) && !(localIdx > 0 && segTokens[localIdx - 1]!.str.trim() === '$') && !(ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, false)) && !(bareAcctOnly && /^(?:\d{1,3}(?:,\d{3})+|\d{1,6})\.\d{2}[-−]?$/.test(clean))) {
+      if (explicitIdCue && /\d/.test(norm) && !/^\(?[-+]?\$/.test(raw) && !(localIdx > 0 && segTokens[localIdx - 1]!.str.trim() === '$') && !(ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, false)) && !(bareAcctOnly && /^(?:\d{1,3}(?:,\d{3})+|\d{1,4})\.\d{2}[-−]?$/.test(clean))) {
         if (EIN_RE.test(norm) || DECIMAL_QTY_RE.test(clean) || /^\d+\.\d+[-−]?$/.test(clean) || /^\d{1,3}(?:,\d{3})+(?:\.\d+)?[-−]?$/.test(clean)) {
           const isTinCue = /\b(?:taxpayer\s+id|ssn|tin|itin|social\s+security)\b/i.test(`${prefixText} ${aboveCap}`);
           pushFinding(tok, isTinCue ? 'SSN' : 'ACCOUNT_NUMBER', 'witness_labelled_id'); continue;
@@ -423,7 +427,7 @@ export function scanOutputPageIndependently(
       if (ambigRuns.has(tok.tokenIndex)) { ambiguousCount += 1; ambiguousReasons.push(ambigRuns.get(tok.tokenIndex)!); continue; }
 
       // Financial values (never reached if segHasIdCue fired above!)
-      if (DOLLAR_RE.test(raw) || LABELED_DOLLAR_RE.test(raw) || (page.ocrUsed && OCR_S_DOLLAR_RE.test(raw))) continue;
+      if (DOLLAR_RE.test(raw) || LABELED_DOLLAR_RE.test(raw) || (page.ocrUsed && OCR_S_DOLLAR_RE.test(raw)) || (localIdx > 0 && segTokens[localIdx - 1]!.str.trim() === '$' && /^\d+(?:,\d{3})*(?:\.\d{1,2})?$/.test(clean))) continue;
       if (PERCENT_RE.test(raw) || DECIMAL_QTY_RE.test(clean) || isValidIsin(upper)) continue;
       if (/[A-Z]/.test(upper) && isValidCusip(upper) && (/\bcusip\b/i.test(line.text) || line.tokens.some((t) => DOLLAR_RE.test(t.str)))) continue;
       if (DATE_NUMERIC_RE.test(clean)) {
@@ -448,7 +452,7 @@ export function scanOutputPageIndependently(
       // Numeric structural tokens (OMB, Employer State ID, IRS form ID, tax year, ZIP after state, official template tokens, box codes)
       if (tokInIrsTemplate && OMB_LINE_RE.test(segText) && /^1545-\d{4}$/.test(norm)) continue;
       if (!explicitIdCue && !segHasBirthCue && EMPLOYER_STATE_ID_LINE_RE.test(prefixText) && /^[A-Z0-9-]{4,14}$/i.test(norm)) continue;
-      if (tokInIrsTemplate && (IRS_TEMPLATE_TOKEN_RE.test(clean) || (!pageHasBirthCue && !segHasBirthCue && /^(?:0?[1-9]|[12]\d|3[01])$/.test(clean)))) continue;
+      if (tokInIrsTemplate && (IRS_TEMPLATE_TOKEN_RE.test(norm) || (!pageHasBirthCue && !segHasBirthCue && /^(?:0?[1-9]|[12]\d|3[01])$/.test(clean)))) continue;
       if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || (!segHasIdCue && (!aboveHasIdCue || (localIdx > 0 && /^form$/i.test(stripEdge(segTokens[localIdx - 1]!.str))))))) continue;
       if (FORM_GLUED_RE.test(clean) || PAGE_GLUED_RE.test(clean)) continue;
       const adjYearForm = (localIdx > 0 && /^(?:form|year|copy|w-?2|1099|1098|1040)$/i.test(stripEdge(segTokens[localIdx - 1]!.str))) ||

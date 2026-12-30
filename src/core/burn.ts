@@ -846,7 +846,7 @@ export async function burnAndRebuildPdf(
         });
       }
 
-      survivingPages.push(projectSurvivingPage(page.pageIndex, pageWidth, pageHeight, survivingTokens));
+      survivingPages.push(projectSurvivingPage(page.pageIndex, pageWidth, pageHeight, survivingTokens, page.ocrUsed));
       const markers: PageToken[] = masks.flatMap(({ categories }, index) => {
         const rect = project(painted[index]!);
         return categories.map((category) => ({

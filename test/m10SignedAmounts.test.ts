@@ -2,7 +2,7 @@ import { createCanvas } from '@napi-rs/canvas';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
 import { createNodeAdapters } from '../src/cli/index.ts';
-import { buildSignZoneLumaContext, extractPageAmountReads, parseMoneyToken, reconcileDisplayedAmounts } from '../src/core/displayedAmount.ts';
+import { buildSignZoneLumaContext, extractPageAmountReads, extractSurvivingAmountReads, parseMoneyToken, reconcileDisplayedAmounts } from '../src/core/displayedAmount.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { prepareAuditedDocument } from '../src/core/prepare.ts';
 import type { PageData, PageToken } from '../src/core/types.ts';
@@ -766,7 +766,19 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
     expect(sdpRead?.kind === 'amount' ? sdpRead.amount.glyphs : []).toContain('0:0');
     expect(sdpRead?.kind === 'amount' ? sdpRead.amount.text : null).toBe('($500.00)');
 
-    // Detached '$' + bare integer ("$85,000.00 - $ 500"): lookahead and actual extraction BOTH recognize $ 500!
+    // Detached "$ -500.00" canonical text MUST be "-$500.00" (never "-$-500.00")!
+    const detachedDollarNegPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 15, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$', x: 100, y: 100, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-500.00', x: 112, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+      ],
+    };
+    const ddnRead = extractPageAmountReads(detachedDollarNegPg)[0];
+    expect(ddnRead?.kind === 'amount' ? ddnRead.amount.cents : null).toBe(-50000);
+    expect(ddnRead?.kind === 'amount' ? ddnRead.amount.text : null).toBe('-$500.00');
+
+    // Detached '$' + bare integer ("$85,000.00 - $ 500" AND wide-gap "$85,000.00 - $ [40pt] 500"): lookahead and extraction agree!
     const detachedDollarIntPg: PageData = {
       pageIndex: 0, width: 612, height: 792, rawCharCount: 24, isImageOnly: false, ocrUsed: false,
       tokens: [
@@ -781,14 +793,34 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
     expect(ddiReads[0]?.kind === 'amount' ? ddiReads[0].amount.cents : null).toBe(8500000);
     expect(ddiReads[1]?.kind === 'amount' ? ddiReads[1].amount.cents : null).toBe(-50000);
 
-    // Geometry-derived metric parity: tok.h=14, fontSize=10 produces IDENTICAL sign ownership in audit & surviving-read paths!
+    const wideDollarIntPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 24, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$85,000.00', x: 40, y: 100, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 100, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$', x: 108, y: 100, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: '500', x: 154, y: 100, w: 18, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    const wdiReads = extractPageAmountReads(wideDollarIntPg);
+    expect(wdiReads).toHaveLength(2);
+    expect(wdiReads[0]?.kind === 'amount' ? wdiReads[0].amount.cents : null).toBe(8500000);
+    expect(wdiReads[1]?.kind).toBe('unresolvedSign');
+
+    // Geometry-derived metric parity: tok.h=14, fontSize=10 produces IDENTICAL sign ownership & glyphs in BOTH audit and extractSurvivingAmountReads!
     const metricParityToks: PageData['tokens'] = [
       { str: '$85,000.00', x: 40, y: 100, w: 56, h: 14, fontSize: 10, page: 0, tokenIndex: 0 },
       { str: '-', x: 101, y: 100, w: 4, h: 14, fontSize: 10, page: 0, tokenIndex: 1 },
       { str: '$1,250.00', x: 121, y: 100, w: 46, h: 14, fontSize: 10, page: 0, tokenIndex: 2 },
     ];
     const mpAudit = extractPageAmountReads({ pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false, tokens: metricParityToks });
+    const mpSurv = extractSurvivingAmountReads(
+      metricParityToks.map((t) => ({ id: t.tokenIndex, text: t.str, rect: { x: t.x, y: t.y, w: t.w, h: t.h }, source: 'text' as const })),
+      0, 612, 792,
+    );
     expect(mpAudit.map((r) => (r.kind === 'amount' ? r.amount.cents : null))).toEqual([-8500000, 125000]);
+    expect(mpSurv.map((r) => (r.kind === 'amount' ? r.read.cents : null))).toEqual([-8500000, 125000]);
+    expect(mpSurv.map((r) => (r.kind === 'amount' ? r.read.glyphs : []))).toEqual(mpAudit.map((r) => (r.kind === 'amount' ? r.amount.glyphs : [])));
 
     // Round-14 Opus P0 #1 + Codex P0-5: Trailing '-' before prose words NEVER silently flips positive!
     // Hugging dash ("$1,250.00 -" [2.8pt] "Adjusted" [12pt]) -> -125000; symmetric ("$1,250.00 - CR", "- USD", "- Regular") -> unresolvedSign!
@@ -932,16 +964,48 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       }
     }
 
-    // 5px black minus bisected by a 1px vertical dark rule -> MUST STILL emit unresolvedSign!
-    const bisect = new Uint8Array(200 * 80).fill(255);
-    for (let y = 10; y < 70; y += 1) bisect[y * 200 + 90] = 0; // 1px vertical rule at x=90
-    for (let y = 35; y <= 36; y += 1) for (let x = 88; x <= 92; x += 1) bisect[y * 200 + x] = 0; // 5px black minus crossing x=90
-    const ctxBisect = buildSignZoneLumaContext({ data: bisect, width: 200, height: 80 }, 1, 1, 200, 80, 0);
-    const bisectPg: PageData = {
+    // 5px black OR gray (luma=150) minus bisected by a 1px vertical dark rule -> MUST STILL emit unresolvedSign!
+    for (const minusInk of [0, 150] as const) {
+      const bisect = new Uint8Array(200 * 80).fill(255);
+      for (let y = 10; y < 70; y += 1) bisect[y * 200 + 90] = 0; // 1px vertical rule at x=90
+      for (let y = 35; y <= 36; y += 1) for (let x = 88; x <= 92; x += 1) if (x !== 90) bisect[y * 200 + x] = minusInk;
+      const ctxBisect = buildSignZoneLumaContext({ data: bisect, width: 200, height: 80 }, 1, 1, 200, 80, 0);
+      const bisectPg: PageData = {
+        pageIndex: 0, width: 200, height: 80, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+        tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 0 }],
+      };
+      expect(extractPageAmountReads(bisectPg, ctxBisect)[0]?.kind, `bisect ink=${minusInk}`).toBe('unresolvedSign');
+    }
+
+    // Uniform shaded bg=220 with luma=200 minus (20-unit contrast!) at 0°/90°/270° -> ALWAYS unresolvedSign!
+    const sh220 = new Uint8Array(200 * 80).fill(220);
+    for (let y = 35; y <= 36; y += 1) for (let x = 88; x <= 94; x += 1) sh220[y * 200 + x] = 200;
+    const ctxSh220 = buildSignZoneLumaContext({ data: sh220, width: 200, height: 80 }, 1, 1, 200, 80, 0);
+    const sh220Pg: PageData = {
       pageIndex: 0, width: 200, height: 80, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
       tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 0 }],
     };
-    expect(extractPageAmountReads(bisectPg, ctxBisect)[0]?.kind).toBe('unresolvedSign');
+    expect(extractPageAmountReads(sh220Pg, ctxSh220)[0]?.kind).toBe('unresolvedSign');
+
+    // Positive control: shaded cells (luma 190..242) with 1px gray vertical/horizontal rules (luma 150/180/200) at 0°/90°/270° -> clean +125000 without minus, unresolvedSign WITH minus!
+    for (const bg of [190, 210, 230, 242] as const) {
+      for (const rule of [150, 180, 200] as const) {
+        if (rule >= bg) continue;
+        // 0° clean shaded + 1px gray left border
+        const g0 = new Uint8Array(200 * 80).fill(bg);
+        for (let y = 10; y < 70; y += 1) g0[y * 200 + 85] = rule;
+        const r0 = extractPageAmountReads(sh220Pg, buildSignZoneLumaContext({ data: g0, width: 200, height: 80 }, 1, 1, 200, 80, 0))[0];
+        expect(r0?.kind === 'amount' ? r0.amount.cents : null, `clean shaded bg=${bg} rule=${rule} rot=0`).toBe(125000);
+        // 0° same shaded + 1px gray border + black minus
+        for (let y = 35; y <= 36; y += 1) for (let x = 89; x <= 95; x += 1) g0[y * 200 + x] = 0;
+        expect(extractPageAmountReads(sh220Pg, buildSignZoneLumaContext({ data: g0, width: 200, height: 80 }, 1, 1, 200, 80, 0))[0]?.kind, `minus shaded bg=${bg} rule=${rule} rot=0`).toBe('unresolvedSign');
+        // 90° clean shaded + 1px gray horizontal rule (upright vertical border!)
+        const g90 = new Uint8Array(rw90 * rh90).fill(bg);
+        for (let x = 40; x < 100; x += 1) g90[64 * rw90 + x] = rule;
+        const r90 = extractPageAmountReads(drawnTrail16Pg, buildSignZoneLumaContext({ data: g90, width: rw90, height: rh90 }, 2, 2, 80, 200, 90))[0];
+        expect(r90?.kind === 'amount' ? r90.amount.cents : null, `clean shaded bg=${bg} rule=${rule} rot=90`).toBe(125000);
+      }
+    }
 
     // Positive control: isolated 12px vertical box border (y=28..39) next to an 8pt token (y=30..37, NO minus) -> clean +125000!
     const shortBorder = new Uint8Array(200 * 80).fill(255);
