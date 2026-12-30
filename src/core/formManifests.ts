@@ -228,14 +228,14 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       const headToks = ranges.filter((r) => r.end > mStart && r.start < mEnd).map((r) => r.token);
       if (headToks.length === 0 || headToks.every((t) => consumedTokenIds.has(t.id))) continue;
       const headRect = lineBounds(headToks);
-      revWrap: for (let k = ri + 1; k < Math.min(rows.length, ri + 3); k += 1) {
+      revWrap: for (let k = ri + 1; k < Math.min(rows.length, ri + 6); k += 1) {
         const nextRow = rows[k]!;
         const rowHasCalLabel = EXPLICIT_CALENDAR_LABEL_RE.test(nextRow.line.text);
         for (let ni = 0; ni < nextRow.tokens.length; ni += 1) {
           const nt = nextRow.tokens[ni]!;
           if (consumedTokenIds.has(nt.id)) continue;
           const dy = nt.rect.y - (headRect.y + headRect.h);
-          if (dy < -4 || dy > Math.max(headRect.h * 3, 28)) continue;
+          if (dy < -4 || dy > Math.max(headRect.h * 3.6, 36)) continue;
           const nextCloseTok = nextRow.tokens[ni + 1];
           const hasSplitClose =
             nextCloseTok !== undefined &&

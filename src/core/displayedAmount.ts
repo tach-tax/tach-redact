@@ -36,6 +36,8 @@ export interface UnresolvedSignAmount {
   readonly magnitudeCents: number;
   readonly zone: BBox;
   readonly bbox: BBox;
+  /** BBox of the numeric token itself for sign-invariant positional blocking during reconciliation. */
+  readonly coreBBox: BBox;
   readonly glyphKeys: readonly [string, ...string[]];
   readonly reason: 'unexplained_sign_ink' | 'sign_zone_unchecked' | 'ambiguous_sign_mark';
 }
@@ -495,13 +497,26 @@ export function extractPageAmountReads(
             }
           } else if (
             gap > maxSignGap &&
-            ((DETACHED_MINUS_RE.test(prevTrim) && gap <= maxAmbiguousGap && !boundToEarlierWord) ||
+            ((DETACHED_MINUS_RE.test(prevTrim) &&
+              gap <= (prevTrim.includes('$') ? Math.max(tok.fontSize * 8, 80) : maxAmbiguousGap) &&
+              !boundToEarlierWord) ||
               (isOpenParen && gap <= Math.max(tok.fontSize * 12, 120)))
           ) {
             glyphTokens.unshift(prev);
             consumedSignTokens.add(prev.tokenIndex);
             ambiguousSignMark = true;
             ambiguousZone = bboxFromToken(prev);
+          } else if (prevTrim === '$' && gap > maxSignGap && gap <= Math.max(tok.fontSize * 8, 80) && prev2 !== undefined && !consumedSignTokens.has(prev2.tokenIndex)) {
+            // Opus P1 & Codex P0-4: "- $ [33..80pt] 1,250.00" or "( $ [33..80pt] 1,250.00" -> unresolvedSign!
+            const prev2Trim = prev2.str.trim();
+            const gapToDollar = prev.x - (prev2.x + prev2.w);
+            if (gapToDollar >= -2 && gapToDollar <= maxSignGap && (DETACHED_MINUS_RE.test(prev2Trim) || DETACHED_OPEN_PAREN_RE.test(prev2Trim))) {
+              glyphTokens.unshift(prev2, prev);
+              consumedSignTokens.add(prev2.tokenIndex);
+              consumedSignTokens.add(prev.tokenIndex);
+              ambiguousSignMark = true;
+              ambiguousZone = bboxFromToken(prev2);
+            }
           }
         }
         // Opus P0-1 & Codex P0-5: ANY unconsumed detached ')' right after an unsigned amount (up to 40pt)
@@ -569,6 +584,7 @@ export function extractPageAmountReads(
           magnitudeCents: parsed.magnitudeCents,
           zone: ambiguousZone ?? signZone,
           bbox: fullBBox,
+          coreBBox,
           glyphKeys,
           reason: 'ambiguous_sign_mark',
         });
@@ -587,6 +603,7 @@ export function extractPageAmountReads(
           magnitudeCents: parsed.magnitudeCents,
           zone: innerDollarZone !== undefined && hasUnexplainedSignInk(innerDollarZone, lumaCtx) ? innerDollarZone : signZone,
           bbox: fullBBox,
+          coreBBox,
           glyphKeys,
           reason: 'unexplained_sign_ink',
         });
@@ -674,7 +691,7 @@ export function reconcileDisplayedAmounts(
   )[] = outputReads.map((r) =>
     r.kind === 'amount'
       ? { kind: 'amount', amount: r.amount, page: r.amount.page, coreBBox: r.amount.coreBBox }
-      : { kind: 'unresolvedSign', unresolved: r, page: r.page, coreBBox: r.bbox },
+      : { kind: 'unresolvedSign', unresolved: r, page: r.page, coreBBox: r.coreBBox },
   );
 
   let expected = 0;

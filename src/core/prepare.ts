@@ -366,15 +366,19 @@ function extractPage(
     });
   }
 
-  // Codex P1-8 & Opus P0-2: Guard against (a) open right edge absorbing unrelated right-column amounts,
-  // and (b) blank box absorbing an amount on a lower left-aligned tabular summary row ("Net pay ... $1,250.00", "Total ... $1,250.00").
+  // Codex P1-8, Opus P0-2 & Opus P0 (8a8d949): Guard against (a) open right edge absorbing unrelated right-column amounts,
+  // and (b) blank box absorbing an amount on a lower left-aligned financial summary/pay-stub row ("Net pay ... $1,250.00",
+  // "Total ... $1,250.00") — NEVER blanking real boxes when payer/employer/control text sits to the left!
+  const SUMMARY_ROW_CAPTION_RE =
+    /\b(?:total|subtotal|net\s+pay|gross\s+pay|take[- ]home|ytd|year[- ]to[- ]date|summary|balance|deductions?|earnings?|contributions?|401\(?k\)?|withholding|amount\s+due|refund)\b/i;
   const isForeignRightColumnAmount = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;
-    const strictlyBelow = amt.bounds.y > c.anchor.labelBottom + 2;
-    if (strictlyBelow) {
+    const belowLabel = amt.bounds.y >= c.anchor.labelBottom;
+    if (belowLabel) {
       const leftRowCaption = anchors.find((cap) => {
         if (cap.spec.box !== '__caption__' || cap.x >= c.cell.x) return false;
         if (Math.abs(cap.y + cap.h * 0.5 - rowMidY) > Math.max(amt.bounds.h, 10)) return false;
+        if (!SUMMARY_ROW_CAPTION_RE.test(cap.spec.label)) return false;
         if (/[-−–—]$/.test(cap.spec.label)) return false;
         const hasOwnDashPlaceholder = nonLabelTokens.some(
           (t) =>
@@ -384,7 +388,6 @@ function extractPage(
             t.rect.x < c.cell.x,
         );
         if (hasOwnDashPlaceholder) return false;
-        if (/(?:\b(?:inc|llc|corp|corporation|ltd|co)\.?$|\b[A-Z]{2}\s+\d{5}\b|^\d{1,6}\s+)/i.test(cap.spec.label)) return false;
         const insideLeftManifestCell = cells.some(
           (mc) => mc.anchor.spec.box !== '__caption__' && mc.anchor.y < cap.y && pointInBox(cap.x + 2, cap.y + cap.h * 0.5, mc.cell),
         );
@@ -409,6 +412,7 @@ function extractPage(
         t.rect.x + t.rect.w <= amt.bounds.x + 4,
     );
     if (hasInterveningCaption) return true;
+    const strictlyBelow = amt.bounds.y > c.anchor.labelBottom + 2;
     return strictlyBelow && amt.bounds.x > Math.max(c.anchor.labelRight + 80, c.anchor.x + 180);
   };
 

@@ -480,5 +480,54 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
     const blkRecon = reconcileDisplayedAmounts(extractPageAmountReads(blkIn), extractPageAmountReads(blkOut), new Set());
     expect(blkRecon.preserved).toBe(0);
     expect(blkRecon.mismatches).toHaveLength(1);
+
+    // Round-5 regressions (Opus P1, Codex P0-4, Codex P1-2, Opus P2 #1):
+    // 14. "- $ [40pt] 1,250.00", "-$ [60pt] 1,250.00", and "$100.00 - $ [33pt] 20.00" -> unresolvedSign (NEVER positive)!
+    const wideMinusDollarPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '-', x: 100, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '$', x: 106, y: 100, w: 5, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '1,250.00', x: 151, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    expect(extractPageAmountReads(wideMinusDollarPg)[0]?.kind).toBe('unresolvedSign');
+
+    const wideCombinedMinusDollarPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '-$', x: 100, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1,250.00', x: 170, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+      ],
+    };
+    expect(extractPageAmountReads(wideCombinedMinusDollarPg)[0]?.kind).toBe('unresolvedSign');
+
+    const gap33DollarLine: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$100.00', x: 100, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 150, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$', x: 156, y: 100, w: 5, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: '20.00', x: 194, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    const gap33Reads = extractPageAmountReads(gap33DollarLine);
+    expect(gap33Reads[0]?.kind === 'amount' ? gap33Reads[0].amount.cents : null).toBe(10000);
+    expect(gap33Reads[1]?.kind).toBe('unresolvedSign');
+
+    // 15. Distant '(' at x=140 or x=90 still blocks borrowing adjacent row via UnresolvedSignAmount.coreBBox!
+    for (const parenX of [140, 90] as const) {
+      const distOut: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: '(', x: parenX, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '$100.00', x: 200, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '$100.00', x: 200, y: 112, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ],
+      };
+      const distRecon = reconcileDisplayedAmounts(extractPageAmountReads(blkIn), extractPageAmountReads(distOut), new Set());
+      expect(distRecon.preserved, `Distant '(' at x=${parenX} borrowed adjacent row!`).toBe(0);
+      expect(distRecon.mismatches).toHaveLength(1);
+    }
   });
 });

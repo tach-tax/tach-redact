@@ -290,6 +290,46 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       ],
     };
     expect(detectPageFormInstances([mixed2Up])).toHaveLength(2);
+
+    // Round-5 Codex P0-5: Mixed top+bottom W-2 WITHOUT second "SSN:" caption (two "1 Wages" rows) splits regions cleanly!
+    const mixedWagesOnly: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 90, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form', x: 40, y: 25, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: 'W-2', x: 68, y: 25, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'SSN:', x: 40, y: 50, w: 22, h: 9, fontSize: 9, page: 0, tokenIndex: 2 },
+        { str: '900-00-1234', x: 66, y: 50, w: 54, h: 9, fontSize: 9, page: 0, tokenIndex: 3 },
+        { str: '1', x: 40, y: 110, w: 6, h: 9, fontSize: 9, page: 0, tokenIndex: 4 },
+        { str: 'Wages', x: 50, y: 110, w: 30, h: 9, fontSize: 9, page: 0, tokenIndex: 5 },
+        { str: '$120,000.00', x: 86, y: 110, w: 54, h: 9, fontSize: 9, page: 0, tokenIndex: 6 },
+        { str: 'WEI', x: 40, y: 310, w: 20, h: 9, fontSize: 9, page: 0, tokenIndex: 7 },
+        { str: 'LI', x: 64, y: 310, w: 12, h: 9, fontSize: 9, page: 0, tokenIndex: 8 },
+        { str: '1', x: 40, y: 340, w: 6, h: 9, fontSize: 9, page: 0, tokenIndex: 9 },
+        { str: 'Wages', x: 50, y: 340, w: 30, h: 9, fontSize: 9, page: 0, tokenIndex: 10 },
+        { str: '$95,000.00', x: 86, y: 340, w: 48, h: 9, fontSize: 9, page: 0, tokenIndex: 11 },
+        { str: 'Form', x: 40, y: 460, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 12 },
+        { str: 'W-2', x: 68, y: 460, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 13 },
+      ],
+    };
+    const mixedInsts = detectPageFormInstances([mixedWagesOnly]);
+    expect(mixedInsts).toHaveLength(2);
+    expect(mixedInsts[0]!.yMax!).toBeLessThan(300);
+    expect(mixedInsts[1]!.yMin!).toBeLessThan(310);
+
+    // Round-5 Codex P1-3: "Name" (x=40) [25pt gap] "1 Interest income" (x=93) -> 1 instance!
+    const name25Box1: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 50, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form', x: 40, y: 40, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1099-INT', x: 68, y: 40, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '2025', x: 118, y: 40, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: 'Name', x: 40, y: 150, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        { str: '1', x: 93, y: 150, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        { str: 'Interest', x: 103, y: 150, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        { str: 'income', x: 143, y: 150, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 6 },
+      ],
+    };
+    expect(detectPageFormInstances([name25Box1])).toHaveLength(1);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

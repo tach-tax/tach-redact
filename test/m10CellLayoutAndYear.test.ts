@@ -518,5 +518,49 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       { text: '2025', x: 40, y: 68, size: 10 },
     ]);
     expect(resolveDocumentCalendarYear([splitRevClosePg])).toBe('2025');
+
+    // Round-5 regressions (Opus P0 positive controls, Codex P0-3 compact +2pt gap, Codex P1-4 multi-row rev):
+    // 11. Positive controls: left-side payer/employer/control text MUST NEVER blank real Box 1 / Box 2 amounts!
+    const wellsInt = buildLayoutPage([
+      { text: 'Form 1099-INT Interest Income 2025', x: 40, y: 40, size: 11 },
+      { text: '1 Interest income', x: 300, y: 180, size: 9 },
+      { text: 'Wells Fargo Bank', x: 40, y: 196, size: 10 },
+      { text: '$912.40', x: 300, y: 196, size: 10 },
+    ]);
+    const wellsBox1 = extractFormBoxReads(wellsInt).boxReads.find((r) => r.box === '1');
+    expect(wellsBox1?.kind, 'Wells Fargo Bank at left MUST NOT blank Box 1!').toBe('read');
+    if (wellsBox1?.kind === 'read') expect(wellsBox1.value).toBe('$912.40');
+
+    for (const leftText of ['Control number', 'Horizon Medical Group'] as const) {
+      const w2Left = buildLayoutPage([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+        { text: '2 Federal income tax withheld', x: 300, y: 180, size: 9 },
+        { text: leftText, x: 40, y: 196, size: 10 },
+        { text: '$22,000.00', x: 300, y: 196, size: 10 },
+      ]);
+      const b2 = extractFormBoxReads(w2Left).boxReads.find((r) => r.box === '2');
+      expect(b2?.kind, `"${leftText}" at left MUST NOT blank Box 2!`).toBe('read');
+      if (b2?.kind === 'read') expect(b2.value).toBe('$22,000.00');
+    }
+
+    // 12. Codex P0-3: Compact summary row ("Net pay" + "$1,250.00") just +2pt below Box 2 -> 'blank'!
+    const compactNetPay = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '2 Federal income tax withheld', x: 300, y: 180, size: 10 },
+      { text: 'Net pay', x: 40, y: 192, size: 10 },
+      { text: '$1,250.00', x: 300, y: 192, size: 10 },
+    ]);
+    expect(extractFormBoxReads(compactNetPay).boxReads.find((r) => r.box === '2')?.kind).toBe('blank');
+
+    // 13. Codex P1-4: Intermediate right-column "Copy B" / "For Recipient" rows before "2024 )" -> '2025'!
+    const multiRowRevPg = buildLayoutPage([
+      { text: 'Form 1099-DIV (Rev. January', x: 40, y: 40, size: 10 },
+      { text: 'Copy B', x: 340, y: 50, size: 10 },
+      { text: 'For Recipient', x: 340, y: 60, size: 10 },
+      { text: 'For calendar year', x: 40, y: 70, size: 10 },
+      { text: '2024 )', x: 140, y: 70, size: 10 },
+      { text: '2025', x: 40, y: 84, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([multiRowRevPg])).toBe('2025');
   });
 });

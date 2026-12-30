@@ -498,6 +498,48 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       };
       expect(classifyPageTokens(pYearActive, { redactEin: false }).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
       expect(scanOutputPageIndependently(pYearActive, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+
+      // Round-5 regressions (Codex P0-1 possessive, Codex P0-2 College Street, Codex P1-1 1040 Active):
+      const pPossessive: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Employer', x: 40, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'EIN', x: 82, y: 100, w: 16, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: "Participant's", x: 108, y: 100, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'ID', x: 164, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: '98-7654321', x: 108, y: 116, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        ],
+      };
+      expect(classifyPageTokens(pPossessive, { redactEin: false }).find((c) => c.text === '98-7654321')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(pPossessive, { redactEin: false }).findings.some((f) => f.token.str === '98-7654321')).toBe(true);
+
+      const p1040Active: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Participant', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 90, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1040', x: 40, y: 116, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'Active', x: 78, y: 116, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        ],
+      };
+      expect(classifyPageTokens(p1040Active, { redactEin: false }).find((c) => c.text === '1040')?.tokenClass).toBe('ambiguous');
+      expect(scanOutputPageIndependently(p1040Active, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+
+      const collegeStreetPdf = await buildLinesPdf([
+        { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 42, size: 12 },
+        { text: "LENDER'S name", x: 40, y: 80, size: 8 },
+        { text: 'Fidelity', x: 40, y: 94, size: 10 },
+        { text: 'Residence 12 College Street, Austin, TX 78701', x: 40, y: 112, size: 8 },
+        { text: "BORROWER'S name", x: 40, y: 160, size: 8 },
+        { text: 'MARIA ELENA VASQUEZ', x: 40, y: 176, size: 10 },
+        { text: '418 CEDAR CREEK ROAD', x: 40, y: 192, size: 10 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 208, size: 10 },
+        { text: "BORROWER'S TIN: 666-12-3456", x: 300, y: 160, size: 10 },
+        { text: '1 Mortgage interest received $18,450.00', x: 40, y: 240, size: 10 },
+      ]);
+      const rCol = await redactPdf(collegeStreetPdf, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (rCol.verdict === 'verified') expect(rCol.auditedText).not.toContain('College Street');
+      else expect(rCol.withheld).toBe(true);
     } finally {
       await managed.dispose();
     }

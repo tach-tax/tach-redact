@@ -201,6 +201,7 @@ interface HeaderOccurrence {
   readonly x: number;
   readonly y: number;
   readonly explicitCode: boolean;
+  readonly bodyStartY?: number;
 }
 
 function findHeaderOccurrencesOnLine(line: TextLine, sig: FormSignature): HeaderOccurrence[] {
@@ -246,13 +247,16 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
           continue;
         }
         const occs = findHeaderOccurrencesOnLine(line, sig);
-        for (const occ of occs) {
-          // Codex P1-1 & P1-4: Span-contained segment boxCaptionRe skip — NEVER pick a neighboring segment or skip explicit codes!
+        for (const rawOcc of occs) {
+          let occ = rawOcc;
+          // Codex P1-1, P1-4, P1-3: Check boxCaptionRe on local tokens starting at occ.x (plus 1 preceding box code).
           if (!occ.explicitCode && sig.boxCaptionRe !== undefined && rawHits.some((h) => h.label === sig.label)) {
-            const occSeg = splitLineIntoSegments(line).find(
-              (s) => occ.x >= s[0]!.x - 2 && occ.x <= s[s.length - 1]!.x + s[s.length - 1]!.w + 2,
-            );
-            if (occSeg !== undefined && sig.boxCaptionRe.test(occSeg.map((t) => t.str).join(' '))) continue;
+            const occSeg = splitLineIntoSegments(line).find((s) => occ.x >= s[0]!.x - 2 && occ.x <= s[s.length - 1]!.x + s[s.length - 1]!.w + 2);
+            if (occSeg !== undefined) {
+              const ti = occSeg.findIndex((t) => t.x >= occ.x - 2);
+              const startI = ti > 0 && /^(?:box|\d{1,2}[a-z]?)[.:]?$/i.test(occSeg[ti - 1]!.str) ? ti - 1 : Math.max(0, ti);
+              if (sig.boxCaptionRe.test(occSeg.slice(startI).map((t) => t.str).join(' '))) continue;
+            }
           }
           const sameColHits = rawHits.filter((h) => h.label === occ.label && Math.abs(h.x - occ.x) < 120);
           if (sameColHits.some((h) => Math.abs(occ.y - h.y) < 16 || (!occ.explicitCode && Math.abs(occ.y - h.y) < 48))) {
@@ -263,31 +267,22 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
             const firstInCol = sameColHits[0]!;
             const multiCol = rawHits.some((h) => Math.abs(h.x - occ.x) >= 120) || occs.length > 1;
             const segInCol = (l: TextLine, refX: number): string[] =>
-              splitLineIntoSegments(l)
-                .filter((s) => !multiCol || Math.abs(s[0]!.x - refX) < 160)
-                .map((s) => s.map((t) => t.str).join(' ').trim())
-                .filter((t) => t.length > 0);
-            const trailingBodyLines = lines.slice(li + 1).filter((nl) =>
-              segInCol(nl, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)),
-            );
+              splitLineIntoSegments(l).filter((s) => !multiCol || Math.abs(s[0]!.x - refX) < 160).map((s) => s.map((t) => t.str).join(' ').trim()).filter((t) => t.length > 0);
+            const trailingBodyLines = lines.slice(li + 1).filter((nl) => segInCol(nl, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)));
             if (trailingBodyLines.length === 0) {
-              // Opus P0-3, P1-5 & Codex P0-6: Keep bottom-titled panels (body above first title) AND mixed
-              // top+bottom panels (>=2 distinct SSN/TIN/Wage body starts separated by >=80pt between titles!).
-              const aboveFirst = lines.filter((ml) =>
-                ml.y < firstInCol.y - 16 && segInCol(ml, firstInCol.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t) && !sig.re.test(t)),
-              );
-              const bottomTitledCol = aboveFirst.length >= 2 || aboveFirst.some((ml) =>
-                segInCol(ml, firstInCol.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t)),
-              );
-              const betweenStarts = lines.filter((ml) =>
-                ml.y > lastSameCol.y + 12 && ml.y < occ.y - 8 &&
-                segInCol(ml, occ.x).some((t) => /\b(?:ssn|social\s+security|recipient['’]?s?\s+tin|borrower['’]?s?\s+tin)\b/i.test(t)),
-              );
-              const hasSecondBodyBetween = betweenStarts.length >= 2 && betweenStarts[betweenStarts.length - 1]!.y - betweenStarts[0]!.y >= 80;
-              const hasPanelContentBetween = lines.some((ml) =>
-                ml.y > lastSameCol.y + 12 && ml.y < occ.y - 8 && segInCol(ml, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)),
-              );
-              if ((!bottomTitledCol || !hasPanelContentBetween) && !hasSecondBodyBetween) continue;
+              const aboveFirst = lines.filter((ml) => ml.y < firstInCol.y - 16 && segInCol(ml, firstInCol.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t) && !sig.re.test(t)));
+              const bottomTitledCol = aboveFirst.length >= 2 || aboveFirst.some((ml) => segInCol(ml, firstInCol.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t)));
+              const inBetween = lines.filter((ml) => ml.y > lastSameCol.y + 12 && ml.y < occ.y - 8);
+              const betweenSsn = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b(?:ssn|social\s+security|recipient['’]?s?\s+tin|borrower['’]?s?\s+tin)\b/i.test(t)));
+              const betweenWages = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b1\s+wages\b/i.test(t)));
+              const ssnSplit = betweenSsn.length >= 2 && betweenSsn[betweenSsn.length - 1]!.y - betweenSsn[0]!.y >= 80;
+              const wageSplit = betweenWages.length >= 2 && betweenWages[betweenWages.length - 1]!.y - betweenWages[0]!.y >= 80;
+              const hasPanelContentBetween = inBetween.some((ml) => segInCol(ml, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)));
+              if ((!bottomTitledCol || !hasPanelContentBetween) && !ssnSplit && !wageSplit) continue;
+              if (!bottomTitledCol && (ssnSplit || wageSplit)) {
+                const splitY = ssnSplit ? betweenSsn[betweenSsn.length - 1]!.y - 8 : Math.max(lastSameCol.y + 80, betweenWages[betweenWages.length - 1]!.y - 60);
+                occ = { ...occ, bodyStartY: splitY };
+              }
             }
           }
           rawHits.push(occ);
@@ -353,12 +348,14 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       const band = bands[bi]!;
       const prevBand = bi > 0 ? bands[bi - 1] : undefined;
       const nextBand = bands[bi + 1];
+      const curTopY = band.hits[0]?.bodyStartY ?? band.yMin;
+      const nextTopY = nextBand !== undefined ? (nextBand.hits[0]?.bodyStartY ?? nextBand.yMin) : undefined;
       const yMin = bottomTitled
         ? bi === 0 ? 0 : Math.min(page.height, prevBand!.yMin + 14)
-        : bi === 0 ? 0 : Math.max(0, band.yMin - 8);
+        : bi === 0 ? 0 : Math.max(0, curTopY - 8);
       const yMax = bottomTitled
         ? nextBand === undefined ? page.height : Math.max(yMin + 10, band.yMin + 14)
-        : nextBand !== undefined ? Math.max(yMin + 10, nextBand.yMin - 6) : page.height;
+        : nextTopY !== undefined ? Math.max(yMin + 10, nextTopY - 6) : page.height;
       band.hits.sort((a, b) => a.x - b.x);
 
       for (let ci = 0; ci < band.hits.length; ci += 1) {

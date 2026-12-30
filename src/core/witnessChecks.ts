@@ -66,7 +66,7 @@ const UNIT_ALNUM_RE = /^(?:\d{1,3}[A-Za-z]|[A-Za-z]\d{1,3})$/;
 const EMPLOYER_EIN_CTX_RE = /\b(?:employer|payer|filer|lender)(?:'s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|id|identification|ein)\b|\bfed(?:eral)?\s*id\b|\bein\b/i;
 const KNOWN_ISSUER_INSTITUTION_RE = /^(?:edward\s+jones|charles\s+schwab|fidelity|vanguard|morgan\s+stanley|goldman\s+sachs|merrill\s+lynch|jpmorgan|wells\s+fargo|bank\s+of\s+america|citibank|e\*?trade|robinhood|betterment|wealthfront|raymond\s+james|ameriprise)(?:\s+[&a-z.,]+){0,3}$/i;
 const NON_EMPLOYER_ID_LABEL_RE =
-  /\b(?:(?:employee|participant|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security)\s*(?:id|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)?|\b(?:ssn|tin|itin)\b)(?=\s|$|:)/i;
+  /\b(?:(?:employee|participant|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security)(?:['’]s|s)?\s*(?:id|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)?|\b(?:ssn|tin|itin)\b)(?=\s|$|:)/i;
 
 const WITNESS_INLINE_ROLE_NAME_RE =
   /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer|beneficiary|payee|borrower)(?:'s|s)?\s+name|spouse|preparer|beneficiary|dependent)\s*[:#]\s*([^\n]+)$/i;
@@ -179,7 +179,7 @@ export function findOutputIssuerBlockTokens(lines: readonly TextLine[]): Readonl
         }
         if (PURE_CITY_STATE_ZIP_RE.test(colText.trim()) && !NON_ISSUER_ADDR_WORD_RE.test(colText)) { for (const t of colToks) allowed.add(t.tokenIndex); break; }
         if (isPositiveIssuerStreetLine(colText)) { for (const t of colToks) allowed.add(t.tokenIndex); stage = 'addr'; lastY = cand.y + cand.h; continue; }
-        if (stage === 'corp' && hasLegalEntitySuffixSimple(colText)) { for (const t of colToks) allowed.add(t.tokenIndex); lastY = cand.y + cand.h; continue; }
+        if (stage === 'corp' && !NON_ISSUER_ADDR_WORD_RE.test(colText) && !/\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b/.test(colText) && hasLegalEntitySuffixSimple(colText)) { for (const t of colToks) allowed.add(t.tokenIndex); lastY = cand.y + cand.h; continue; }
         break;
       }
     }
@@ -446,7 +446,7 @@ export function scanOutputPageIndependently(
       if (OMB_LINE_RE.test(segText) && /^1545-\d{4}$/.test(norm)) continue;
       if (EMPLOYER_STATE_ID_LINE_RE.test(segText) && /^[A-Z0-9-]{4,14}$/i.test(norm)) continue;
       if (lineIsIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) continue;
-      if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || !segHasIdCue)) continue;
+      if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || (!segHasIdCue && (!aboveHasIdCue || /\bform\b/i.test(segText))))) continue;
       if (FORM_GLUED_RE.test(clean) || PAGE_GLUED_RE.test(clean)) continue;
       if (TAX_YEAR_RE.test(clean) && !segHasIdCue && !segHasBirthCue && (!aboveHasIdCue || /\b(?:form|w-?2|1099|1098|1040|year|copy)\b/i.test(segText))) continue;
       if (ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, segHasIdCue)) continue;

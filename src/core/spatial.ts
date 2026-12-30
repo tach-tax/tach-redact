@@ -1072,7 +1072,7 @@ function collectPositiveIssuerBlockSegments(
     if (
       !NON_ISSUER_LABEL_WORD_RE.test(t) &&
       !/\b(?:property|mortgage|wages|interest|dividends)\b/i.test(t) &&
-      !CITY_STATE_ZIP_RE.test(t) &&
+      !/\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b/.test(t) &&
       ANCHORED_ISSUER_STREET_START_RE.test(t) &&
       (looksLikeStreetLine(t) || SECONDARY_ADDR_LINE_RE.test(t) || /^p\.?\s*o\.?\s*box\s+\d/i.test(t))
     ) {
@@ -1080,7 +1080,12 @@ function collectPositiveIssuerBlockSegments(
       stage = 'addr';
       continue;
     }
-    if (stage === 'corp' && (isCorporateEntityText(t) || /^\(?[2-9]\d{2}\)?[-.\s]\d{3}[-.\s]\d{4}$/.test(t))) {
+    if (
+      stage === 'corp' &&
+      !NON_ISSUER_LABEL_WORD_RE.test(t) &&
+      !/\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b/.test(t) &&
+      (isCorporateEntityText(t) || /^\(?[2-9]\d{2}\)?[-.\s]\d{3}[-.\s]\d{4}$/.test(t))
+    ) {
       kept.push(child);
       continue;
     }
