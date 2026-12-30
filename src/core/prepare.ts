@@ -1,6 +1,7 @@
 import type { SurvivingToken } from './document.ts';
 import {
   extractSurvivingAmountReads,
+  isPartialParenAmount,
   parseMoneyToken,
   type DisplayedAmount,
   type SignedCents,
@@ -98,7 +99,13 @@ const SIGN_OR_CURRENCY_PREFIX_RE = /^(?:[-−–—+]\$?|\$[-−–—(]?|\(\$?)
 const UNPARSED_MONEY_LIKE_RE = /\$\s*\d|\d{1,3}(?:,\d{3})+|\d+\.\d{2}/;
 
 function isMoneyOrSignToken(text: string, ocrUsed = false): boolean {
-  return parseMoneyToken(text, ocrUsed) !== null || SIGN_OR_CURRENCY_PREFIX_RE.test(text.trim());
+  const trimmed = text.trim();
+  return (
+    parseMoneyToken(trimmed, ocrUsed) !== null ||
+    isPartialParenAmount(trimmed, ocrUsed) ||
+    SIGN_OR_CURRENCY_PREFIX_RE.test(trimmed) ||
+    trimmed === ')'
+  );
 }
 
 function splitRowSegments(row: readonly SurvivingToken[]): SurvivingToken[][] {
@@ -335,9 +342,10 @@ function extractPage(
   const byId = new Map(page.tokens.map((t) => [t.id, t]));
   const rows = page.lines.map((line) => line.tokenIds.map((id) => byId.get(id)!).filter((t): t is SurvivingToken => t !== undefined));
 
+  const ocrUsed = page.tokens.some((t) => t.source === 'ocr');
   if (!formType) {
     for (const row of rows) {
-      const reads = extractSurvivingAmountReads(row, page.pageIndex, page.width, page.height);
+      const reads = extractSurvivingAmountReads(row, page.pageIndex, page.width, page.height, ocrUsed);
       const toks = reads.flatMap((r) => r.tokens);
       if (toks.length > 0) figures.push({ ...evidence(page, toks), text: toks.map((t) => t.text).join(' ') });
     }
@@ -345,18 +353,20 @@ function extractPage(
   }
 
   const manifest = FORM_MANIFESTS[formType];
-  const ocrUsed = page.tokens.some((t) => t.source === 'ocr');
   const anchors = discoverManifestAnchors(rows, manifest.boxes, ocrUsed);
   const cells = partitionPageIntoCells(anchors, page.width, page.height);
   const allLabelIds = new Set<number>();
   for (const a of anchors) for (const id of a.labelTokenIds) allLabelIds.add(id);
 
+  // Single canonical pass over ORIGINAL full page.tokens (preserving OCR provenance, real geometry & intervening labels),
+  // then skip any read whose tokens belong to a manifest label!
   const nonLabelTokens = page.tokens.filter((t) => !allLabelIds.has(t.id));
-  const canonicalReads = extractSurvivingAmountReads(nonLabelTokens, page.pageIndex, page.width, page.height);
+  const canonicalReads = extractSurvivingAmountReads(page.tokens, page.pageIndex, page.width, page.height, ocrUsed);
   const parsedTokenIds = new Set<number>();
   const allAmounts: AtomicAmount[] = [];
   const unresolvedSignBounds: BBox[] = [];
   for (const entry of canonicalReads) {
+    if (entry.tokens.some((t) => allLabelIds.has(t.id))) continue;
     for (const t of entry.tokens) parsedTokenIds.add(t.id);
     if (entry.kind === 'unresolvedSign') {
       unresolvedSignBounds.push(entry.unresolved.bbox);
@@ -370,25 +380,29 @@ function extractPage(
     });
   }
 
-  // Entity/fund/org exclusion (anywhere + tail-anchored) + payroll/summary grammar (Opus P1-1 + Codex P0-1):
+  // Entity/fund/org exclusion (anywhere + tail-anchored) + payroll/summary grammar:
   const ENTITY_ANYWHERE_RE =
-    /\b(?:llc|inc|corp|corporation|ltd|lp|llp|fund|portfolio|reit|etf|bank|trust|credit\s+union|group|partners|holdings|logistics|athletics|administrators|processing|solutions|technologies|industries|association|foundation|properties|realty|mortgage|supply|xpress|express|center|centre|clinic|class\s+[a-z0-9]+|series\s+[a-z0-9]+|shares|advisers|advisors)\b/i;
-  const ENTITY_TAIL_RE = /\b(?:co|company|services|systems|more)\s*$/i;
+    /\b(?:llc|inc|corp|corporation|ltd|lp|llp|fund|portfolio|reit|etf|credit\s+union|partners|holdings|logistics|athletics|administrators|processing|solutions|technologies|industries|association|foundation|properties|realty|mortgage|supply|xpress|express|center|centre|clinic|class\s+[a-z0-9]+|series\s+[a-z0-9]+|shares|advisers|advisors|tax\s+free|tax_free|municipal|muni)\b/i;
+  const ENTITY_TAIL_RE = /\b(?:co|company|services|systems|more|group|bank|trust|index)\s*$/i;
   const SUMMARY_HEAD_RE =
-    /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund|current|prior|tax(?:es)?|withheld|pretax|pre_tax|post_tax|after_tax|overtime|voluntary|additional)\b/i;
+    /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund|current|prior|tax(?:es)?|withheld|pretax|pre_tax|post_tax|after_tax|overtime|voluntary|additional|insurance)\b/i;
   const SUMMARY_NOUN_RE =
-    /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|direct|deposit|stock|company|fica|medicare|oasdi|social_security|health_insurance|insurance|pretax|pre_tax|post_tax|after_tax|before|after|post|other|overtime|voluntary|additional|less|paid|hours|roth|fsa|hsa|unemployment|disability|medical|dental|vision|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer)$/i;
+    /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|direct|deposit|stock|company|fica|medicare|oasdi|social_security|health|life|insurance|pretax|pre_tax|post_tax|after_tax|before|after|post|other|overtime|voluntary|additional|less|paid|hours|roth|fsa|hsa|unemployment|disability|medical|dental|vision|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer)$/i;
   const isSummaryRowCaption = (label: string): boolean => {
     const clean = label.replace(/401\s*\(\s*k\s*\)/gi, '401k').replace(/[():.,/&'-]+/g, ' ').trim();
     if (clean.length === 0 || ENTITY_ANYWHERE_RE.test(clean) || ENTITY_TAIL_RE.test(clean)) return false;
     const norm = clean.replace(
-      /\b(?:social\s+security|health\s+insurance|pre\s+tax|post\s+tax|after\s+tax|year\s+to\s+date|take\s+home|grand\s+total|amount\s+due)\b/gi,
+      /\b(?:social\s+security|pre\s+tax|post\s+tax|after\s+tax|year\s+to\s+date|take\s+home|grand\s+total|amount\s+due)\b/gi,
       (m) => m.toLowerCase().replace(/\s+/g, '_'),
     );
-    if (/^(?:take_home|year_to_date|amount_due|grand_total)\b/i.test(norm)) return true;
     const words = norm.split(/\s+/);
-    if (words.length === 1) return SUMMARY_HEAD_RE.test(norm);
-    return SUMMARY_HEAD_RE.test(norm) && words.filter((w) => SUMMARY_NOUN_RE.test(w)).length >= 2;
+    const contentWords = words.filter((w) => !/^(?:for|this|of|to|in|on|at|by|the|a|an|and|or|from|per|all)$/i.test(w));
+    const sumCount = contentWords.filter((w) => SUMMARY_NOUN_RE.test(w)).length;
+    if (/^(?:take_home|year_to_date|amount_due|grand_total)\b/i.test(norm)) {
+      return contentWords.length <= 1 || sumCount >= Math.max(2, contentWords.length - 1);
+    }
+    if (contentWords.length <= 1) return SUMMARY_HEAD_RE.test(norm);
+    return SUMMARY_HEAD_RE.test(norm) && sumCount >= 2 && sumCount >= contentWords.length - 1;
   };
   const hasCompetingSummaryRow = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;

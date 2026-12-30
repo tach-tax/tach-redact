@@ -545,8 +545,8 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     };
     expect(detectPageFormInstances([twoFormTopRightBottomLeft])).toHaveLength(2);
 
-    // Round-15 Codex P1-5 & Opus P2 #4: Footer with spelled-out month "(Rev. April 2025)" OR "www.irs.gov/Form1099INT" alone -> 1 instance!
-    for (const footerTail of ['(Rev. April 2025)', 'www.irs.gov/Form1099INT'] as const) {
+    // Footer with spelled-out month "(Rev./Revised/Revision April 2025)" OR "www.irs.gov/Form1099INT" alone -> 1 instance!
+    for (const footerTail of ['(Rev. April 2025)', '(Revised April 2025)', '(Revision April 2025)', 'www.irs.gov/Form1099INT'] as const) {
       const monthRevFooterPg: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 80, isImageOnly: false, ocrUsed: false,
         tokens: [
@@ -560,19 +560,49 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       expect(detectPageFormInstances([monthRevFooterPg]), `Footer "${footerTail}" MUST yield 1 instance`).toHaveLength(1);
     }
 
-    // Round-14/15 Codex P0-3 & P2: Staggered 2-up bottom-titled 1099-INT (left y=100, right y=145 EVEN WITH "(Rev. 1-2024)") -> MUST stay 2 instances!
-    const staggered2Up: PageData = {
-      pageIndex: 0, width: 612, height: 792, rawCharCount: 80, isImageOnly: false, ocrUsed: false,
+    // Official IRS segmented 1099-R & 1099-B footers (where Form code, Keep for your records, and www.irs.gov/Form... are separate horizontal segments!) -> 1 instance each!
+    const official1099rSegPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 120, isImageOnly: false, ocrUsed: false,
       tokens: [
-        { str: 'Form', x: 66, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
-        { str: '1099-INT', x: 92, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
-        { str: 'Form', x: 366, y: 145, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
-        { str: '1099-INT', x: 392, y: 145, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
-        { str: '(Rev.', x: 442, y: 145, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
-        { str: '1-2024)', x: 466, y: 145, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        { str: 'Form', x: 405, y: 96, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1099-R', x: 431, y: 96, w: 38, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'Form', x: 50, y: 362, w: 22, h: 9, fontSize: 9, page: 0, tokenIndex: 2 },
+        { str: '1099-R', x: 76, y: 362, w: 36, h: 9, fontSize: 9, page: 0, tokenIndex: 3 },
+        { str: 'www.irs.gov/Form1099R', x: 217, y: 362, w: 96, h: 8, fontSize: 8, page: 0, tokenIndex: 4 },
+        { str: 'Department of the Treasury - Internal Revenue Service', x: 406, y: 362, w: 180, h: 8, fontSize: 8, page: 0, tokenIndex: 5 },
       ],
     };
-    expect(detectPageFormInstances([staggered2Up])).toHaveLength(2);
+    expect(detectPageFormInstances([official1099rSegPg])).toHaveLength(1);
+
+    const official1099bSegPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 120, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form', x: 435, y: 69, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1099-B', x: 461, y: 69, w: 38, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'Form', x: 50, y: 374, w: 22, h: 9, fontSize: 9, page: 0, tokenIndex: 2 },
+        { str: '1099-B', x: 76, y: 374, w: 36, h: 9, fontSize: 9, page: 0, tokenIndex: 3 },
+        { str: '(Keep for your records)', x: 183, y: 374, w: 90, h: 8, fontSize: 8, page: 0, tokenIndex: 4 },
+        { str: 'www.irs.gov/Form1099B', x: 310, y: 374, w: 96, h: 8, fontSize: 8, page: 0, tokenIndex: 5 },
+      ],
+    };
+    expect(detectPageFormInstances([official1099bSegPg])).toHaveLength(1);
+
+    // Staggered 2-up bottom-titled 1099-INT (both 45pt and 60pt vertical offset, EVEN WITH "(Rev. April 2025)") -> MUST stay 2 instances!
+    for (const rightY of [145, 160] as const) {
+      const staggered2Up: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 100, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'RECIPIENT\u2019S TIN', x: 66, y: 60, w: 72, h: 8, fontSize: 8, page: 0, tokenIndex: 0 },
+          { str: 'Form', x: 66, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1099-INT', x: 92, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'RECIPIENT\u2019S TIN', x: 366, y: 120, w: 72, h: 8, fontSize: 8, page: 0, tokenIndex: 3 },
+          { str: 'Form', x: 366, y: rightY, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+          { str: '1099-INT', x: 392, y: rightY, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+          { str: '(Rev. April 2025)', x: 442, y: rightY, w: 68, h: 10, fontSize: 10, page: 0, tokenIndex: 6 },
+        ],
+      };
+      expect(detectPageFormInstances([staggered2Up]), `staggered 2-up rightY=${rightY}`).toHaveLength(2);
+    }
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

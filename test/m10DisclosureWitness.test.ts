@@ -611,6 +611,15 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         ['Your', 'Individual', 'Brokerage', 'Account:'],
         ['Fidelity', 'Brokerage', 'Account:'],
         ['Money', 'Market', 'Account:'],
+        ['Direct', 'Deposit', 'Account:'],
+        ['Deposit', 'Account:'],
+        ['Payroll', 'Deposit', 'Account:'],
+        ['Cash', 'Management', 'Account:'],
+        ['Interest', 'Checking', 'Account:'],
+        ['Fixed', 'Income', 'Account:'],
+        ['Dividend', 'Reinvestment', 'Account:'],
+        ['Equity', 'Awards', 'Account:'],
+        ['High', 'Yield', 'Savings', 'Account:'],
         ['PAYER\u2019S', 'TIN:', 'Brokerage', 'Account:'],
         ['Your', 'Account:'],
         ['Joint', 'Account:'],
@@ -625,12 +634,27 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         };
         expect(classifyPageTokens(acctColonPg, { redactEin: false }).find((c) => c.text === '48,213')?.tokenClass, `${acctPrefix.join(' ')} 48,213 MUST be identifier`).toBe('identifier');
         expect(scanOutputPageIndependently(acctColonPg, { redactEin: false }).findings.some((f) => f.token.str === '48,213'), `${acctPrefix.join(' ')} 48,213 MUST be witness finding`).toBe(true);
+        // Caption-above variant
+        const aboveAcctPg: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
+          tokens: [
+            ...acctPrefix.map((str, idx) => ({ str, x: 40 + idx * 46, y: 100, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
+            { str: '48,213', x: 40, y: 114, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: acctPrefix.length },
+          ],
+        };
+        expect(classifyPageTokens(aboveAcctPg, { redactEin: false }).find((c) => c.text === '48,213')?.tokenClass, `${acctPrefix.join(' ')} (above) MUST be identifier`).toBe('identifier');
+        expect(scanOutputPageIndependently(aboveAcctPg, { redactEin: false }).findings.some((f) => f.token.str === '48,213'), `${acctPrefix.join(' ')} (above) MUST be witness finding`).toBe(true);
       }
 
-      // Opus P2 #1: Two-decimal balances under bare Checking/Savings Account: remain financial values!
+      // Two-decimal balances under bare Checking/Savings Account: (incl. ungrouped & trailing minus) + value-prose negative controls remain financial values!
       for (const [words, amt] of [
         [['Checking', 'Account:'], '1,250.00'],
+        [['Checking', 'Account:'], '250.00'],
+        [['Checking', 'Account:'], '1250.00'],
+        [['Checking', 'Account:'], '1,250.00-'],
         [['Savings', 'Account:'], '12,345.67'],
+        [['Value', 'of', 'your', 'account:'], '125,000.00'],
+        [['Interest', 'paid', 'from', 'account:'], '500.00'],
       ] as const) {
         const balPg: PageData = {
           pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
@@ -639,15 +663,18 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
             { str: amt, x: 40 + words.length * 46, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: words.length },
           ],
         };
-        expect(classifyPageTokens(balPg, { redactEin: false }).find((c) => c.text === amt)?.tokenClass).toBe('value');
-        expect(scanOutputPageIndependently(balPg, { redactEin: false }).findings).toHaveLength(0);
+        expect(classifyPageTokens(balPg, { redactEin: false }).find((c) => c.text === amt)?.tokenClass, `${words.join(' ')} ${amt}`).toBe('value');
+        expect(scanOutputPageIndependently(balPg, { redactEin: false }).findings, `${words.join(' ')} ${amt}`).toHaveLength(0);
       }
 
-      // Codex P0-2 & Opus P2 #3: Same-segment proximity (RECIPIENT ID:, RECIPIENT ID#:, RECIPIENT’S IDENTIFICATION NUMBER:) + Client employer identification number:
+      // Same-segment proximity: nearer non-employer ID label (incl. TAX ID / IDENTIFICATION #) beats earlier PAYER ID / PAYER’S TIN!
       for (const proxWords of [
         ['PAYER\u2019S', 'TIN', 'RECIPIENT', 'ID:'],
         ['PAYER\u2019S', 'TIN', 'RECIPIENT', 'ID#:'],
         ['PAYER\u2019S', 'TIN', 'RECIPIENT\u2019S', 'IDENTIFICATION', 'NUMBER:'],
+        ['PAYER', 'ID', 'CLIENT', 'TAX', 'ID:'],
+        ['PAYER', 'ID', 'RECIPIENT', 'TAX', 'ID:'],
+        ['PAYER', 'ID', 'RECIPIENT', 'IDENTIFICATION', '#:'],
       ] as const) {
         const proximityEinPg: PageData = {
           pageIndex: 0, width: 612, height: 792, rawCharCount: 50, isImageOnly: false, ocrUsed: false,
@@ -672,8 +699,9 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       expect(classifyPageTokens(clientEmpEinPg, { redactEin: false }).find((c) => c.text === '12-3456789')?.tokenClass).toBe('structural');
       expect(scanOutputPageIndependently(clientEmpEinPg, { redactEin: false }).findings).toHaveLength(0);
 
-      // Opus P1-2: Ordinary words after a comma ("Employee record, Id 48213", "Case file, or 48213") MUST NEVER pass as ZIP codes!
-      for (const word of ['Id', 'or', 'in', 'me'] as const) {
+      // Ordinary words & colon/record ID labels after a comma ("Record, Id/ID:/ID 48213", "Record, or/in/me 48213") MUST stay ambiguous,
+      // while legitimate city/state/ZIP ("Boise, ID 83702", "Sacramento, CA. 95814") pass as structural!
+      for (const word of ['Id', 'ID:', 'ID', 'or', 'in', 'me'] as const) {
         const fakeStatePg: PageData = {
           pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
           tokens: [
@@ -685,6 +713,31 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         expect(classifyPageTokens(fakeStatePg, { redactEin: false }).find((c) => c.text === '48213')?.tokenClass, `", ${word} 48213" MUST stay ambiguous`).toBe('ambiguous');
         expect(scanOutputPageIndependently(fakeStatePg, { redactEin: false }).ambiguousCount, `", ${word} 48213" MUST be witness-ambiguous`).toBeGreaterThanOrEqual(1);
       }
+      for (const [city, st, zip] of [['Boise,', 'ID', '83702'], ['Sacramento,', 'CA.', '95814']] as const) {
+        const realZipPg: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
+          tokens: [
+            { str: city, x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+            { str: st, x: 92, y: 100, w: 16, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+            { str: zip, x: 112, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          ],
+        };
+        expect(classifyPageTokens(realZipPg, { redactEin: false }).find((c) => c.text === zip)?.tokenClass, `${city} ${st} ${zip}`).toBe('structural');
+        expect(scanOutputPageIndependently(realZipPg, { redactEin: false }).ambiguousCount, `${city} ${st} ${zip}`).toBe(0);
+      }
+
+      // Role-name match is evaluated per horizontal segment so a neighboring amount column NEVER suppresses it!
+      const spouseWideColPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 35, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Spouse:', x: 40, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'Grant', x: 78, y: 100, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'Page', x: 108, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '$1,250.00', x: 320, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        ],
+      };
+      expect(classifyPageTokens(spouseWideColPg, { redactEin: false }).find((c) => c.text === 'Grant')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(spouseWideColPg, { redactEin: false }).findings.some((f) => f.token.str === 'Grant')).toBe(true);
 
       // Codex P1: Curly apostrophe in street name ("12 O’Connor Road") + witness grouped-digits ("2024 2025 2024 2025")
       const curlyStreetPg: PageData = {
@@ -1193,6 +1246,19 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         expect(ptPrep.fields.find((f) => f.box === '2')).toBeUndefined();
         expect(ptPrep.boxReads.find((b) => b.box === '2')?.kind).toBe('unresolved');
       }
+
+      // (d) W-2 with "Direct Deposit Account: 482,139,077" MUST NEVER return verified with the account number visible!
+      const directDepPdf = await buildLinesPdf([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 42, size: 11 },
+        { text: 'a Employee\u2019s social security number: 900-00-1234', x: 40, y: 74, size: 9 },
+        { text: 'e Employee\u2019s name: ALEXANDER J VANCE', x: 40, y: 90, size: 9 },
+        { text: '742 EVERGREEN TERRACE, SAN FRANCISCO, CA 94105', x: 40, y: 106, size: 9 },
+        { text: 'Direct Deposit Account: 482,139,077', x: 40, y: 122, size: 9 },
+        { text: '1 Wages, tips, other comp. $85,000.00', x: 40, y: 150, size: 9 },
+      ]);
+      const ddRes = await redactPdf(directDepPdf, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      if (ddRes.verdict === 'verified') expect(ddRes.auditedText).not.toContain('482,139,077');
+      else expect(ddRes.withheld).toBe(true);
     } finally {
       await managed.dispose();
     }

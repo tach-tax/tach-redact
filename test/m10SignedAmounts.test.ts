@@ -752,7 +752,7 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       expect(rr[1]?.kind === 'amount' ? rr[1].amount.cents : null, `${label} MUST parse second amount as -50000`).toBe(-50000);
     }
 
-    // Codex P1-3: Split "$ (500.00 )" attaches '$' into glyphs & canonical text!
+    // Split "$ (500.00 )" attaches '$' into glyphs AND canonical signed text "($500.00)"!
     const splitDollarParenPg: PageData = {
       pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
       tokens: [
@@ -764,6 +764,31 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
     const sdpRead = extractPageAmountReads(splitDollarParenPg)[0];
     expect(sdpRead?.kind === 'amount' ? sdpRead.amount.cents : null).toBe(-50000);
     expect(sdpRead?.kind === 'amount' ? sdpRead.amount.glyphs : []).toContain('0:0');
+    expect(sdpRead?.kind === 'amount' ? sdpRead.amount.text : null).toBe('($500.00)');
+
+    // Detached '$' + bare integer ("$85,000.00 - $ 500"): lookahead and actual extraction BOTH recognize $ 500!
+    const detachedDollarIntPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 24, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$85,000.00', x: 40, y: 100, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 100, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$', x: 108, y: 100, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: '500', x: 118, y: 100, w: 18, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    const ddiReads = extractPageAmountReads(detachedDollarIntPg);
+    expect(ddiReads).toHaveLength(2);
+    expect(ddiReads[0]?.kind === 'amount' ? ddiReads[0].amount.cents : null).toBe(8500000);
+    expect(ddiReads[1]?.kind === 'amount' ? ddiReads[1].amount.cents : null).toBe(-50000);
+
+    // Geometry-derived metric parity: tok.h=14, fontSize=10 produces IDENTICAL sign ownership in audit & surviving-read paths!
+    const metricParityToks: PageData['tokens'] = [
+      { str: '$85,000.00', x: 40, y: 100, w: 56, h: 14, fontSize: 10, page: 0, tokenIndex: 0 },
+      { str: '-', x: 101, y: 100, w: 4, h: 14, fontSize: 10, page: 0, tokenIndex: 1 },
+      { str: '$1,250.00', x: 121, y: 100, w: 46, h: 14, fontSize: 10, page: 0, tokenIndex: 2 },
+    ];
+    const mpAudit = extractPageAmountReads({ pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false, tokens: metricParityToks });
+    expect(mpAudit.map((r) => (r.kind === 'amount' ? r.amount.cents : null))).toEqual([-8500000, 125000]);
 
     // Round-14 Opus P0 #1 + Codex P0-5: Trailing '-' before prose words NEVER silently flips positive!
     // Hugging dash ("$1,250.00 -" [2.8pt] "Adjusted" [12pt]) -> -125000; symmetric ("$1,250.00 - CR", "- USD", "- Regular") -> unresolvedSign!
@@ -880,32 +905,53 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
     const shCleanRead = extractPageAmountReads(drawnTrail16Pg, ctxShClean)[0];
     expect(shCleanRead?.kind === 'amount' ? shCleanRead.amount.cents : null).toBe(125000);
 
-    // Round-15 Opus P1-3 + Codex P0-4: Mixed white + shaded cell edge inside sign zone (0°/90°/270° for luma 230/237/242) -> ALWAYS unresolvedSign!
+    // Mixed white + shaded cell edges inside sign zone (0°/90°/270° for luma 230/237/242, ink luma 0, 130, 150) -> ALWAYS unresolvedSign!
     for (const bg of [230, 237, 242] as const) {
-      // Codex P0-4 exact geometry: white through x=81, gray cell from x=82..150, black minus at x=88..94, y=35..36, amount at x=100
-      const mix0 = new Uint8Array(200 * 80).fill(255);
-      for (let y = 20; y < 55; y += 1) for (let x = 82; x < 160; x += 1) mix0[y * 200 + x] = bg;
-      for (let y = 35; y <= 36; y += 1) for (let x = 88; x <= 94; x += 1) mix0[y * 200 + x] = 0;
-      const ctxMix0 = buildSignZoneLumaContext({ data: mix0, width: 200, height: 80 }, 1, 1, 200, 80, 0);
-      const mixAmtPg: PageData = {
-        pageIndex: 0, width: 200, height: 80, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
-        tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 0 }],
-      };
-      expect(extractPageAmountReads(mixAmtPg, ctxMix0)[0]?.kind, `mixed white+gray(${bg}) rot=0 MUST emit unresolvedSign`).toBe('unresolvedSign');
+      for (const ink of [0, 130, 150] as const) {
+        const mix0 = new Uint8Array(200 * 80).fill(255);
+        for (let y = 20; y < 55; y += 1) for (let x = 82; x < 160; x += 1) mix0[y * 200 + x] = bg;
+        for (let y = 35; y <= 36; y += 1) for (let x = 88; x <= 94; x += 1) mix0[y * 200 + x] = ink;
+        const ctxMix0 = buildSignZoneLumaContext({ data: mix0, width: 200, height: 80 }, 1, 1, 200, 80, 0);
+        const mixAmtPg: PageData = {
+          pageIndex: 0, width: 200, height: 80, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+          tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 0 }],
+        };
+        expect(extractPageAmountReads(mixAmtPg, ctxMix0)[0]?.kind, `mixed white+gray(${bg}) ink=${ink} rot=0`).toBe('unresolvedSign');
 
-      // Rotated 90° mixed white + gray cell edge around vertical stroke at x=69..70, y=58..67
-      const mix90 = new Uint8Array(rw90 * rh90).fill(255);
-      for (let y = 52; y < 95; y += 1) for (let x = 55; x < 85; x += 1) mix90[y * rw90 + x] = bg;
-      for (let y = 58; y <= 67; y += 1) for (let x = 69; x <= 70; x += 1) mix90[y * rw90 + x] = 0;
-      const ctxMix90 = buildSignZoneLumaContext({ data: mix90, width: rw90, height: rh90 }, 2, 2, 80, 200, 90);
-      expect(extractPageAmountReads(drawnTrail16Pg, ctxMix90)[0]?.kind, `mixed white+gray(${bg}) rot=90 MUST emit unresolvedSign`).toBe('unresolvedSign');
+        const mix90 = new Uint8Array(rw90 * rh90).fill(255);
+        for (let y = 52; y < 95; y += 1) for (let x = 55; x < 85; x += 1) mix90[y * rw90 + x] = bg;
+        for (let y = 58; y <= 67; y += 1) for (let x = 69; x <= 70; x += 1) mix90[y * rw90 + x] = ink;
+        const ctxMix90 = buildSignZoneLumaContext({ data: mix90, width: rw90, height: rh90 }, 2, 2, 80, 200, 90);
+        expect(extractPageAmountReads(drawnTrail16Pg, ctxMix90)[0]?.kind, `mixed white+gray(${bg}) ink=${ink} rot=90`).toBe('unresolvedSign');
 
-      // Rotated 270° mixed white + gray cell edge around vertical stroke at x=89..90, y=332..341
-      const mix270 = new Uint8Array(rw90 * rh90).fill(255);
-      for (let y = 326; y < 370; y += 1) for (let x = 75; x < 105; x += 1) mix270[y * rw90 + x] = bg;
-      for (let y = 332; y <= 341; y += 1) for (let x = 89; x <= 90; x += 1) mix270[y * rw90 + x] = 0;
-      const ctxMix270 = buildSignZoneLumaContext({ data: mix270, width: rw90, height: rh90 }, 2, 2, 80, 200, 270);
-      expect(extractPageAmountReads(drawnTrail16Pg, ctxMix270)[0]?.kind, `mixed white+gray(${bg}) rot=270 MUST emit unresolvedSign`).toBe('unresolvedSign');
+        const mix270 = new Uint8Array(rw90 * rh90).fill(255);
+        for (let y = 326; y < 370; y += 1) for (let x = 75; x < 105; x += 1) mix270[y * rw90 + x] = bg;
+        for (let y = 332; y <= 341; y += 1) for (let x = 89; x <= 90; x += 1) mix270[y * rw90 + x] = ink;
+        const ctxMix270 = buildSignZoneLumaContext({ data: mix270, width: rw90, height: rh90 }, 2, 2, 80, 200, 270);
+        expect(extractPageAmountReads(drawnTrail16Pg, ctxMix270)[0]?.kind, `mixed white+gray(${bg}) ink=${ink} rot=270`).toBe('unresolvedSign');
+      }
     }
+
+    // 5px black minus bisected by a 1px vertical dark rule -> MUST STILL emit unresolvedSign!
+    const bisect = new Uint8Array(200 * 80).fill(255);
+    for (let y = 10; y < 70; y += 1) bisect[y * 200 + 90] = 0; // 1px vertical rule at x=90
+    for (let y = 35; y <= 36; y += 1) for (let x = 88; x <= 92; x += 1) bisect[y * 200 + x] = 0; // 5px black minus crossing x=90
+    const ctxBisect = buildSignZoneLumaContext({ data: bisect, width: 200, height: 80 }, 1, 1, 200, 80, 0);
+    const bisectPg: PageData = {
+      pageIndex: 0, width: 200, height: 80, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+      tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 0 }],
+    };
+    expect(extractPageAmountReads(bisectPg, ctxBisect)[0]?.kind).toBe('unresolvedSign');
+
+    // Positive control: isolated 12px vertical box border (y=28..39) next to an 8pt token (y=30..37, NO minus) -> clean +125000!
+    const shortBorder = new Uint8Array(200 * 80).fill(255);
+    for (let y = 28; y <= 39; y += 1) shortBorder[y * 200 + 85] = 0;
+    const ctxShortBorder = buildSignZoneLumaContext({ data: shortBorder, width: 200, height: 80 }, 1, 1, 200, 80, 0);
+    const shortBorderPg: PageData = {
+      pageIndex: 0, width: 200, height: 80, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+      tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 8, fontSize: 8, page: 0, tokenIndex: 0 }],
+    };
+    const sbRead = extractPageAmountReads(shortBorderPg, ctxShortBorder)[0];
+    expect(sbRead?.kind === 'amount' ? sbRead.amount.cents : null).toBe(125000);
   });
 });

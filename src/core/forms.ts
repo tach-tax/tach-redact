@@ -71,7 +71,7 @@ const FORM_SIGNATURES: readonly FormSignature[] = [
 const EXPLICIT_CONTINUATION_RE = /\b(?:form\s+[a-z0-9-]+\s*\(?\s*continued\s*\)?|continuation\s+(?:sheet|page|statement)|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
 const FULL_FORM_START_HEADER_RE = /\b(?:wage\s+and\s+tax\s+statement|(?:a\s+)?employee(?:['’]s|s)?\s+(?:social\s+security(?:\s+(?:number|no\.?))?|ssn)|(?:e\s+)?employee(?:['’]s|s)?\s+(?:first\s+)?name|1\s+wages,\s*tips|recipient(?:['’]s|s)?\s+(?:tin|ssn|name)|borrower(?:['’]s|s)?\s+(?:tin|ssn|name)|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
 const FOOTER_BOILERPLATE_RE = /^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|do\s+not\s+(?:file|cut)|see\s+instructions|important\s+tax\s+return\s+document|notice\s+to\s+(?:employee|recipient))/i;
-const EXPLICIT_FORM_FOOTER_RE = /\b(?:rev\s*\.?\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[.,]*(?:\s+\d{1,2}\s*,?)?\s+|\d{1,2}\s*[-/]\s*)?(?:19|20)\d{2}|cat\.?\s*no\.?|www\.irs\.gov\/form[a-z0-9-]*|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|do\s+not\s+cut)\b/i;
+const EXPLICIT_FORM_FOOTER_RE = /\b(?:(?:rev\s*\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[.,]*(?:\s+\d{1,2}\s*,?)?\s+|\d{1,2}\s*[-/]\s*)?(?:19|20)\d{2}|cat\.?\s*no\.?|www\.irs\.gov\/form[a-z0-9-]*|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|do\s+not\s+cut)\b/i;
 
 function isKnownFormType(label: string): label is FormType {
   return Object.prototype.hasOwnProperty.call(FORM_FLOORS, label);
@@ -264,18 +264,19 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
           const withOcc = [...rawHits, occ];
           const pageHasMultiCol = occs.length > 1 || withOcc.some((a, ai) => withOcc.slice(ai + 1).some((b) => Math.abs(a.y - b.y) < 55 && Math.abs(a.x - b.x) >= 120));
           const occSegText = splitLineIntoSegments(line).find((s) => occ.x >= s[0]!.x - 2 && occ.x <= s[s.length - 1]!.x + s[s.length - 1]!.w + 2)?.map((t) => t.str).join(' ') ?? '';
-          const refHits = sameColHits.length > 0 ? sameColHits : !pageHasMultiCol && sameLabelHits.length > 0 && EXPLICIT_FORM_FOOTER_RE.test(occSegText) ? sameLabelHits : [];
+          const formSlug = occ.label.replace(/[^a-z0-9]/gi, '').toLowerCase();
+          const hasLineFooter = /\b(?:cat\.?\s*no\.?|keep\s+(?:this\s+copy\s+)?for\s+your\s+records)\b/i.test(line.text) || (formSlug.length >= 2 && line.text.toLowerCase().includes(`www.irs.gov/form${formSlug}`));
+          const refHits = sameColHits.length > 0 ? sameColHits : !pageHasMultiCol && sameLabelHits.length > 0 && (EXPLICIT_FORM_FOOTER_RE.test(occSegText) || hasLineFooter) ? sameLabelHits : [];
           const lastRef = refHits[refHits.length - 1];
           if (lastRef !== undefined) {
-            const firstRef = refHits[0]!;
-            const crossColSinglePage = sameColHits.length === 0;
+            const firstRef = refHits[0]!, crossColSinglePage = sameColHits.length === 0;
             const multiCol = !crossColSinglePage && (rawHits.some((h) => Math.abs(h.x - occ.x) >= 120) || occs.length > 1);
             const segInCol = (l: TextLine, refX: number): string[] =>
               splitLineIntoSegments(l).filter((s) => !multiCol || Math.abs(s[0]!.x - refX) < 160).map((s) => s.map((t) => t.str).join(' ').trim()).filter((t) => t.length > 0);
             const trailingBodyLines = lines.slice(li + 1).filter((nl) => segInCol(nl, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)));
-            if (trailingBodyLines.length === 0 && (!crossColSinglePage || occ.y > lastRef.y + 40)) {
+            if (trailingBodyLines.length === 0 && (!crossColSinglePage || occ.y > lastRef.y + 120)) {
               const aboveFirst = lines.filter((ml) => ml.y < firstRef.y - 16 && segInCol(ml, firstRef.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t) && !sig.re.test(t)));
-              const bottomTitledCol = (!crossColSinglePage || firstRef.y > 120) && (aboveFirst.length >= 2 || aboveFirst.some((ml) => segInCol(ml, firstRef.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t))));
+              const bottomTitledCol = (!crossColSinglePage || firstRef.y > 120 || occ.x > firstRef.x + 120) && (aboveFirst.length >= 2 || aboveFirst.some((ml) => segInCol(ml, firstRef.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t))));
               const inBetween = lines.filter((ml) => ml.y > lastRef.y + 6 && ml.y < occ.y - 8);
               const betweenSsn = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b(?:ssn\b|social\s+security\s+(?:number\b|no(?:\.|\b)|#)|recipient['’]?s?\s+(?:tin|identification\s+number)\b|borrower['’]?s?\s+(?:tin|identification\s+number)\b)/i.test(t)));
               const betweenWages = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b1[.:]?\s+wages\b/i.test(t)));

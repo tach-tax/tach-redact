@@ -755,8 +755,10 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       ]);
       expect(resolveDocumentCalendarYear([commaRevPg]), `"${revLine}" reversed calendar year!`).toBe('2025');
     }
-    const splitNumTitlePg = buildLayoutPage([{ text: 'Form 1099-INT (Rev . 1 - 2024)', x: 40, y: 40, size: 10 }]);
-    expect(resolveDocumentCalendarYear([splitNumTitlePg])).toBeUndefined();
+    for (const splitRevTitle of ['Form 1099-INT (Rev . 1 - 2024)', 'Form 1099-INT (Rev . 1 \u2013 2024)'] as const) {
+      const splitNumTitlePg = buildLayoutPage([{ text: splitRevTitle, x: 40, y: 40, size: 10 }]);
+      expect(resolveDocumentCalendarYear([splitNumTitlePg]), splitRevTitle).toBeUndefined();
+    }
     const splitWrappedRevPg = buildLayoutPage([
       { text: 'For calendar year', x: 40, y: 40, size: 10 },
       { text: '(Rev . January', x: 180, y: 40, size: 10 },
@@ -788,6 +790,8 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       'Dental deductions',
       'Vision deductions',
       'Insurance deductions',
+      'Total group insurance deductions',
+      'Year-to-date group insurance deductions',
       'Taxes withheld',
       'Payroll taxes',
       'Payroll tax',
@@ -825,7 +829,26 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     const idp1 = extractFormBoxReads(inlineDollarParenPg).boxReads.find((b) => b.box === '1');
     expect(idp1?.kind === 'read' ? idp1.cents : null).toBe(-50000);
 
-    // OCR provenance parity (Codex P0-3): "$85,000.00 - S1,250.00" with OCR tokens stays +8500000 / -125000 in prepare.ts!
+    // Partial-paren inline token "1 Wages (500.00 )" MUST NOT be consumed as caption text!
+    const partialParenPg = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '1 Wages (500.00 )', x: 40, y: 180, size: 10 },
+    ]);
+    const pp1 = extractFormBoxReads(partialParenPg).boxReads.find((b) => b.box === '1');
+    expect(pp1?.kind === 'read' ? pp1.cents : null).toBe(-50000);
+
+    // Removing intervening manifest labels MUST NOT create artificial sign adjacency ("$500.00 - 1 Wages $1,250.00" -> Box 1 stays +125000)!
+    const noArtAdjPg = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '$500.00', x: 40, y: 200, size: 8 },
+      { text: '-', x: 82, y: 200, size: 8 },
+      { text: '1 Wages', x: 87, y: 200, size: 8 },
+      { text: '$1,250.00', x: 118, y: 200, size: 8 },
+    ]);
+    const naa1 = extractFormBoxReads(noArtAdjPg).boxReads.find((b) => b.box === '1');
+    expect(naa1?.kind === 'read' ? naa1.cents : null).toBe(125000);
+
+    // Mixed-provenance OCR label parity: OCR provenance ONLY on removed "Wages" label MUST STILL parse S1,250.00 as Box 2 (-125000) and keep Box 1 (+8500000)!
     const ocrParityPg = buildLayoutPage([
       { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
       { text: '1 Wages', x: 40, y: 180, size: 10 },
@@ -834,12 +857,15 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       { text: '-', x: 102, y: 204, size: 10 },
       { text: 'S1,250.00', x: 114, y: 204, size: 10 },
     ]);
-    const ocrMarkedPg = { ...ocrParityPg, tokens: ocrParityPg.tokens.map((t) => ({ ...t, source: 'ocr' as const })) };
-    const ocrReads = extractFormBoxReads(ocrMarkedPg).boxReads;
+    const ocrLabelOnlyPg = {
+      ...ocrParityPg,
+      tokens: ocrParityPg.tokens.map((t) => (t.text === 'Wages' ? { ...t, source: 'ocr' as const } : t)),
+    };
+    const ocrReads = extractFormBoxReads(ocrLabelOnlyPg).boxReads;
     expect(ocrReads.find((b) => b.box === '1')?.kind === 'read' ? (ocrReads.find((b) => b.box === '1') as { cents: number }).cents : null).toBe(8500000);
     expect(ocrReads.find((b) => b.box === '2')?.kind === 'read' ? (ocrReads.find((b) => b.box === '2') as { cents: number }).cents : null).toBe(-125000);
 
-    // Positive controls: portfolio/REIT/employer/admin/medical org & fund names MUST NEVER blank real Box 1a / Box 2 amounts!
+    // Positive controls: portfolio/REIT/employer/admin/medical/index org & fund names MUST NEVER blank real Box 1a / Box 2 amounts!
     for (const orgName of [
       'Home State',
       'Acme Medical Center',
@@ -848,6 +874,8 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       'Prior Medical Center',
       'Current Income Fund Class A',
       'Vanguard Total Income Portfolio',
+      'Vanguard Total Stock Market Index',
+      'T Rowe Price Tax-Free Income',
       'PIMCO Total Return Income Portfolio',
       'Net Lease Income REIT',
       'Total Benefits Administrators',

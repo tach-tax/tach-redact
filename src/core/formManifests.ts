@@ -157,7 +157,7 @@ function mintRevisionDate(raw: string): RevisionDate {
 }
 
 const REVISION_SPAN_RE =
-  /\(?\b(?:rev\s*\.?|revised|revision)\s*(?:[a-z]+\s*[.,]*(?:\s*,)?\s+(?:\d{1,2}\s*,?\s+)?)?(?:\d{1,2}\s*[-/]\s*)?(?:19|20)\d{2}\s*\)?/gi;
+  /\(?\b(?:rev\s*\.?|revised|revision)\s*(?:[a-z]+\s*[.,]*(?:\s*,)?\s+(?:\d{1,2}\s*,?\s+)?)?(?:\d{1,2}\s*[-/\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]\s*)?(?:19|20)\d{2}\s*\)?/gi;
 const NON_CALENDAR_YEAR_CTX_RE =
   /\b(?:rev\s*\.?|revised|revision|omb\s+no\.?|cat\.?\s*no\.?|copyright|©|printed|effective|expires?)\b/i;
 const EXPLICIT_CALENDAR_LABEL_RE = /\b(?:for\s+calendar\s+year|calendar\s+year|tax\s+year)\b/i;
@@ -305,7 +305,7 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
               nt.rect.x <= headRect.x + headRect.w + 40;
             if (!horizAligned) continue;
             const clean = nt.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
-            if (YEAR_TOKEN_RE.test(clean) || /^(?:\d{1,2}[-/])?(?:19|20)\d{2}$/.test(clean)) {
+            if (YEAR_TOKEN_RE.test(clean) || /^(?:\d{1,2}[-/\u2010-\u2015\u2212\uFE58\uFE63\uFF0D])?(?:19|20)\d{2}$/.test(clean)) {
               const combined = hasSplitClose && nextCloseTok !== undefined ? [...headToks, nt, nextCloseTok] : [...headToks, nt];
               for (const t of combined) consumedTokenIds.add(t.id);
               out.push({

@@ -210,8 +210,8 @@ function hasSolidDarkSignStroke(
   const rw = x1 - x0;
   const rh = y1 - y0;
   const darkAt = (x: number, y: number): boolean => (data[y * width + x] ?? 255) <= SOLID_DARK_LUMA_THRESHOLD;
-  const minHRun = rotated90 ? Math.max(rw + 3, Math.round(14 * scaleX)) : Math.max(rw + 4, Math.round(20 * scaleX));
-  const minVRun = rotated90 ? Math.max(rh + 4, Math.round(20 * scaleY)) : Math.max(rh + 3, Math.round(14 * scaleY));
+  const minHRun = rotated90 ? rw + Math.max(3, Math.round(rw * 0.25)) : Math.max(rw + 4, Math.round(20 * scaleX));
+  const minVRun = rotated90 ? Math.max(rh + 4, Math.round(20 * scaleY)) : rh + Math.max(3, Math.round(rh * 0.25));
   const isLongDarkH = (x: number, y: number): boolean => {
     let lx = x, rx = x;
     while (lx > 0 && rx - lx + 1 < minHRun && darkAt(lx - 1, y)) lx -= 1;
@@ -235,7 +235,12 @@ function hasSolidDarkSignStroke(
     for (let x = midX0; x < midX1; x += 1) {
       let run = 0;
       for (let y = y0; y < y1; y += 1) {
-        if (darkAt(x, y) && !isLongDarkH(x, y) && !isLongDarkV(x, y)) {
+        const isSign =
+          darkAt(x, y) &&
+          !isLongDarkV(x, y) &&
+          (!isLongDarkH(x, y) ||
+            (y > y0 && y + 1 < y1 && darkAt(x, y - 1) && !isLongDarkH(x, y - 1) && darkAt(x, y + 1) && !isLongDarkH(x, y + 1)));
+        if (isSign) {
           total += 1; rowHit[y - y0] = 1; grid[(y - y0) * bandW + (x - midX0)] = 1;
           if (++run > maxRun) maxRun = run;
         } else run = 0;
@@ -264,7 +269,12 @@ function hasSolidDarkSignStroke(
     const by = (y - midY0) * rw;
     let run = 0;
     for (let x = x0; x < x1; x += 1) {
-      if (darkAt(x, y) && !isLongDarkH(x, y) && !isLongDarkV(x, y)) {
+      const isSign =
+        darkAt(x, y) &&
+        !isLongDarkH(x, y) &&
+        (!isLongDarkV(x, y) ||
+          (x > x0 && x + 1 < x1 && darkAt(x - 1, y) && !isLongDarkV(x - 1, y) && darkAt(x + 1, y) && !isLongDarkV(x + 1, y)));
+      if (isSign) {
         total += 1; colHit[x - x0] = 1; grid[by + (x - x0)] = 1;
         if (++run > maxRun) maxRun = run;
       } else run = 0;
@@ -317,37 +327,55 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
   const isShadedBg = paperLuma <= SIGN_CHECK_LUMA_THRESHOLD;
   const ruleThresh = isShadedBg ? Math.max(140, Math.round(paperLuma - 24)) : SIGN_CHECK_LUMA_THRESHOLD;
 
-  // Codex P0-1: On 90°/270° rotated scans, upright horizontal minus strokes are vertical in raster space (and parens horizontal).
+  // Codex P0-1 & P0-4: On 90°/270° rotated scans, upright horizontal minus strokes are vertical in raster space (and parens horizontal).
+  // Use per-row local background & shaded-fill detection so mixed white+shaded cell edges NEVER erase luma 121-200 minus signs!
   if (rotated90) {
+    const rowMed = new Uint8Array(rh);
+    for (let dy = 0; dy < rh; dy += 1) {
+      const s: number[] = [];
+      for (let x = x0; x < x1; x += 1) s.push(data[(y0 + dy) * width + x] ?? 255);
+      s.sort((a, b) => a - b);
+      rowMed[dy] = s[Math.floor(s.length * 0.5)] ?? 255;
+    }
+    const isShadedFillRow = (dy: number): boolean => {
+      const m = rowMed[dy]!;
+      if (m < 175 || m > SIGN_CHECK_LUMA_THRESHOLD) return false;
+      let same = 0;
+      for (let ny = Math.max(0, dy - 2); ny <= Math.min(rh - 1, dy + 2); ny += 1) {
+        if (ny !== dy && Math.abs(rowMed[ny]! - m) <= 14) same += 1;
+      }
+      return same >= 2;
+    };
     const isHorizBorderRow = (y: number): boolean => {
+      if (isShadedFillRow(y - y0)) return false;
       const ext = Math.max(2, Math.round(rw * 0.25));
       const leftX = Math.max(0, x0 - ext);
       const rightX = Math.min(width - 1, x1 + ext);
       if (rightX - leftX < rw + 3) return false;
+      const rCut = rowMed[y - y0]! <= SIGN_CHECK_LUMA_THRESHOLD ? Math.min(ruleThresh, Math.max(140, rowMed[y - y0]! - 18)) : ruleThresh;
       let covered = 0;
       for (let x = leftX; x <= rightX; x += 1) {
-        if ((data[y * width + x] ?? 255) <= ruleThresh) covered += 1;
+        if ((data[y * width + x] ?? 255) <= rCut) covered += 1;
       }
       return covered >= (rightX - leftX + 1) * 0.85;
     };
     const borderRow = new Uint8Array(rh);
     for (let y = y0; y < y1; y += 1) if (isHorizBorderRow(y)) borderRow[y - y0] = 1;
-    // Exclude perpendicular vertical grid rules at x0 / x1-1 (and full-height dark rules on shaded backgrounds)!
-    const isShadedVertRuleCol = (x: number): boolean => {
+    const isShadedVertRuleCol = (x: number, thresh: number): boolean => {
       const ext = Math.max(8, Math.round(rh * 0.6));
       const topY = Math.max(0, y0 - ext);
       const botY = Math.min(height - 1, y1 + ext);
       if (botY - topY < Math.max(rh + 8, 22)) return false;
       let covered = 0;
-      for (let y = topY; y <= botY; y += 1) if ((data[y * width + x] ?? 255) <= ruleThresh) covered += 1;
+      for (let y = topY; y <= botY; y += 1) if ((data[y * width + x] ?? 255) <= thresh) covered += 1;
       return covered >= (botY - topY + 1) * 0.85;
     };
     const isVertRuleCol = (x: number): boolean => {
-      if (isShadedBg) return isShadedVertRuleCol(x);
+      if (isShadedBg) return isShadedVertRuleCol(x, ruleThresh);
       let darkRule = 0;
       let checked = 0;
       for (let y = y0; y < y1; y += 1) {
-        if (borderRow[y - y0] === 1) continue;
+        if (borderRow[y - y0] === 1 || isShadedFillRow(y - y0)) continue;
         checked += 1;
         const idx = y * width + x;
         if ((data[idx] ?? 255) <= SIGN_CHECK_LUMA_THRESHOLD && ctx.ruleFreeMask[idx] === 0) darkRule += 1;
@@ -358,11 +386,29 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
     const rightBgOk = !isVertRuleCol(x1 - 1);
     const bgSamples: number[] = [];
     for (let y = y0; y < y1; y += 1) {
-      if (borderRow[y - y0] === 1) continue;
+      if (borderRow[y - y0] === 1 || isShadedFillRow(y - y0)) continue;
       if (leftBgOk) bgSamples.push(data[y * width + x0] ?? 255);
       if (rightBgOk) bgSamples.push(data[y * width + (x1 - 1)] ?? 255);
     }
     const contrastCutoff = computeContrastCutoff(bgSamples, paperLuma);
+    const rowShaded = new Uint8Array(rh);
+    const rowLocalCut = new Uint8Array(rh);
+    for (let dy = 0; dy < rh; dy += 1) {
+      if (isShadedFillRow(dy) || isShadedBg) {
+        rowShaded[dy] = 1;
+        const loc: number[] = [];
+        for (let ny = Math.max(0, dy - 2); ny <= Math.min(rh - 1, dy + 2); ny += 1) {
+          if (borderRow[ny] === 1) continue;
+          const vL = data[(y0 + ny) * width + x0] ?? 255;
+          const vR = data[(y0 + ny) * width + (x1 - 1)] ?? 255;
+          if (leftBgOk && vL >= 175) loc.push(vL);
+          if (rightBgOk && vR >= 175) loc.push(vR);
+        }
+        loc.sort((a, b) => a - b);
+        const bg = loc.length > 0 ? loc[Math.floor(loc.length * 0.5)]! : rowMed[dy]!;
+        rowLocalCut[dy] = Math.max(140, Math.min(240, Math.round(bg - 22)));
+      }
+    }
     const midX0 = x0 + Math.floor(rw * 0.15);
     const midX1 = Math.max(midX0 + 1, x1 - Math.floor(rw * 0.15));
     const minDashPx = Math.max(3, Math.round(2.0 * ctx.scaleY));
@@ -371,16 +417,17 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
     const rowHit = new Uint8Array(rh);
     let totalSignPx = 0, maxColRun = 0, inkRowCount = 0;
     for (let x = midX0; x < midX1; x += 1) {
-      const colIsShadedRule = isShadedBg && isShadedVertRuleCol(x);
       let run = 0;
       for (let y = y0; y < y1; y += 1) {
+        const dy = y - y0;
         const idx = y * width + x;
-        const ruleOk = isShadedBg ? !colIsShadedRule : ctx.ruleFreeMask[idx] === 1;
-        const isInk = borderRow[y - y0] === 0 && ruleOk && (data[idx] ?? 255) <= contrastCutoff;
+        const isInk = rowShaded[dy] === 1
+          ? borderRow[dy] === 0 && !isShadedVertRuleCol(x, rowLocalCut[dy]!) && (data[idx] ?? 255) <= rowLocalCut[dy]!
+          : borderRow[dy] === 0 && ctx.ruleFreeMask[idx] === 1 && (data[idx] ?? 255) <= contrastCutoff;
         if (isInk) {
           totalSignPx += 1;
-          rowHit[y - y0] = 1;
-          bandGrid[(y - y0) * bandW + (x - midX0)] = 1;
+          rowHit[dy] = 1;
+          bandGrid[dy * bandW + (x - midX0)] = 1;
           if (++run > maxColRun) maxColRun = run;
         } else {
           run = 0;
@@ -400,16 +447,33 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
     }
     return false;
   }
-  // Exclude straight vertical form-box border columns FIRST BEFORE estimating background luma/noise,
-  // so a dark cell border can NEVER inflate bgNoise and suppress real minus-sign ink (kills Codex P0-5)!
+  // Upright: per-column shaded-fill detection + local background contrast so mixed white+shaded cell edges NEVER erase luma 121-200 minus signs!
+  const colMed = new Uint8Array(rw);
+  for (let dx = 0; dx < rw; dx += 1) {
+    const s: number[] = [];
+    for (let y = y0; y < y1; y += 1) s.push(data[y * width + (x0 + dx)] ?? 255);
+    s.sort((a, b) => a - b);
+    colMed[dx] = s[Math.floor(s.length * 0.5)] ?? 255;
+  }
+  const isShadedFillCol = (dx: number): boolean => {
+    const m = colMed[dx]!;
+    if (m < 175 || m > SIGN_CHECK_LUMA_THRESHOLD) return false;
+    let same = 0;
+    for (let nx = Math.max(0, dx - 2); nx <= Math.min(rw - 1, dx + 2); nx += 1) {
+      if (nx !== dx && Math.abs(colMed[nx]! - m) <= 14) same += 1;
+    }
+    return same >= 2;
+  };
   const isVerticalBorderCol = (x: number): boolean => {
+    if (isShadedFillCol(x - x0)) return false;
     const ext = Math.max(2, Math.round(rh * 0.25));
     const topY = Math.max(0, y0 - ext);
     const botY = Math.min(height - 1, y1 + ext);
     if (botY - topY < rh + 3) return false;
+    const cCut = colMed[x - x0]! <= SIGN_CHECK_LUMA_THRESHOLD ? Math.min(ruleThresh, Math.max(140, colMed[x - x0]! - 18)) : ruleThresh;
     let covered = 0;
     for (let y = topY; y <= botY; y += 1) {
-      if ((data[y * width + x] ?? 255) <= ruleThresh) covered += 1;
+      if ((data[y * width + x] ?? 255) <= cCut) covered += 1;
     }
     return covered >= (botY - topY + 1) * 0.85;
   };
@@ -418,22 +482,21 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
     if (isVerticalBorderCol(x)) borderCol[x - x0] = 1;
   }
 
-  // Exclude horizontal grid-border rows at y0 / y1-1 (and long dark rules on shaded backgrounds).
-  const isShadedHorizRuleRow = (y: number): boolean => {
+  const isShadedHorizRuleRow = (y: number, thresh: number): boolean => {
     const ext = Math.max(8, Math.round(rw * 0.6));
     const leftX = Math.max(0, x0 - ext);
     const rightX = Math.min(width - 1, x1 + ext);
     if (rightX - leftX < Math.max(rw + 8, 22)) return false;
     let covered = 0;
-    for (let x = leftX; x <= rightX; x += 1) if ((data[y * width + x] ?? 255) <= ruleThresh) covered += 1;
+    for (let x = leftX; x <= rightX; x += 1) if ((data[y * width + x] ?? 255) <= thresh) covered += 1;
     return covered >= (rightX - leftX + 1) * 0.85;
   };
   const isHorizRuleRow = (y: number): boolean => {
-    if (isShadedBg) return isShadedHorizRuleRow(y);
+    if (isShadedBg) return isShadedHorizRuleRow(y, ruleThresh);
     let darkRule = 0;
     let checked = 0;
     for (let x = x0; x < x1; x += 1) {
-      if (borderCol[x - x0] === 1) continue;
+      if (borderCol[x - x0] === 1 || isShadedFillCol(x - x0)) continue;
       checked += 1;
       const idx = y * width + x;
       if ((data[idx] ?? 255) <= SIGN_CHECK_LUMA_THRESHOLD && ctx.ruleFreeMask[idx] === 0) darkRule += 1;
@@ -443,15 +506,31 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
   const topBgOk = !isHorizRuleRow(y0);
   const botBgOk = !isHorizRuleRow(y1 - 1);
 
-  // Adaptive background + noise check over clean non-border paper pixels using p10..p90 trimmed noise + median luma:
-  // a single black speckle pixel never collapses contrastCutoff to 140, while rejecting 2x2 scan speckle noise.
   const bgSamples: number[] = [];
   for (let x = x0; x < x1; x += 1) {
-    if (borderCol[x - x0] === 1) continue;
+    if (borderCol[x - x0] === 1 || isShadedFillCol(x - x0)) continue;
     if (topBgOk) bgSamples.push(data[y0 * width + x] ?? 255);
     if (botBgOk) bgSamples.push(data[(y1 - 1) * width + x] ?? 255);
   }
   const contrastCutoff = computeContrastCutoff(bgSamples, paperLuma);
+  const colShaded = new Uint8Array(rw);
+  const colLocalCut = new Uint8Array(rw);
+  for (let dx = 0; dx < rw; dx += 1) {
+    if (isShadedFillCol(dx) || isShadedBg) {
+      colShaded[dx] = 1;
+      const loc: number[] = [];
+      for (let nx = Math.max(0, dx - 2); nx <= Math.min(rw - 1, dx + 2); nx += 1) {
+        if (borderCol[nx] === 1) continue;
+        const vT = data[y0 * width + (x0 + nx)] ?? 255;
+        const vB = data[(y1 - 1) * width + (x0 + nx)] ?? 255;
+        if (topBgOk && vT >= 175) loc.push(vT);
+        if (botBgOk && vB >= 175) loc.push(vB);
+      }
+      loc.sort((a, b) => a - b);
+      const bg = loc.length > 0 ? loc[Math.floor(loc.length * 0.5)]! : colMed[dx]!;
+      colLocalCut[dx] = Math.max(140, Math.min(240, Math.round(bg - 22)));
+    }
+  }
 
   // Scan the vertical middle band (where minus signs and parens live) for a contiguous sign stroke.
   const midY0 = y0 + Math.floor(rh * 0.15);
@@ -467,16 +546,17 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
   for (let y = midY0; y < midY1; y += 1) {
     const row = y * width;
     const by = (y - midY0) * rw;
-    const rowIsShadedRule = isShadedBg && isShadedHorizRuleRow(y);
     let run = 0;
     for (let x = x0; x < x1; x += 1) {
+      const dx = x - x0;
       const idx = row + x;
-      const ruleOk = isShadedBg ? !rowIsShadedRule : ctx.ruleFreeMask[idx] === 1;
-      const isInk = borderCol[x - x0] === 0 && ruleOk && (data[idx] ?? 255) <= contrastCutoff;
+      const isInk = colShaded[dx] === 1
+        ? borderCol[dx] === 0 && !isShadedHorizRuleRow(y, colLocalCut[dx]!) && (data[idx] ?? 255) <= colLocalCut[dx]!
+        : borderCol[dx] === 0 && ctx.ruleFreeMask[idx] === 1 && (data[idx] ?? 255) <= contrastCutoff;
       if (isInk) {
         totalSignPx += 1;
-        colHit[x - x0] = 1;
-        bandGrid[by + (x - x0)] = 1;
+        colHit[dx] = 1;
+        bandGrid[by + dx] = 1;
         run += 1;
         if (run > maxRowRun) maxRowRun = run;
       } else {
@@ -510,25 +590,39 @@ function tokenSource(tok: PageToken): 'native' | 'widget' | 'ocr' {
   return 'native';
 }
 
+function tokSize(t: PageToken): number {
+  return Math.max(t.h, 6);
+}
+
 function buildCanonicalSignedText(
   rawMagnitudeText: string,
   cents: number,
   style: 'minus' | 'paren' | undefined,
+  hasDetachedDollar = false,
 ): string {
   const trimmed = rawMagnitudeText.trim();
   if (cents < 0) {
     const norm = normalizeTextDashesAndMasks(trimmed);
-    if (norm.startsWith('-') || norm.startsWith('(') || norm.startsWith('$-') || (norm.startsWith('$(') && norm.endsWith(')'))) {
+    const hasBalancedParens = (norm.startsWith('(') || norm.startsWith('$(')) && norm.endsWith(')');
+    if ((norm.startsWith('-') || norm.startsWith('$-') || hasBalancedParens) && (!hasDetachedDollar || norm.includes('$'))) {
       return norm;
     }
-    if (norm.endsWith('-')) return `-${norm.slice(0, -1).trim()}`;
-    const core = norm.endsWith(')') && !norm.startsWith('(') ? norm.slice(0, -1).trim() : norm;
+    if (norm.endsWith('-')) {
+      const body = norm.slice(0, -1).trim();
+      return `-${hasDetachedDollar && !body.includes('$') ? '$' : ''}${body}`;
+    }
+    let core = norm;
+    if (core.startsWith('$(')) core = `$${core.slice(2)}`;
+    else if (core.startsWith('(')) core = core.slice(1);
+    if (core.endsWith(')')) core = core.slice(0, -1);
+    core = core.trim();
+    if (hasDetachedDollar && !core.includes('$')) core = `$${core}`;
     return style === 'paren' ? `(${core})` : `-${core}`;
   }
-  return trimmed;
+  return hasDetachedDollar && !trimmed.includes('$') ? `$${trimmed}` : trimmed;
 }
 
-function isPartialParenAmount(s: string, ocrUsed: boolean): boolean {
+export function isPartialParenAmount(s: string, ocrUsed: boolean): boolean {
   const mOpen = /^(?:\(\$?|\$\()(.+)$/.exec(s);
   if (mOpen?.[1] !== undefined && !s.endsWith(')')) {
     return parseMoneyToken(s.startsWith('$(') || s.startsWith('($') ? `$${mOpen[1]}` : mOpen[1], ocrUsed) !== null;
@@ -558,7 +652,7 @@ function classifyFollowingAmount(
     const cur = tokens[startIdx + offset]!;
     if (offset > 0) {
       const prev = tokens[startIdx + offset - 1]!;
-      const maxStep = prev.str.trim() === '$' ? Math.max(prev.fontSize * 8.0, 80) : Math.max(prev.fontSize * 3.0, 32);
+      const maxStep = prev.str.trim() === '$' ? Math.max(tokSize(prev) * 8.0, 80) : Math.max(tokSize(prev) * 3.0, 32);
       if (cur.x - (prev.x + prev.w) > maxStep) return { kind: 'none' };
     }
     const p = parseMoneyToken(cur.str, ocrUsed);
@@ -633,10 +727,18 @@ export function extractPageAmountReads(
             parsed = inner;
             trailingInlineCloseParen = true;
           }
+        } else if (/^\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?$|^\d+(?:\.\d{1,2})?$/.test(tNorm) && i > 0) {
+          // Detached '$' followed by bare integer (e.g. "$ 500"): match lookahead semantics consistently!
+          const left = line.tokens[i - 1]!;
+          const gap = tok.x - (left.x + left.w);
+          if (!consumedSignTokens.has(left.tokenIndex) && left.str.trim() === '$' && gap >= -2 && gap <= Math.max(tokSize(left) * 3.0, 32)) {
+            parsed = parseMoneyToken(`$${tNorm}`, page.ocrUsed);
+          }
         }
       }
       if (parsed === null) continue;
 
+      const tSize = tokSize(tok);
       const glyphTokens: PageToken[] = [tok];
       let signKind = parsed.inlineSign;
       let signStyle = parsed.style;
@@ -647,7 +749,7 @@ export function extractPageAmountReads(
       if (unclosedInlineParen) {
         const next = i + 1 < line.tokens.length ? line.tokens[i + 1] : undefined;
         const nextGap = next !== undefined ? next.x - (tok.x + tok.w) : Infinity;
-        if (next !== undefined && !consumedSignTokens.has(next.tokenIndex) && DETACHED_CLOSE_PAREN_RE.test(next.str.trim()) && nextGap <= Math.max(tok.fontSize * 1.5, 16)) {
+        if (next !== undefined && !consumedSignTokens.has(next.tokenIndex) && DETACHED_CLOSE_PAREN_RE.test(next.str.trim()) && nextGap <= Math.max(tSize * 1.5, 16)) {
           signKind = 'negative';
           signStyle = 'paren';
           glyphTokens.push(next);
@@ -664,7 +766,7 @@ export function extractPageAmountReads(
       if (!tok.str.includes('$') && leadIdx > 0) {
         const left = line.tokens[leadIdx - 1]!;
         const gap = tok.x - (left.x + left.w);
-        if (!consumedSignTokens.has(left.tokenIndex) && left.str.trim() === '$' && gap >= -2 && gap <= Math.max(tok.fontSize * 3.0, 32)) {
+        if (!consumedSignTokens.has(left.tokenIndex) && left.str.trim() === '$' && gap >= -2 && gap <= Math.max(tSize * 3.0, 32)) {
           glyphTokens.unshift(left);
           leadIdx -= 1;
         }
@@ -674,7 +776,7 @@ export function extractPageAmountReads(
         const leadTok = glyphTokens[0]!;
         const prev = leadIdx > 0 ? line.tokens[leadIdx - 1] : undefined;
         const prev2 = leadIdx > 1 ? line.tokens[leadIdx - 2] : undefined;
-        const maxSignGap = Math.max(tok.fontSize * 2.6, 26);
+        const maxSignGap = Math.max(tSize * 2.6, 26);
         const gap = prev !== undefined ? leadTok.x - (prev.x + prev.w) : Infinity;
         const boundToEarlierWord =
           prev !== undefined &&
@@ -702,8 +804,8 @@ export function extractPageAmountReads(
         const leadTok = glyphTokens[0]!;
         const prev = leadIdx > 0 ? line.tokens[leadIdx - 1] : undefined;
         const prev2 = leadIdx > 1 ? line.tokens[leadIdx - 2] : undefined;
-        const maxSignGap = Math.max(tok.fontSize * 2.6, 26);
-        const maxAmbiguousGap = Math.max(tok.fontSize * 5.5, 55);
+        const maxSignGap = Math.max(tSize * 2.6, 26);
+        const maxAmbiguousGap = Math.max(tSize * 5.5, 55);
         if (prev !== undefined && !consumedSignTokens.has(prev.tokenIndex)) {
           const gap = leadTok.x - (prev.x + prev.w);
           const prevTrim = normalizeTextDashesAndMasks(prev.str.trim());
@@ -726,7 +828,7 @@ export function extractPageAmountReads(
             } else if (isOpenParen) {
               const next = i + 1 < line.tokens.length ? line.tokens[i + 1] : undefined;
               const nextGap = next !== undefined ? next.x - (tok.x + tok.w) : Infinity;
-              if (next !== undefined && !consumedSignTokens.has(next.tokenIndex) && DETACHED_CLOSE_PAREN_RE.test(next.str.trim()) && nextGap <= Math.max(tok.fontSize * 1.5, 16)) {
+              if (next !== undefined && !consumedSignTokens.has(next.tokenIndex) && DETACHED_CLOSE_PAREN_RE.test(next.str.trim()) && nextGap <= Math.max(tSize * 1.5, 16)) {
                 signKind = 'negative';
                 signStyle = 'paren';
                 glyphTokens.unshift(prev);
@@ -750,15 +852,15 @@ export function extractPageAmountReads(
           } else if (
             gap >= -2 &&
             ((DETACHED_MINUS_RE.test(prevTrim) &&
-              gap <= (prevTrim.includes('$') ? Math.max(tok.fontSize * 8, 80) : maxAmbiguousGap)) ||
-              (isOpenParen && gap <= Math.max(tok.fontSize * 12, 120)))
+              gap <= (prevTrim.includes('$') ? Math.max(tSize * 8, 80) : maxAmbiguousGap)) ||
+              (isOpenParen && gap <= Math.max(tSize * 12, 120)))
           ) {
             // Covers BOTH wide-gap signs AND bare '-' after a word within 11..55pt (e.g. "Loss - [15pt] 1,250.00")!
             glyphTokens.unshift(prev);
             consumedSignTokens.add(prev.tokenIndex);
             ambiguousSignMark = true;
             ambiguousZone = bboxFromToken(prev);
-          } else if (prevTrim === '$' && gap > maxSignGap && gap <= Math.max(tok.fontSize * 8, 80) && prev2 !== undefined && !consumedSignTokens.has(prev2.tokenIndex)) {
+          } else if (prevTrim === '$' && gap > maxSignGap && gap <= Math.max(tSize * 8, 80) && prev2 !== undefined && !consumedSignTokens.has(prev2.tokenIndex)) {
             // Opus P1 & Codex P0-4: "- $ [33..80pt] 1,250.00" or "( $ [33..80pt] 1,250.00" -> unresolvedSign!
             const prev2Trim = normalizeTextDashesAndMasks(prev2.str.trim());
             const gapToDollar = prev.x - (prev2.x + prev2.w);
@@ -776,41 +878,39 @@ export function extractPageAmountReads(
         if (signKind === 'none' && !ambiguousSignMark && i + 1 < line.tokens.length) {
           const next = line.tokens[i + 1]!;
           const nextGap = next.x - (tok.x + tok.w);
-          if (!consumedSignTokens.has(next.tokenIndex) && DETACHED_CLOSE_PAREN_RE.test(next.str.trim()) && nextGap >= -2 && nextGap <= Math.max(tok.fontSize * 4.0, 40)) {
+          if (!consumedSignTokens.has(next.tokenIndex) && DETACHED_CLOSE_PAREN_RE.test(next.str.trim()) && nextGap >= -2 && nextGap <= Math.max(tSize * 4.0, 40)) {
             glyphTokens.push(next);
             consumedSignTokens.add(next.tokenIndex);
             ambiguousSignMark = true;
             ambiguousZone = bboxFromToken(next);
           }
         }
-        // Check trailing detached minus (accounting style: "$1,250.00 -") with exclusive ownership (kills Codex P0-1, P0-2, P0-4, P0-5, P1-4 & Opus P2 #2!):
+        // Check trailing detached minus (accounting style: "$1,250.00 -") with exclusive ownership (geometry-derived tokSize for exact audit/prepare parity!):
         if (signKind === 'none' && !ambiguousSignMark && i + 1 < line.tokens.length) {
           const next = line.tokens[i + 1]!;
           const nextGap = next.x - (tok.x + tok.w);
-          const maxTrailGap = Math.max(tok.fontSize * 1.4, 14);
-          const maxTrailAmbigGap = Math.max(tok.fontSize * 4.0, 40);
+          const maxTrailGap = Math.max(tSize * 1.4, 14);
+          const maxTrailAmbigGap = Math.max(tSize * 4.0, 40);
           if (!consumedSignTokens.has(next.tokenIndex) && nextGap >= -2 && nextGap <= maxTrailAmbigGap && /^-$/.test(normalizeTextDashesAndMasks(next.str.trim()))) {
             const afterClass = classifyFollowingAmount(line.tokens, i + 2, page.ocrUsed);
             const afterLead = afterClass.kind === 'unsigned' ? afterClass.lead : undefined;
             const gapToAfter = afterLead !== undefined ? afterLead.x - (next.x + next.w) : Infinity;
             const afterLeadInSignRange =
-              afterLead !== undefined && gapToAfter <= Math.max(afterLead.fontSize * 4.0, 40);
+              afterLead !== undefined && gapToAfter <= Math.max(tokSize(afterLead) * 4.0, 40);
             const nextAnyTok = line.tokens[i + 2];
             const gapToNextAny = afterClass.kind !== 'none' ? afterClass.lead.x - (next.x + next.w) : Infinity;
             const gapToNextWord = nextAnyTok !== undefined ? nextAnyTok.x - (next.x + next.w) : Infinity;
-            // Same-segment prose word (strictly < prepare.ts's 22pt split threshold so audit & prepare NEVER diverge!):
-            // dash hugging the amount with a wider gap to the word stays negative; undecidable/symmetric emits unresolvedSign (NEVER flips positive!).
             const nextIsSameSegProse =
               afterClass.kind === 'none' &&
               nextAnyTok !== undefined &&
               /^\p{L}/u.test(nextAnyTok.str.trim()) &&
-              gapToNextWord <= Math.max(Math.min(next.h, tok.fontSize) * 1.8, 18);
+              gapToNextWord <= Math.max(Math.min(tokSize(next), tSize) * 1.8, 18);
             const hugsAmountBeforeProse =
-              nextGap <= Math.max(tok.fontSize * 0.38, 2.5) &&
-              gapToNextWord >= Math.max(nextGap * 2.5, tok.fontSize * 0.5);
-            const afterSignedNear = afterClass.kind === 'signedOrPartial' && gapToNextAny <= Math.max(tok.fontSize * 4.0, 40);
+              nextGap <= Math.max(tSize * 0.38, 2.5) &&
+              gapToNextWord >= Math.max(nextGap * 2.5, tSize * 0.5);
+            const afterSignedNear = afterClass.kind === 'signedOrPartial' && gapToNextAny <= Math.max(tSize * 4.0, 40);
             const tightlyBoundTrailing =
-              nextGap <= Math.max(tok.fontSize * 0.4, 4) && gapToNextAny >= Math.max(nextGap * 3, 8);
+              nextGap <= Math.max(tSize * 0.4, 4) && gapToNextAny >= Math.max(nextGap * 3, 8);
             if (!afterLeadInSignRange || tightlyBoundTrailing) {
               if (nextGap <= maxTrailGap && (!afterSignedNear || tightlyBoundTrailing) && (!nextIsSameSegProse || hugsAmountBeforeProse)) {
                 signKind = 'negative';
@@ -916,6 +1016,7 @@ export function extractPageAmountReads(
             ? { kind: 'positive', marks: signMarkKeys as [string, ...string[]] }
             : { kind: 'blankZone', checkedZone: signZone };
 
+      const hasDetachedDollar = !tok.str.includes('$') && glyphTokens.some((g) => g.str.includes('$'));
       const amount: DisplayedAmount = Object.freeze({
         id: asAmountId(page.pageIndex, tok.tokenIndex),
         page: page.pageIndex,
@@ -924,7 +1025,7 @@ export function extractPageAmountReads(
         glyphs: Object.freeze(glyphKeys) as readonly [string, ...string[]],
         bbox: Object.freeze(fullBBox),
         coreBBox: Object.freeze(coreBBox),
-        text: buildCanonicalSignedText(tok.str, signedVal, signStyle),
+        text: buildCanonicalSignedText(tok.str, signedVal, signStyle, hasDetachedDollar),
         source: tokenSource(tok),
       });
       reads.push(Object.freeze({ kind: 'amount', amount }));
@@ -944,10 +1045,12 @@ export function extractSurvivingAmountReads(
   pageIndex: number,
   width: number,
   height: number,
+  ocrUsedOverride?: boolean,
 ): readonly SurvivingAmountEntry[] {
   const byId = new Map(tokens.map((t) => [t.id, t]));
   const pageData: PageData = {
-    pageIndex, width, height, rawCharCount: 0, isImageOnly: false, ocrUsed: tokens.some((t) => t.source === 'ocr'),
+    pageIndex, width, height, rawCharCount: 0, isImageOnly: false,
+    ocrUsed: ocrUsedOverride ?? tokens.some((t) => t.source === 'ocr'),
     tokens: tokens.map((t) => ({
       str: t.text, x: t.rect.x, y: t.rect.y, w: t.rect.w, h: t.rect.h,
       fontSize: Math.max(t.rect.h, 6), page: pageIndex, tokenIndex: t.id,
