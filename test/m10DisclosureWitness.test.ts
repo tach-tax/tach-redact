@@ -569,7 +569,7 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         expect(rLabNum.auditedText).toContain('28,431.10');
       }
 
-      // 4. Opus P2 #1: En-dash OMB No. 1545–0008 and OMB Number 1545-0008 classify as structural omb_number!
+      // 4. Opus P2 #1 & Round-12 Opus #3: En-dash, OMB Number, OMB #, and OMB No. # classify as structural omb_number!
       for (const ombToks of [
         [
           { str: 'OMB', x: 40, y: 40, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
@@ -581,11 +581,58 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: 'Number', x: 66, y: 40, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
           { str: '1545-0008', x: 104, y: 40, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
         ],
+        [
+          { str: 'OMB', x: 40, y: 40, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '#', x: 66, y: 40, w: 8, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1545-0008', x: 78, y: 40, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ],
+        [
+          { str: 'OMB', x: 40, y: 40, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'No.', x: 66, y: 40, w: 14, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '#', x: 84, y: 40, w: 8, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '1545-0008', x: 96, y: 40, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        ],
       ] as const) {
         const pg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false, tokens: ombToks };
-        expect(classifyPageTokens(pg, { redactEin: false })[2]?.tokenClass).toBe('structural');
+        expect(classifyPageTokens(pg, { redactEin: false }).at(-1)?.tokenClass).toBe('structural');
         expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount).toBe(0);
       }
+
+      // 5. Round-12 Opus #2 ("Account: 48,213") & Codex P1-1 (multi-row comma-grouped ID column + populated ID row above Wages):
+      const acctColonPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Account:', x: 40, y: 100, w: 38, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '48,213', x: 82, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        ],
+      };
+      expect(classifyPageTokens(acctColonPg, { redactEin: false }).find((c) => c.text === '48,213')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(acctColonPg, { redactEin: false }).findings.some((f) => f.token.str === '48,213')).toBe(true);
+
+      const multiRowCommaIdPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Participant', x: 40, y: 40, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 92, y: 40, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '48,213', x: 40, y: 54, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '91,204', x: 40, y: 68, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        ],
+      };
+      expect(classifyPageTokens(multiRowCommaIdPg, { redactEin: false }).find((c) => c.text === '91,204')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(multiRowCommaIdPg, { redactEin: false }).findings.some((f) => f.token.str === '91,204')).toBe(true);
+
+      const empIdAboveWagesPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 35, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Employee', x: 40, y: 40, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 86, y: 40, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '48,213', x: 100, y: 40, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'Wages', x: 40, y: 54, w: 30, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: '85,000.00', x: 74, y: 54, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        ],
+      };
+      expect(classifyPageTokens(empIdAboveWagesPg, { redactEin: false }).find((c) => c.text === '85,000.00')?.tokenClass).toBe('value');
+      expect(scanOutputPageIndependently(empIdAboveWagesPg, { redactEin: false }).findings.some((f) => f.token.str === '85,000.00')).toBe(false);
 
       // 4. Opus P2 (2nd row of Participant ID decimal column): BOTH row 1 and row 2 MUST classify as identifier!
       const pTwoRowId: PageData = {

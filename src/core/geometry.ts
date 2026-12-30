@@ -650,7 +650,7 @@ export function columnCaptionAbove(lines: readonly TextLine[], lineIdx: number, 
     const text = bestSeg.map((t) => t.str).join(' ');
     // If segment above has EIN/SSN/currency OR mixes letters+value (e.g. "Employer's EIN 12-3456789"), stop!
     if (/\d{2}-\d{7}|\d{3}-\d{2}-\d{4}|\$\d/.test(text)) return '';
-    if (/\d{4,}|\d+\.\d+/.test(text)) {
+    if (/\d{4,}|\d{1,3}(?:,\d{3})+|\d+\.\d+/.test(text)) {
       if (/\p{L}{2}/u.test(text)) return '';
       // Pure value row in a multi-row column (e.g. row 1 under "Participant ID") -> keep scanning up for column header!
       continue;

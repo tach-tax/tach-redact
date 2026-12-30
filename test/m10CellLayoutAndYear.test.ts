@@ -645,6 +645,25 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       'Total year',
       'Current gross',
       'Total prior',
+      'Balance due',
+      'Payroll deductions',
+      'Employee deductions',
+      'Pre-tax deductions',
+      '401(k) contributions',
+      'Employer contributions',
+      'Earnings YTD',
+      'Deductions YTD',
+      'Deductions total',
+      'Earnings total',
+      'Tax withholdings',
+      'Federal withholding',
+      'Refund due',
+      'Refund amount',
+      'Statutory deductions',
+      'Regular earnings',
+      'Total Social Security',
+      'Total health insurance',
+      'Totals',
       'Net tax',
       'Take-home pay',
       'Take home',
@@ -717,13 +736,20 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     ]);
     expect(resolveDocumentCalendarYear([tightColGapRevPg])).toBe('2025');
 
-    // 4. Round-11 Codex P0-4: "(Rev. January, 2024)" with comma between "For calendar year" and "2025" -> '2025'!
-    const commaRevPg = buildLayoutPage([
-      { text: 'For calendar year', x: 40, y: 40, size: 10 },
-      { text: '(Rev. January, 2024)', x: 40, y: 54, size: 10 },
-      { text: '2025', x: 40, y: 68, size: 10 },
-    ]);
-    expect(resolveDocumentCalendarYear([commaRevPg])).toBe('2025');
+    // 4. Round-11 & Round-12 Codex P0-4 / Opus P2 #2: Comma/abbreviated/day revision dates between "For calendar year" and "2025" -> '2025'!
+    for (const revLine of [
+      '(Rev. January, 2024)',
+      '(Rev. Jan., 2024)',
+      '(Rev. January , 2024)',
+      '(Rev. January 1, 2024)',
+    ] as const) {
+      const commaRevPg = buildLayoutPage([
+        { text: 'For calendar year', x: 40, y: 40, size: 10 },
+        { text: revLine, x: 40, y: 54, size: 10 },
+        { text: '2025', x: 40, y: 68, size: 10 },
+      ]);
+      expect(resolveDocumentCalendarYear([commaRevPg]), `"${revLine}" reversed calendar year!`).toBe('2025');
+    }
 
     // Positive controls: portfolio/REIT/employer/admin names MUST NEVER blank real Box 1a / Box 2 amounts (Opus P1-3)!
     for (const orgName of [

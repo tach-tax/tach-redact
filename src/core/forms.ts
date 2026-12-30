@@ -202,6 +202,7 @@ interface HeaderOccurrence {
   readonly y: number;
   readonly explicitCode: boolean;
   readonly bodyStartY?: number;
+  readonly isBoxCaption?: boolean;
 }
 
 function findHeaderOccurrencesOnLine(line: TextLine, sig: FormSignature): HeaderOccurrence[] {
@@ -249,19 +250,19 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
         const occs = findHeaderOccurrencesOnLine(line, sig);
         for (const rawOcc of occs) {
           let occ = rawOcc;
-          // Codex P1-1, P1-4, P1-3: Check boxCaptionRe on local tokens starting at occ.x (plus 1 preceding box code).
-          if (!occ.explicitCode && sig.boxCaptionRe !== undefined && rawHits.some((h) => h.label === sig.label)) {
+          // Codex P1-1..P1-4: Tag boxCaptionRe matches regardless of order so post-pass drops them whenever an explicit hit exists on the page.
+          if (!occ.explicitCode && sig.boxCaptionRe !== undefined) {
             const occSeg = splitLineIntoSegments(line).find((s) => occ.x >= s[0]!.x - 2 && occ.x <= s[s.length - 1]!.x + s[s.length - 1]!.w + 2);
             if (occSeg !== undefined) {
               const ti = occSeg.findIndex((t) => t.x >= occ.x - 2);
               const startI = ti > 0 && /^(?:box|\d{1,2}[a-z]?)[.:]?$/i.test(occSeg[ti - 1]!.str) ? ti - 1 : Math.max(0, ti);
-              if (sig.boxCaptionRe.test(occSeg.slice(startI).map((t) => t.str).join(' '))) continue;
+              if (sig.boxCaptionRe.test(occSeg.slice(startI).map((t) => t.str).join(' '))) occ = { ...occ, isBoxCaption: true };
             }
           }
           const sameColHits = rawHits.filter((h) => h.label === occ.label && Math.abs(h.x - occ.x) < (h.explicitCode !== occ.explicitCode ? 160 : 120));
           const dupHit = sameColHits.find((h) => Math.abs(occ.y - h.y) < 16 || ((!occ.explicitCode || !h.explicitCode) && Math.abs(occ.y - h.y) < 48));
           if (dupHit !== undefined) {
-            if (occ.explicitCode && !dupHit.explicitCode) rawHits[rawHits.indexOf(dupHit)] = { ...dupHit, explicitCode: true };
+            if (occ.explicitCode && !dupHit.explicitCode) rawHits[rawHits.indexOf(dupHit)] = { ...dupHit, x: Math.min(dupHit.x, occ.x), explicitCode: true, isBoxCaption: false };
             continue;
           }
           const lastSameCol = sameColHits[sameColHits.length - 1];
@@ -292,13 +293,10 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       }
     }
 
-    // Drop BROKERAGE_STATEMENT banner hit when a specific 1099/W-2 form shares the exact same header slot
-    // (e.g. "Charles Schwab - Consolidated Form 1099-B (2025)").
     const hits = rawHits.filter((h) => {
+      if (h.isBoxCaption === true && rawHits.some((o) => o.label === h.label && o.isBoxCaption !== true)) return false;
       if (h.label !== 'BROKERAGE_STATEMENT') return true;
-      return !rawHits.some(
-        (other) => other.label !== 'BROKERAGE_STATEMENT' && Math.abs(other.y - h.y) <= 24 && Math.abs(other.x - h.x) < 160,
-      );
+      return !rawHits.some((o) => o.label !== 'BROKERAGE_STATEMENT' && Math.abs(o.y - h.y) <= 24 && Math.abs(o.x - h.x) < 160);
     });
 
     for (const label of detectFormTypesForPage(page)) {

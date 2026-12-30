@@ -436,6 +436,34 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     expect(sbsInsts).toHaveLength(2);
     expect(sbsInsts[0]?.minTins).toBe(2);
     expect(sbsInsts[1]?.minTins).toBeUndefined();
+
+    // Round-12 Codex P1-2: Side-by-side reversed split W-2 banners anchor at explicit Form W-2 x (boundary at x=328, NOT x=458)!
+    const sbsReversedW2: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 160, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Wage and Tax Statement 2025', x: 170, y: 40, w: 130, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: 'Wage and Tax Statement 2025', x: 470, y: 40, w: 130, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'Form W-2', x: 40, y: 60, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: 'Form W-2', x: 340, y: 60, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    const revInsts = detectPageFormInstances([sbsReversedW2]);
+    expect(revInsts).toHaveLength(2);
+    expect(revInsts[0]?.xMax).toBe(328);
+    expect(revInsts[1]?.xMin).toBe(328);
+
+    // Round-12 Codex P1-3: "1 Interest income" BEFORE "Form 1099-INT" on same row -> 1 instance (NOT 2)!
+    const captionBefore1099Int: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 60, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '1', x: 260, y: 40, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: 'Interest', x: 268, y: 40, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'income', x: 307, y: 40, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: 'Form', x: 455, y: 40, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        { str: '1099-INT', x: 480, y: 40, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+      ],
+    };
+    expect(detectPageFormInstances([captionBefore1099Int])).toHaveLength(1);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

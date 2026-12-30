@@ -203,13 +203,32 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
     };
     const borderRow = new Uint8Array(rh);
     for (let y = y0; y < y1; y += 1) if (isHorizBorderRow(y)) borderRow[y - y0] = 1;
+    // Exclude perpendicular vertical grid rules at x0 / x1-1 from background sampling (exact transpose of isHorizRuleRow)!
+    const isVertRuleCol = (x: number): boolean => {
+      let darkRule = 0;
+      let checked = 0;
+      for (let y = y0; y < y1; y += 1) {
+        if (borderRow[y - y0] === 1) continue;
+        checked += 1;
+        const idx = y * width + x;
+        if ((data[idx] ?? 255) <= SIGN_CHECK_LUMA_THRESHOLD && ctx.ruleFreeMask[idx] === 0) darkRule += 1;
+      }
+      return checked > 0 && darkRule >= checked * 0.7;
+    };
+    const leftBgOk = !isVertRuleCol(x0);
+    const rightBgOk = !isVertRuleCol(x1 - 1);
     let bgSum = 0, bgCount = 0, bgMin = 255, bgMax = 0;
     for (let y = y0; y < y1; y += 1) {
       if (borderRow[y - y0] === 1) continue;
-      for (const bx of [x0, x1 - 1]) {
-        const v = data[y * width + bx] ?? 255;
-        bgSum += v; bgCount += 1;
-        if (v < bgMin) bgMin = v; if (v > bgMax) bgMax = v;
+      if (leftBgOk) {
+        const l = data[y * width + x0] ?? 255;
+        bgSum += l; bgCount += 1;
+        if (l < bgMin) bgMin = l; if (l > bgMax) bgMax = l;
+      }
+      if (rightBgOk) {
+        const r = data[y * width + (x1 - 1)] ?? 255;
+        bgSum += r; bgCount += 1;
+        if (r < bgMin) bgMin = r; if (r > bgMax) bgMax = r;
       }
     }
     const bgLuma = bgCount > 0 ? bgSum / bgCount : 255;
@@ -616,13 +635,16 @@ export function extractPageAmountReads(
             const afterLeadInSignRange =
               afterLead !== undefined && gapToAfter <= Math.max(afterLead.fontSize * 4.0, 40);
             const nextAnyTok = line.tokens[i + 2];
-            const afterSignedNear =
-              afterLead === undefined &&
+            const nextAnyIsAmount =
               nextAnyTok !== undefined &&
-              parseMoneyToken(nextAnyTok.str, page.ocrUsed) !== null &&
-              nextAnyTok.x - (next.x + next.w) <= Math.max(tok.fontSize * 4.0, 40);
+              (parseMoneyToken(nextAnyTok.str, page.ocrUsed) !== null ||
+                ((nextAnyTok.str.trim() === '$' || DETACHED_OPEN_PAREN_RE.test(nextAnyTok.str.trim())) &&
+                  line.tokens[i + 3] !== undefined &&
+                  (parseMoneyToken(line.tokens[i + 3]!.str, page.ocrUsed) !== null || /\d/.test(line.tokens[i + 3]!.str))));
+            const gapToNextAny = nextAnyIsAmount && nextAnyTok !== undefined ? nextAnyTok.x - (next.x + next.w) : Infinity;
+            const afterSignedNear = afterLead === undefined && nextAnyIsAmount && gapToNextAny <= Math.max(tok.fontSize * 4.0, 40);
             const tightlyBoundTrailing =
-              nextGap <= Math.max(tok.fontSize * 0.4, 4) && gapToAfter >= Math.max(nextGap * 3, 8);
+              nextGap <= Math.max(tok.fontSize * 0.4, 4) && gapToNextAny >= Math.max(nextGap * 3, 8);
             if (!afterLeadInSignRange || tightlyBoundTrailing) {
               if (nextGap <= maxTrailGap && (!afterSignedNear || tightlyBoundTrailing)) {
                 signKind = 'negative';

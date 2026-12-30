@@ -666,5 +666,41 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
     for (let y = 332; y <= 341; y += 1) for (let x = 89; x <= 90; x += 1) d270[y * rw90 + x] = 0;
     const luma270 = buildSignZoneLumaContext({ data: d270, width: rw90, height: rh90 }, 2, 2, 80, 200, 270);
     expect(extractPageAmountReads(drawnTrail16Pg, luma270)[0]?.kind).toBe('unresolvedSign');
+
+    // Round-12 Opus #4 + Codex P0-1: Normal-spaced "12,000.00 - (500.00)" AND split-paren "$85,000.00 - ( $500.00 )" -> unresolvedSign!
+    const normSpacedDashPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '12,000.00', x: 100, y: 100, w: 45, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 147.8, y: 100, w: 3.3, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '(500.00)', x: 153.9, y: 100, w: 38, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    expect(extractPageAmountReads(normSpacedDashPg)[0]?.kind).toBe('unresolvedSign');
+
+    const splitParenAfterDashPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$85,000.00', x: 100, y: 100, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 158, y: 100, w: 5, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '(', x: 171, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: '$500.00', x: 175, y: 100, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        { str: ')', x: 211, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+      ],
+    };
+    expect(extractPageAmountReads(splitParenAfterDashPg)[0]?.kind).toBe('unresolvedSign');
+
+    // Round-12 Opus #5 + Codex P0-2: Rotated 90°/270° faint luma 200 minus WITH black vertical grid rule at x=60 / x=80 -> unresolvedSign!
+    const d90Rule = new Uint8Array(rw90 * rh90).fill(255);
+    for (let y = 0; y < rh90; y += 1) d90Rule[y * rw90 + 60] = 0;
+    for (let y = 58; y <= 67; y += 1) for (let x = 69; x <= 70; x += 1) d90Rule[y * rw90 + x] = 200;
+    const luma90Rule = buildSignZoneLumaContext({ data: d90Rule, width: rw90, height: rh90 }, 2, 2, 80, 200, 90);
+    expect(extractPageAmountReads(drawnTrail16Pg, luma90Rule)[0]?.kind).toBe('unresolvedSign');
+
+    const d270Rule = new Uint8Array(rw90 * rh90).fill(255);
+    for (let y = 0; y < rh90; y += 1) d270Rule[y * rw90 + 80] = 0;
+    for (let y = 332; y <= 341; y += 1) for (let x = 89; x <= 90; x += 1) d270Rule[y * rw90 + x] = 200;
+    const luma270Rule = buildSignZoneLumaContext({ data: d270Rule, width: rw90, height: rh90 }, 2, 2, 80, 200, 270);
+    expect(extractPageAmountReads(drawnTrail16Pg, luma270Rule)[0]?.kind).toBe('unresolvedSign');
   });
 });
