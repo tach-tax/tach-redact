@@ -573,6 +573,18 @@ export function extractPageAmountReads(
         leftmost !== tok && tok.x - (leftmost.x + leftmost.w) >= 3
           ? { x: leftmost.x + leftmost.w + 0.5, y: tok.y, w: Math.max(0, tok.x - (leftmost.x + leftmost.w) - 0.5), h: tok.h }
           : undefined;
+      // Codex P1-2: Check a narrow trailing right zone for drawn accounting minus/paren ink that OCR/text-layer missed.
+      const rightmost = glyphTokens[glyphTokens.length - 1]!;
+      const rightNeighborIdx = line.tokens.indexOf(rightmost) + 1;
+      const rightNeighbor = rightNeighborIdx < line.tokens.length ? line.tokens[rightNeighborIdx] : undefined;
+      const trailX = rightmost.x + rightmost.w + 1.5;
+      const maxTrailRight = Math.min(
+        page.width,
+        trailX + Math.max(tok.h * 1.4, 14),
+        rightNeighbor !== undefined ? rightNeighbor.x - 1.5 : page.width,
+      );
+      const trailingSignZone: BBox | undefined =
+        maxTrailRight - trailX >= 3 ? { x: trailX, y: rightmost.y, w: maxTrailRight - trailX, h: rightmost.h } : undefined;
 
       const glyphKeys = glyphTokens.map((t) => tokKey(page.pageIndex, t.tokenIndex)) as [string, ...string[]];
       const coreBBox = bboxFromToken(tok);
@@ -592,17 +604,22 @@ export function extractPageAmountReads(
         continue;
       }
 
-      if (
-        signKind === 'none' &&
-        lumaCtx !== undefined &&
-        (hasUnexplainedSignInk(signZone, lumaCtx) ||
-          (innerDollarZone !== undefined && hasUnexplainedSignInk(innerDollarZone, lumaCtx)))
-      ) {
+      const unexplainedZone =
+        signKind === 'none' && lumaCtx !== undefined
+          ? hasUnexplainedSignInk(signZone, lumaCtx)
+            ? signZone
+            : innerDollarZone !== undefined && hasUnexplainedSignInk(innerDollarZone, lumaCtx)
+              ? innerDollarZone
+              : trailingSignZone !== undefined && hasUnexplainedSignInk(trailingSignZone, lumaCtx)
+                ? trailingSignZone
+                : undefined
+          : undefined;
+      if (unexplainedZone !== undefined) {
         reads.push({
           kind: 'unresolvedSign',
           page: page.pageIndex,
           magnitudeCents: parsed.magnitudeCents,
-          zone: innerDollarZone !== undefined && hasUnexplainedSignInk(innerDollarZone, lumaCtx) ? innerDollarZone : signZone,
+          zone: unexplainedZone,
           bbox: fullBBox,
           coreBBox,
           glyphKeys,

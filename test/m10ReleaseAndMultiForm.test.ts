@@ -372,6 +372,25 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       ],
     };
     expect(detectPageFormInstances([mixedSsnHash])).toHaveLength(2);
+
+    // Round-8 Codex P0-1 & Opus nit: Tight first SSN 12pt below top title (y=37 under y=25) -> 2 instances,
+    // while "social security notice" MUST NOT falsely trigger betweenSsn!
+    const tightTopSsn: PageData = {
+      ...mixedSsnHash,
+      tokens: mixedSsnHash.tokens.map((t) => (t.tokenIndex === 1 ? { ...t, y: 37 } : t)),
+    };
+    expect(detectPageFormInstances([tightTopSsn])).toHaveLength(2);
+
+    const noticeSingleForm: PageData = {
+      ...mixed2Up,
+      tokens: [
+        { str: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 25, w: 200, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: "a Employee's social security number", x: 40, y: 50, w: 140, h: 9, fontSize: 9, page: 0, tokenIndex: 1 },
+        { str: 'See social security notice for instructions', x: 40, y: 280, w: 180, h: 9, fontSize: 9, page: 0, tokenIndex: 2 },
+        { str: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 420, w: 200, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    expect(detectPageFormInstances([noticeSingleForm])).toHaveLength(1);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

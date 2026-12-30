@@ -76,7 +76,7 @@ const WITNESS_SALUTATION_RE =
 const ISSUER_HEADER_RE = /\b(?:employer(?:'s|s)?|payer(?:'s|s)?|filer(?:'s|s)?|lender(?:'s|s)?)\s+name\b/i;
 const IRS_TEMPLATE_TOKEN_RE = /^(?:www\.irs\.gov\/form[a-z0-9-]+|(?:1[0-2]|0?[1-9])-(?:19|20)\d{2}|199A|1250|1202|897|28%|2[a-f]|1[a-b])$/i;
 const IRS_TEMPLATE_LINE_RE =
-  /\b(?:unrecap\.?\s*sec\.?\s*1250|section\s+1202|collectibles\s*\(28%\)|section\s+897|section\s+199a|rev\.?\s*(?:january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2})[-/\s]+\d{4}|www\.irs\.gov\/form[a-z0-9-]*|cat\.?\s*no\.?|omb\s+no\.?)\b/i;
+  /\b(?:unrecap\.?\s*sec\.?\s*1250\b|section\s+1202\b|collectibles\s*\(28%\)|section\s+897\b|section\s+199a\b|rev\.?\s*(?:january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2})[-/\s]+\d{4}\b|www\.irs\.gov\/form[a-z0-9-]*\b|cat\.?\s*no(?:\.|\b)|omb\s+no(?:\.|\b))/i;
 
 function stripEdge(s: string): string {
   return s.trim().replace(/^[,;:()[\]"'‘’“”]+|[,;:()[\]"'‘’“”]+$/g, '');
@@ -221,7 +221,6 @@ export function scanOutputPageIndependently(
   for (let li = 0; li < lines.length; li += 1) {
     const line = lines[li]!;
     const normLine = normalizeTextDashesAndMasks(line.text);
-    const lineIsIrsTemplate = IRS_TEMPLATE_LINE_RE.test(line.text);
 
     const tagRange = (start: number, end: number, category: RedactionCategory, reason: string): void => {
       const toks: PageToken[] = [];
@@ -358,6 +357,7 @@ export function scanOutputPageIndependently(
 
       const { segTokens, localIdx } = localSegment(line.tokens, i);
       const segText = segTokens.map((t) => t.str).join(' ');
+      const segIsIrsTemplate = IRS_TEMPLATE_LINE_RE.test(segText);
       let prefixStart = 0;
       for (let k = localIdx - 1; k >= 0; k -= 1) {
         const ps = normalizeTextDashesAndMasks(stripEdge(segTokens[k]!.str));
@@ -435,7 +435,7 @@ export function scanOutputPageIndependently(
         if (clean.length === 0 || PUNCT_ONLY_RE.test(clean)) continue;
         const lower = clean.toLowerCase();
         if (TAX_BOILERPLATE_WORDS.has(lower) || US_STATE_CODES.has(clean) || US_STATE_NAMES.has(lower) || IRS_FORM_TOKEN_RE.test(clean)) continue;
-        if (lineIsIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) continue;
+        if (segIsIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) continue;
         if (PLAIN_PROSE_WORD_RE.test(clean) && !/^X{3,}$/i.test(clean) && !/^[A-Z]{2,}-[A-Z]{2,}$/.test(clean)) continue;
         ambiguousCount += 1;
         ambiguousReasons.push('unclassified_non_numeric');
@@ -445,7 +445,7 @@ export function scanOutputPageIndependently(
       // Numeric structural tokens (OMB, Employer State ID, IRS form ID, tax year, ZIP after state, official template tokens, box codes)
       if (OMB_LINE_RE.test(segText) && /^1545-\d{4}$/.test(norm)) continue;
       if (EMPLOYER_STATE_ID_LINE_RE.test(segText) && /^[A-Z0-9-]{4,14}$/i.test(norm)) continue;
-      if (lineIsIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) continue;
+      if (segIsIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) continue;
       if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || (!segHasIdCue && (!aboveHasIdCue || (localIdx > 0 && /^form$/i.test(stripEdge(segTokens[localIdx - 1]!.str))))))) continue;
       if (FORM_GLUED_RE.test(clean) || PAGE_GLUED_RE.test(clean)) continue;
       const adjYearForm = (localIdx > 0 && /^(?:form|year|copy|w-?2|1099|1098|1040)$/i.test(stripEdge(segTokens[localIdx - 1]!.str))) ||

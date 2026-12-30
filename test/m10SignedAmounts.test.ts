@@ -562,5 +562,18 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       };
       expect(extractPageAmountReads(bareMinusAfterWord)[0]?.kind, `Loss - gap=${gap}pt must be unresolvedSign`).toBe('unresolvedSign');
     }
+
+    // Round-8 Codex P1-2: Unrecognized drawn trailing minus ink at x=154..161 (luma 240) right after "$1,250.00" (x=100..150) -> unresolvedSign!
+    const trailData = new Uint8Array(w * h).fill(255);
+    for (let y = 35; y <= 36; y += 1) for (let x = 154; x <= 161; x += 1) trailData[y * w + x] = 240;
+    const trailLumaCtx = buildSignZoneLumaContext({ data: trailData, width: w, height: h }, 1, 1, w, h, 0);
+    const trailPage: PageData = {
+      pageIndex: 0, width: w, height: h, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+      tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 0 }],
+    };
+    const trailInkReads = extractPageAmountReads(trailPage, trailLumaCtx);
+    expect(trailInkReads).toHaveLength(1);
+    expect(trailInkReads[0]?.kind).toBe('unresolvedSign');
+    if (trailInkReads[0]?.kind === 'unresolvedSign') expect(trailInkReads[0].reason).toBe('unexplained_sign_ink');
   });
 });

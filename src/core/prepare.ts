@@ -372,9 +372,10 @@ function extractPage(
   // summary/pay-stub vocabulary AND include >= 1 core summary word, catching "Net pay (YTD)", "Net pay this period",
   // "Total net pay", "Grand total", etc. while NEVER matching fund/employer/bank names!
   const PAYROLL_SUMMARY_WORD_RE =
-    /^(?:total|subtotal|grand|net|gross|current|prior|period|this|ytd|year|to|date|pay|take|home|summary|balance|deductions?|earnings?|contributions?|401k|withholdings?|amount|due|refund|taxes?|federal|state|local)$/i;
+    /^(?:total|subtotal|grand|net|gross|current|prior|period|this|for|of|ytd|year|to|date|pay|take|home|summary|balance|deductions?|earnings?|contributions?|401k|withholdings?|amount|due|refund|tax(?:es)?|federal|state|local)$/i;
   const PAYROLL_CORE_WORD_RE =
     /^(?:total|subtotal|net|gross|ytd|summary|balance|deductions?|earnings?|contributions?|401k|withholdings?|refund)$/i;
+  const PAYROLL_CORE_PHRASE_RE = /\b(?:take\s+home|year\s+to\s+date|amount\s+due)\b/i;
   const isSummaryRowCaption = (label: string): boolean => {
     const words = label
       .replace(/401\s*\(\s*k\s*\)/gi, '401k')
@@ -382,7 +383,11 @@ function extractPage(
       .trim()
       .split(/\s+/)
       .filter((w) => w.length > 0);
-    return words.length > 0 && words.every((w) => PAYROLL_SUMMARY_WORD_RE.test(w)) && words.some((w) => PAYROLL_CORE_WORD_RE.test(w));
+    return (
+      words.length > 0 &&
+      words.every((w) => PAYROLL_SUMMARY_WORD_RE.test(w)) &&
+      (words.some((w) => PAYROLL_CORE_WORD_RE.test(w)) || PAYROLL_CORE_PHRASE_RE.test(words.join(' ')))
+    );
   };
   const hasCompetingSummaryRow = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;

@@ -590,24 +590,33 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       if (b1?.kind === 'read') expect(b1.value).toBe('$85,000.00');
     }
 
-    // 15. Codex P1-4 & Round-7 Codex P1-3 (tight 10.5pt gutter at x=140): Right-column "(Rev. January" beside left-column "For calendar year" -> '2025'!
-    for (const rightX of [240, 140] as const) {
+    // 15. Codex P1-4 & Round-7/8 Codex P1-3 (tight 10.5pt gutter at x=140, including right-aligned "2025" at x=105):
+    for (const [rightX, yearX] of [[240, 40], [140, 40], [140, 105]] as const) {
       const crossColRevPg = buildLayoutPage([
         { text: 'For calendar year', x: 40, y: 40, size: 10 },
         { text: '(Rev. January', x: rightX, y: 40, size: 10 },
-        { text: '2025', x: 40, y: 54, size: 10 },
+        { text: '2025', x: yearX, y: 54, size: 10 },
         { text: '2024) Form 1099-DIV', x: rightX, y: 54, size: 10 },
       ]);
-      expect(resolveDocumentCalendarYear([crossColRevPg]), `rightX=${rightX} leaked rev year!`).toBe('2025');
+      expect(resolveDocumentCalendarYear([crossColRevPg]), `rightX=${rightX}, yearX=${yearX} leaked rev year!`).toBe('2025');
     }
 
-    // Round-7 regression (Opus P0 & Codex P0-2): Multi-word pay-stub captions under blank Box 2 -> 'unresolved' (competingLabels)!
+    // Round-7 & Round-8 regressions (Opus P0 & Codex P0-2): Closed payroll summary captions under blank Box 2 -> 'unresolved' (competingLabels)!
     for (const payCaption of [
       'Net pay (YTD)',
       'Net pay this period',
+      'Net pay for this period',
       'Net pay YTD',
       'Total net pay',
       'Total pay',
+      'Total tax',
+      'Total federal tax',
+      'Net tax',
+      'Take-home pay',
+      'Take home',
+      'Year-to-date',
+      'Year to date',
+      'Amount due',
       'Grand total',
       'Current net pay',
     ] as const) {
@@ -621,5 +630,16 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       expect(r?.kind, `"${payCaption}" leaked into blank Box 2!`).toBe('unresolved');
       if (r?.kind === 'unresolved') expect(r.why).toBe('competingLabels');
     }
+
+    // Positive control: non-core captions like "Home State" MUST NOT blank Box 2!
+    const homeStatePg = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '2 Federal income tax withheld', x: 300, y: 180, size: 8 },
+      { text: 'Home State', x: 40, y: 204, size: 10 },
+      { text: '$1,250.00', x: 300, y: 204, size: 10 },
+    ]);
+    const homeStateBox2 = extractFormBoxReads(homeStatePg).boxReads.find((b) => b.box === '2');
+    expect(homeStateBox2?.kind, '"Home State" MUST NOT blank Box 2!').toBe('read');
+    if (homeStateBox2?.kind === 'read') expect(homeStateBox2.value).toBe('$1,250.00');
   });
 });

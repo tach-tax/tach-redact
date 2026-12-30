@@ -243,35 +243,38 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       revWrap: for (let k = ri + 1; k < Math.min(rows.length, ri + 6); k += 1) {
         const nextRow = rows[k]!;
         const rowHasCalLabel = EXPLICIT_CALENDAR_LABEL_RE.test(nextRow.line.text);
-        for (let ni = 0; ni < nextRow.tokens.length; ni += 1) {
-          const nt = nextRow.tokens[ni]!;
-          if (consumedTokenIds.has(nt.id)) continue;
-          const dy = nt.rect.y - (headRect.y + headRect.h);
-          if (dy < -4 || dy > Math.max(headRect.h * 3.6, 36)) continue;
-          const nextCloseTok = nextRow.tokens[ni + 1];
-          const hasSplitClose =
-            nextCloseTok !== undefined &&
-            nextCloseTok.text.trim() === ')' &&
-            nextCloseTok.rect.x - (nt.rect.x + nt.rect.w) <= Math.max(nt.rect.h * 2, 20);
-          const hasClosingParen = nt.text.trim().endsWith(')') || hasSplitClose;
-          // On a row with "For calendar year", only match an explicit closing-paren revision year like "2024)" or "2024" + ")".
-          if (rowHasCalLabel && !hasClosingParen) continue;
-          const horizAligned =
-            nt.rect.x + nt.rect.w >= Math.min(headRect.x, segStartX) - 16 &&
-            nt.rect.x <= headRect.x + headRect.w + 40;
-          if (!horizAligned) continue;
-          const clean = nt.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
-          if (YEAR_TOKEN_RE.test(clean) || /^(?:\d{1,2}[-/])?(?:19|20)\d{2}$/.test(clean)) {
-            const combined = hasSplitClose && nextCloseTok !== undefined ? [...headToks, nt, nextCloseTok] : [...headToks, nt];
-            for (const t of combined) consumedTokenIds.add(t.id);
-            out.push({
-              kind: 'revisionDate',
-              revision: mintRevisionDate(`${openMatch[0].trim()} ${nt.text.trim()}${hasSplitClose ? ')' : ''}`),
-              page: page.pageIndex + 1,
-              tokenIds: combined.map((t) => t.id),
-              bounds: lineBounds(combined),
-            });
-            break revWrap;
+        for (const requireClose of [true, false]) {
+          if (!requireClose && rowHasCalLabel) continue;
+          for (let ni = 0; ni < nextRow.tokens.length; ni += 1) {
+            const nt = nextRow.tokens[ni]!;
+            if (consumedTokenIds.has(nt.id)) continue;
+            const dy = nt.rect.y - (headRect.y + headRect.h);
+            if (dy < -4 || dy > Math.max(headRect.h * 3.6, 36)) continue;
+            const nextCloseTok = nextRow.tokens[ni + 1];
+            const hasSplitClose =
+              nextCloseTok !== undefined &&
+              nextCloseTok.text.trim() === ')' &&
+              nextCloseTok.rect.x - (nt.rect.x + nt.rect.w) <= Math.max(nt.rect.h * 2, 20);
+            const hasClosingParen = nt.text.trim().endsWith(')') || hasSplitClose;
+            if (requireClose !== hasClosingParen) continue;
+            const leftBound = Math.min(headRect.x, segStartX);
+            const horizAligned =
+              (hasClosingParen ? nt.rect.x + nt.rect.w >= leftBound - 16 : nt.rect.x >= leftBound - 6) &&
+              nt.rect.x <= headRect.x + headRect.w + 40;
+            if (!horizAligned) continue;
+            const clean = nt.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
+            if (YEAR_TOKEN_RE.test(clean) || /^(?:\d{1,2}[-/])?(?:19|20)\d{2}$/.test(clean)) {
+              const combined = hasSplitClose && nextCloseTok !== undefined ? [...headToks, nt, nextCloseTok] : [...headToks, nt];
+              for (const t of combined) consumedTokenIds.add(t.id);
+              out.push({
+                kind: 'revisionDate',
+                revision: mintRevisionDate(`${openMatch[0].trim()} ${nt.text.trim()}${hasSplitClose ? ')' : ''}`),
+                page: page.pageIndex + 1,
+                tokenIds: combined.map((t) => t.id),
+                bounds: lineBounds(combined),
+              });
+              break revWrap;
+            }
           }
         }
       }

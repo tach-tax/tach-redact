@@ -429,6 +429,21 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       expect(classifyPageTokens(pYearId, { redactEin: false }).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
       expect(scanOutputPageIndependently(pYearId, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
 
+      // 3b. Round-8 Codex P0-3: Same-row distant "OMB No. 1545-0110" at x=300 MUST NEVER exempt "1250" under "Participant ID" at x=40!
+      const pOmbSameRow: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Participant', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 90, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1250', x: 40, y: 116, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'OMB', x: 300, y: 116, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: 'No.', x: 324, y: 116, w: 14, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+          { str: '1545-0110', x: 340, y: 116, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        ],
+      };
+      expect(classifyPageTokens(pOmbSameRow, { redactEin: false }).find((c) => c.text === '1250')?.tokenClass).toBe('ambiguous');
+      expect(scanOutputPageIndependently(pOmbSameRow, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+
       // 4. Opus P2 (2nd row of Participant ID decimal column): BOTH row 1 and row 2 MUST classify as identifier!
       const pTwoRowId: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
