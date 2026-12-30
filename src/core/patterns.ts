@@ -15,7 +15,7 @@ const LAST4_SSN_RE = /\b(?:ssn|social\s+security(?:\s+number)?|tin)\s+(?:ending\
 /** OCR-tolerant anchored SSN/TIN matcher (handles extra-digit OCR slips like "SSN: 000-004-1004"). */
 const OCR_ANCHORED_SSN_RE = /\b(?:ssn|tin|social\s+security(?:\s+number)?)\s*[:#-]?\s*(\d{2,4}[-.\s]\d{2,3}[-.\s]\d{3,5}|\d{9})\b/gi;
 const RECIPIENT_TIN_EIN_SHAPE_RE = /\b(?:recipient(?:['’]s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:['’]s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?)|taxpayer\s+id(?:entification)?(?:\s+(?:number|no\.?))?)\s*[:#-]?\s*(\d{2}-\d{7})\b/gi;
-const LABELLED_NON_EMPLOYER_ID_RE = /\b(?:employee\s+id|participant\s+id|worker\s+id|student\s+id|claim\s+(?:number|no\.?|#)|case\s+(?:number|no\.?|#)|reference\s*(?:number|no\.?|#)|ref\.?\s*(?:number|no\.?|#))\s*[:#-]?\s*(\d{2}-\d{7}|\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?-?|\d{2,8}\.\d{2,6}-?)(?=\s|$|[,;.)])/gi;
+const LABELLED_NON_EMPLOYER_ID_RE = /\b(?:(?:employee|participant|worker|student|recipient|member|client|customer|taxpayer|borrower)(?:['’]s|s)?\s+(?:(?:id\s*\(?\s*)?ein\)?|id|number|no\.?|#)|document\s+id|claim\s+(?:number|no\.?|#)|case\s+(?:number|no\.?|#)|reference\s*(?:number|no\.?|#)|ref\.?\s*(?:number|no\.?|#)|(?<!(?:employer|payer|filer|lender|state|fed(?:eral)?)(?:['’]s|s)?\s+)id(?=\s*[:#]))\s*[:#]?\s*([-+]?(?:\d{2}-\d{7}|\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?[-+]?|\d{2,8}\.\d{2,6}[-+]?))(?=\s|$|[,;.)])/gi;
 const EIN_RE = /\b(\d{2})-(\d{7})\b/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const PHONE_PAREN_RE = /(?:\+?1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}\b/g;
@@ -426,13 +426,21 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.96, 'routing');
     }
 
-    // Labelled non-employer IDs with EIN or decimal shapes (kills F3: Employee ID 12-3456781, Participant ID 8421.9034)
+    // Labelled non-employer IDs with EIN or signed/decimal shapes; verify full label-to-value gap (P0-03..06, P1-01)
     for (const m of normText.matchAll(LABELLED_NON_EMPLOYER_ID_RE)) {
       const full = m[0];
       const val = m[1] ?? '';
-      const start = (m.index ?? 0) + full.lastIndexOf(val);
+      const mStart = m.index ?? 0;
+      const start = mStart + full.lastIndexOf(val);
       const toks = tokensForCharRange(line, start, start + val.length);
       if (!tokensInSameSegment(toks)) continue;
+      const labelToks = tokensForCharRange(line, mStart, start);
+      const lastLabel = labelToks[labelToks.length - 1];
+      const firstVal = toks[0];
+      if (lastLabel !== undefined && firstVal !== undefined) {
+        const kvGap = readingGapBetweenTokens(lastLabel, firstVal);
+        if (kvGap > Math.max(Math.max(lastLabel.fontSize, firstVal.fontSize, 8) * 8, 80)) continue;
+      }
       pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.96, 'labelled_id');
     }
 

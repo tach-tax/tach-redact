@@ -406,6 +406,7 @@ export async function redactPdf(
     inputAmountReads: obligations.amountReads,
     burnedTokenKeys: burnedKeys,
     pageTransforms: burned.pageTransforms,
+    emittedTokenBoxes: burned.emittedTokenBoxes,
     ocrPages: new Set(ocrOutcome.ocrPages),
   });
 

@@ -1,7 +1,8 @@
 import {
   EXPLICIT_CONTINUATION_RE,
   EXPLICIT_FORM_FOOTER_RE,
-  FORM_REFERENCE_LINE_RE,
+  buildReferenceFilteredLines,
+  isAffirmativeFormBodySegment,
   FULL_FORM_START_HEADER_RE,
   hasIndependentColumnBodyEvidence,
   FORM_SIGNATURES,
@@ -17,17 +18,14 @@ import type {
   PublicRedactionBox,
   RedactionCategory,
 } from './types.ts';
-
 /**
  * Form type detection, 2D partitioning, and 1-to-1 identifier floor accounting (zero cross-form borrowing).
  */
-
 export type FormType =
   | 'W-2' | '1099-B' | '1099-DIV' | '1099-INT' | '1099-NEC' | '1099-MISC'
   | '1099-R' | '1099-SA' | '1099-G' | '1099-K' | '1099-DA'
   | '1098' | '1098-T' | '1098-E' | '1095-A' | 'K-1'
   | 'RSU supplement' | '1040' | 'BROKERAGE_STATEMENT';
-
 export interface FormIdentifierFloor {
   readonly formType: FormType;
   readonly requireTin: boolean;
@@ -56,11 +54,8 @@ function isKnownFormType(label: string): label is FormType {
 /** Detects form types over eligible non-reference lines so `See instructions for Form 1040` never leaks in (P1-16). */
 export function detectFormTypesForPage(page: PageData): FormType[] {
   const found = new Set<FormType>();
-  const lines = groupTokensIntoLines(page.tokens);
-  const eligibleText = lines
-    .filter((l) => !FORM_REFERENCE_LINE_RE.test(l.text))
-    .map((l) => l.text)
-    .join(' ');
+  const eligibleLines = buildReferenceFilteredLines(groupTokensIntoLines(page.tokens));
+  const eligibleText = eligibleLines.map((l) => l.text).join(' ');
   for (const sig of FORM_SIGNATURES) {
     if (sig.re.test(eligibleText)) found.add(sig.label);
   }
@@ -194,7 +189,15 @@ function findHeaderOccurrencesOnLine(
     const start = m.index ?? 0;
     const tokIdx = line.tokenCharRanges.findIndex((r) => r.end > start);
     if (tokIdx < 0) continue;
-    const x = line.tokens[tokIdx]!.x;
+    let anchorTokIdx = tokIdx;
+    if (anchorTokIdx > 0) {
+      const prevT = line.tokens[anchorTokIdx - 1]!;
+      const curT = line.tokens[anchorTokIdx]!;
+      if (/^(?:form|schedule)$/i.test(prevT.str.trim()) && curT.x - (prevT.x + prevT.w) <= Math.max(prevT.fontSize * 1.8, 16)) {
+        anchorTokIdx -= 1;
+      }
+    }
+    const x = line.tokens[anchorTokIdx]!.x;
     const explicitCode = sig.explicitCodeRe.test(m[0]);
     if (!explicitCode && sig.boxCaptionRe !== undefined) {
       lineSegs ??= splitLineIntoSegments(line);
@@ -220,18 +223,15 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
   let prevForms = new Set<FormType>();
 
   for (const page of pages) {
-    const lines = groupTokensIntoLines(page.tokens);
-    const eligiblePageText = lines
-      .filter((l) => !FORM_REFERENCE_LINE_RE.test(l.text))
-      .map((l) => l.text)
-      .join(' ');
+    const rawLines = groupTokensIntoLines(page.tokens);
+    const lines = buildReferenceFilteredLines(rawLines);
+    const eligiblePageText = lines.map((l) => l.text).join(' ');
     const has1040OnPage = FORM_SIGNATURES.some((s) => s.label === '1040' && s.re.test(eligiblePageText));
 
     const rawHits: HeaderOccurrence[] = [];
     const captionHits: HeaderOccurrence[] = [];
     for (let li = 0; li < lines.length; li += 1) {
       const line = lines[li]!;
-      if (FORM_REFERENCE_LINE_RE.test(line.text)) continue;
       for (const sig of FORM_SIGNATURES) {
         if (!sig.re.test(line.text)) continue;
         const { real: occs, captions: capOccs } = findHeaderOccurrencesOnLine(line, sig);
@@ -277,7 +277,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
             const segInCol = (l: TextLine, refX: number): string[] =>
               splitLineIntoSegments(l).filter((s) => !multiCol || Math.abs(s[0]!.x - refX) < 160).map((s) => s.map((t) => t.str).join(' ').trim()).filter((t) => t.length > 0);
             // P1-15: Unified footer boilerplate check covers www.irs.gov/Form... & repeated Form (Rev. ...) footers!
-            const trailingBodyLines = lines.slice(li + 1).filter((nl) => segInCol(nl, occ.x).some((t) => !isFooterBoilerplateSegment(t)));
+            const trailingBodyLines = lines.slice(li + 1).filter((nl) => segInCol(nl, occ.x).some((t) => isAffirmativeFormBodySegment(t)));
             if (trailingBodyLines.length === 0 && (!crossColSinglePage || occ.y > lastRef.y + 120)) {
               const tinCapRe = /\b(?:ssn\b|social\s+security\s+(?:number\b|no(?:\.|\b)|#)|recipient['’]?s?\s+(?:tin|identification\s+number)\b|borrower['’]?s?\s+(?:tin|identification\s+number)\b)/i;
               const aboveFirst = lines.filter((ml) => ml.y < firstRef.y - 16 && segInCol(ml, firstRef.x).some((t) => !isFooterBoilerplateSegment(t) && !sig.re.test(t)));

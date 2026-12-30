@@ -1,12 +1,12 @@
 import {
   FUZZY_STREET_WORDS, NAME_GENERATIONAL_SUFFIXES, isTaxFormBoilerplate, normalizeTextDashesAndMasks,
 } from './captions.ts';
-import { extractPageAmountReads, reconcileDisplayedAmounts, type AmountRead, type OutputPageTransform } from './displayedAmount.ts';
+import { cloneAndFreezeAmountRead, extractPageAmountReads, reconcileDisplayedAmounts, type AmountRead, type OutputPageTransform } from './displayedAmount.ts';
 import { bboxFromToken, bboxIntersects, bboxOverlapArea } from './geometry.ts';
 import type { OutputDocumentInspection } from './outputAudit.ts';
 import { classifyPageTokens } from './tokenClass.ts';
 import type {
-  AuditVerdict, ClassifiedToken, LedgerSummary, PageData, PageToken,
+  AuditVerdict, BBox, ClassifiedToken, LedgerSummary, PageData, PageToken,
   RedactionSpan, ReviewItem, SelfAuditResult, TokenDisposition,
 } from './types.ts';
 export interface FrozenPreservationObligations {
@@ -62,7 +62,6 @@ export function freezePreservationObligations(
   const ambiguousKeysList: string[] = [];
   const valueTokens: PageToken[] = [];
   const amountReads: AmountRead[] = [];
-
   for (const page of pages) {
     const classified = Object.freeze(classifyPageTokens(page, options).map((c) => Object.freeze({ ...c })));
     classifiedEntries.push([page.pageIndex, classified]);
@@ -72,7 +71,6 @@ export function freezePreservationObligations(
     for (const entry of classified) {
       if (entry.tokenClass === 'identifier') identifierKeys.add(tokenKey(entry.page, entry.tokenIndex));
     }
-
     const pageAmounts = page.amountReads ?? extractPageAmountReads(page);
     for (const ar of pageAmounts) {
       const glyphs = ar.kind === 'amount' ? ar.amount.glyphs : ar.glyphKeys;
@@ -80,10 +78,9 @@ export function freezePreservationObligations(
         glyphs.every((k) => identifierKeys.has(k)) &&
         !(ar.kind === 'amount' && ar.amount.text.includes('$'));
       if (isLabelledNonDollarId) continue;
-      amountReads.push(ar);
+      amountReads.push(cloneAndFreezeAmountRead(ar));
       for (const k of glyphs) frozenValueKeysList.push(k);
     }
-
     for (const entry of classified) {
       const key = tokenKey(entry.page, entry.tokenIndex);
       const tok = byIdx.get(entry.tokenIndex);
@@ -99,7 +96,6 @@ export function freezePreservationObligations(
       }
     }
   }
-
   return Object.freeze({
     classifiedByPage: freezeReadonlyMap(classifiedEntries),
     frozenValueKeys: freezeReadonlySet(frozenValueKeysList),
@@ -108,7 +104,6 @@ export function freezePreservationObligations(
     amountReads: Object.freeze(amountReads),
   });
 }
-
 export function collectBurnedTokenKeys(
   pages: readonly PageData[],
   finalSpans: readonly RedactionSpan[],
@@ -294,7 +289,7 @@ export function findFuzzyPixelLeaks(
       let matched = false;
       for (const { category, raw: rv, parts, nameParts } of entries) {
         // REDACT-S1: No word list may EVER exempt a capitalized burned-name part (kills "Dear May", "Dear Page", "Dear Bo", "Attn: Garcia", "Dear Ms. Kim", "Attn: Connor"!).
-        if (startsCap && nameParts.length > 0 && (nameParts.includes(cand) || candSubParts.some((sp) => nameParts.includes(sp)))) {
+        if (nameParts.length > 0 && (startsCap || (cand.length >= 3 && !boilerplate)) && (nameParts.includes(cand) || candSubParts.some((sp) => nameParts.includes(sp) && (startsCap || (sp.length >= 3 && !isTaxFormBoilerplate(sp)))))) {
           matched = true;
           break;
         }
@@ -343,6 +338,7 @@ export interface ReconcileAuditOptions {
   readonly inputAmountReads?: readonly AmountRead[];
   readonly burnedTokenKeys?: ReadonlySet<string>;
   readonly pageTransforms?: ReadonlyMap<number, OutputPageTransform>;
+  readonly emittedTokenBoxes?: ReadonlyMap<string, BBox>;
   readonly ocrPages?: ReadonlySet<number>;
 }
 
@@ -409,10 +405,11 @@ export function reconcileOutputAudit(
         const rawCand = normalizeTextDashesAndMasks(tok.str.trim())
           .replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '')
           .replace(/['’]s$/i, '');
-        if (!/^\p{Lu}/u.test(rawCand)) continue;
+        const startsCap = /^\p{Lu}/u.test(rawCand);
         const candLower = rawCand.toLowerCase();
+        if (!startsCap && (candLower.length < 3 || isTaxFormBoilerplate(candLower))) continue;
         const subs = candLower.split(/[-'’]+/).filter((p) => p.length >= 2);
-        if (burnedNameParts.has(candLower) || subs.some((sp) => burnedNameParts.has(sp))) {
+        if (burnedNameParts.has(candLower) || subs.some((sp) => burnedNameParts.has(sp) && (startsCap || (sp.length >= 3 && !isTaxFormBoilerplate(sp))))) {
           burnedNamePartAmbiguous += 1;
           issues.push(`Burned NAME part remained capitalized in rebuilt output text on page ${page.pageIndex + 1}.`);
         }
@@ -460,7 +457,7 @@ export function reconcileOutputAudit(
       outAmountReads,
       opts.burnedTokenKeys ?? new Set<string>(),
       occludedKeys,
-      opts.pageTransforms !== undefined ? { pageTransforms: opts.pageTransforms } : undefined,
+      opts.pageTransforms !== undefined || opts.emittedTokenBoxes !== undefined ? { ...(opts.pageTransforms !== undefined ? { pageTransforms: opts.pageTransforms } : {}), ...(opts.emittedTokenBoxes !== undefined ? { emittedTokenBoxes: opts.emittedTokenBoxes } : {}) } : undefined,
     );
     unresolvedSignCount = recon.unresolvedSigns.length;
     amountSignMismatches = recon.mismatches.filter((m) => m.reason === 'sign_mismatch').length;

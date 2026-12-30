@@ -1,6 +1,6 @@
 import type { SurvivingPage, SurvivingToken } from './document.ts';
 import { AuditedDocument } from './finalize.ts';
-import { bboxUnion } from './geometry.ts';
+import { asRasterBBox, bboxUnion, rotateBBoxToUpright } from './geometry.ts';
 import type { BBox } from './types.ts';
 
 export interface AuditedPageView {
@@ -122,8 +122,22 @@ function rowsOf(tokens: readonly SurvivingToken[]): SurvivingToken[][] {
 }
 
 /** Plain text for local copy and paste, using only finalization-issued survivors. */
+export function toUprightSurvivingPage(page: SurvivingPage): SurvivingPage {
+  const rot = page.rotationDeg ?? 0;
+  if (rot === 0) return page;
+  const swapped = rot === 90 || rot === 270;
+  const width = swapped ? page.height : page.width;
+  const height = swapped ? page.width : page.height;
+  const tokens = page.tokens.map((t) => {
+    const up = rotateBBoxToUpright(asRasterBBox(t.rect), page.width, page.height, rot);
+    return { ...t, rect: { x: up.x, y: up.y, w: up.w, h: up.h } };
+  });
+  return { ...page, width, height, tokens };
+}
+
 export function formatAuditedText(doc: AuditedDocument): string {
-  return AuditedDocument.pagesOf(doc).map(page => {
+  return AuditedDocument.pagesOf(doc).map(rawPage => {
+    const page = toUprightSurvivingPage(rawPage);
     const lines = rowsOf(page.tokens).map(row => line(row).text);
     return [`Page ${page.pageIndex + 1}`, ...lines].join('\n');
   }).join('\n\n');
@@ -191,7 +205,8 @@ async function locateTables(page: SurvivingPage, ordered: SurvivingToken[], prov
 
 export async function buildAuditedLayout(doc: AuditedDocument, options: LayoutOptions = {}): Promise<AuditedLayout> {
   const pages: AuditedLayoutPage[] = [];
-  for (const page of AuditedDocument.pagesOf(doc)) {
+  for (const rawPage of AuditedDocument.pagesOf(doc)) {
+    const page = toUprightSurvivingPage(rawPage);
     const rows = rowsOf(page.tokens);
     const tables = options.layoutProvider
       ? await locateTables(page, rows.flat(), options.layoutProvider)

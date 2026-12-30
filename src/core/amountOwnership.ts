@@ -38,13 +38,14 @@ export function isFragConsumed(f: LexedLineFragment, consumed: ReadonlySet<numbe
 }
 
 export function classifyPrefix(norm: string): PrefixKind | null {
-  if (norm === '$') return 'dollar';
-  if (norm === '-') return 'minus';
-  if (norm === '-$' || norm === '$-') return 'minusDollar';
-  if (norm === '+') return 'plus';
-  if (norm === '+$' || norm === '$+') return 'plusDollar';
-  if (norm === '(') return 'openParen';
-  if (norm === '($' || norm === '$(') return 'openParenDollar';
+  const up = norm.toUpperCase();
+  if (up === '$' || up === 'USD' || up === 'US$') return 'dollar';
+  if (up === '-') return 'minus';
+  if (up === '-$' || up === '$-' || up === '-USD' || up === 'USD-' || up === '-US$' || up === 'US$-') return 'minusDollar';
+  if (up === '+') return 'plus';
+  if (up === '+$' || up === '$+' || up === '+USD' || up === 'USD+' || up === '+US$' || up === 'US$+') return 'plusDollar';
+  if (up === '(') return 'openParen';
+  if (up === '($' || up === '$(' || up === '(USD' || up === 'USD(' || up === '(US$' || up === 'US$(') return 'openParenDollar';
   return null;
 }
 
@@ -230,9 +231,11 @@ export function resolveAccountingExpression(
         }
       } else {
         const isCurrSign = pk1 === 'minusDollar' || pk1 === 'openParenDollar';
+        const isRowLeadMinus = pk1 === 'minus' && p1Idx === 0;
+        const minusLimit = isRowLeadMinus ? Math.max(tSize * 8, 80) : SIGN_GEOMETRY.leftAmbiguousMinusGap(tSize);
         if (
           (isCurrSign && gap1 <= SIGN_GEOMETRY.leftWideCurrencySignGap(tSize)) ||
-          (pk1 === 'minus' && gap1 <= SIGN_GEOMETRY.leftAmbiguousMinusGap(tSize)) ||
+          (pk1 === 'minus' && gap1 <= minusLimit) ||
           (pk1 === 'openParen' && gap1 <= SIGN_GEOMETRY.leftOpenParenAmbiguousGap(tSize))
         ) {
           prefixFrags.push(p1);
@@ -303,7 +306,12 @@ export function resolveAccountingExpression(
   if (signKind === 'none' && !ambiguousSignMark && i + 1 < frags.length) {
     const next = frags[i + 1]!;
     const nextGap = next.bbox.x - (frag.bbox.x + frag.bbox.w);
-    if (!isFragConsumed(next, consumed) && DETACHED_CLOSE_PAREN_RE.test(next.norm) && nextGap >= -2 && nextGap <= SIGN_GEOMETRY.trailingAmbiguousGap(tSize)) {
+    const trailingAccountingCue = /^(?:CR|DR|\(loss\)|\(cr\)|\(dr\))$/.test(next.text.trim()) || (next.text.trim().toLowerCase() === '(loss)');
+    if (!isFragConsumed(next, consumed) && trailingAccountingCue && nextGap >= -2 && nextGap <= Math.max(tSize * 2.0, 20)) {
+      glyphFrags.push(next);
+      ambiguousSignMark = true;
+      ambiguousZone = next.bbox;
+    } else if (!isFragConsumed(next, consumed) && DETACHED_CLOSE_PAREN_RE.test(next.norm) && nextGap >= -2 && nextGap <= SIGN_GEOMETRY.trailingAmbiguousGap(tSize)) {
       glyphFrags.push(next);
       ambiguousSignMark = true;
       ambiguousZone = next.bbox;

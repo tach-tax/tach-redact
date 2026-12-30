@@ -124,12 +124,15 @@ const DOLLAR_LIKE_RE = /^\(?-?\$?\d{1,3}(?:,\d{3})*(?:\.\d{2})\)?$/;
 const REGISTRATION_KEYWORD_RE = /\b(?:jt\s*ten|jtwros|jt\s*wros|wros|cust|utma|ugma|tod|pod|fbo|ira|roth\s+ira|ten\s+com|ttee|trustee|c\/f|jtten|ten\s+ent)\b/i;
 const PERSONAL_TRUST_RE = /\b(?:revocable|irrevocable|living|family\s+trust|grantor|testamentary|trustee|ttee|fbo|u\/a|dtd|estate\s+of)\b/i;
 
+const SPELLED_STREET_START_RE = /^(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\s+[\p{L}]/iu;
+
 function looksLikeStreetLine(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length < 4) return false;
   if (CITY_STATE_ZIP_RE.test(trimmed)) return false;
   if (STREET_START_RE.test(trimmed)) return true;
   if (SECONDARY_ADDR_LINE_RE.test(trimmed)) return true;
+  if (SPELLED_STREET_START_RE.test(trimmed) && STREET_SUFFIX_RE.test(trimmed)) return true;
   if (/\d/.test(trimmed) && STREET_SUFFIX_RE.test(trimmed) && !DOLLAR_LIKE_RE.test(trimmed)) return true;
   return false;
 }
@@ -578,10 +581,10 @@ function resolveAnchorValue(
     const cleanInlineText = cleanInline.map((t) => t.str).join(' ');
     const isColonLessBoilerplateContinuation =
       inlineColonToks.length === 0 &&
-      (/^(?:and|or|of|street|address|zip|code|initial|middle|first\s*name|last\s*name|see|instructions|including|\()/i.test(
+      (/^(?:and|or|of|street|address|zip|code|initial|middle|first\s*name|last\s*name|see|instructions|including|tin|ssn|number|city|town|state|province|country|foreign|telephone|\()/i.test(
         cleanInlineText,
       ) ||
-        isTaxFormBoilerplate(cleanInlineText));
+        (isTaxFormBoilerplate(cleanInlineText) && !/^[A-Z][\p{L}'’-]+(?:\s+[A-Z][\p{L}'’-]+){1,3}$/u.test(cleanInlineText)));
     if (
       cleanInline.length > 0 &&
       !isColonLessBoilerplateContinuation &&
@@ -664,13 +667,21 @@ function resolveAnchorValue(
   }
 
   if (rule.category === 'STREET_ADDRESS') {
-    if (inlineToks.length > 0 && looksLikeStreetLine(inlineText)) {
+    const isExplicitAddrValue = (t: string): boolean => {
+      const s = t.trim();
+      if (s.length < 3 || s.startsWith('(') || CITY_STATE_ZIP_RE.test(s) || DOLLAR_LIKE_RE.test(s)) return false;
+      if (/^\[REDACTED:/i.test(s) || /^(?:n\/a|none|see\s+instructions|box\s+\d|line\s+\d|city,?\s*town|state|zip|country|foreign|if\s+same)/i.test(s)) return false;
+      if (/\b(?:number\s+and\s+street|apt\.?\s*no|if\s+you\s+have|p\.?o\.?\s*box,?\s*see|city,?\s*town|securing\s+mortgage|same\s+as|check\s+if|mailing\s+address|street\s+address|home\s+address)\b/i.test(s)) return false;
+      if (looksLikeStreetLine(s)) return true;
+      return !rule.isIssuerSide && /[\p{L}]{2,}/u.test(s) && (STREET_SUFFIX_RE.test(s) || !isTaxFormBoilerplate(s));
+    };
+    if (inlineToks.length > 0 && (looksLikeStreetLine(inlineText) || (inlineColonToks.length > 0 && isExplicitAddrValue(inlineText)))) {
       addSpatialSpan(out, counter, anchor.page, 'STREET_ADDRESS', inlineToks, 0.93, rule.id);
       return;
     }
     const below = findSegmentsBelow(anchor, allSegments, 3, true);
     for (const b of below) {
-      if (looksLikeStreetLine(b.text)) {
+      if (isExplicitAddrValue(b.text)) {
         addSpatialSpan(out, counter, anchor.page, 'STREET_ADDRESS', b.tokens, 0.92, rule.id);
       } else if (CITY_STATE_ZIP_RE.test(b.text.trim())) {
         break;

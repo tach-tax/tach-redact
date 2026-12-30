@@ -2,6 +2,7 @@
 // Processes PDF bytes strictly in memory with zero outbound network requests.
 
 import * as pdfjsWorkerModule from 'pdfjs-dist/build/pdf.worker.min.mjs';
+import { sealRelease } from '../core/finalize.ts';
 import { redactPdf } from '../core/pipeline.ts';
 import {
   EXPECTED_ENG_TRAINEDDATA_SHA256,
@@ -229,14 +230,14 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
   // Sealed release boundary: ONLY `verified` and fidelity-only `review` (`privacyUncertain: false`)
   // produce any previews or retain job bytes in worker memory. `blocked` and `privacyUncertain: true`
   // return reasons + report ONLY (zero PDF bytes, zero text, zero preview PNGs).
-  const canPreviewOutput =
-    result.verdict === 'verified' || (result.verdict === 'review' && !result.privacyUncertain);
+  const sealed = sealRelease(result);
+  const canPreviewOutput = sealed.verdict === 'verified' || sealed.verdict === 'review';
 
   const beforePreviewPngs: ArrayBuffer[] = [];
   const afterPreviewPngs: ArrayBuffer[] = [];
 
   if (canPreviewOutput) {
-    const outBytes = result.verdict === 'verified' ? result.pdf : result.previewPdf;
+    const outBytes = sealed.verdict === 'verified' ? sealed.pdf : sealed.preview;
     // Stage initial previews BEFORE inserting into storedJobs so a failed preview rolls back cleanly!
     if (result.report.pageCount > 0) {
       postProgress(jobId, 'preview', 'Rendering page 1 preview...');

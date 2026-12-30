@@ -168,6 +168,8 @@ export function parseBareAmountWithCurrency(
     comp = parseMoneyComponents(`${norm[0]}$${norm.slice(1)}`, ocrUsed);
   } else if (norm.endsWith('-') && norm.length >= 2 && BARE_NUMERIC_CORE_RE.test(norm.slice(0, -1))) {
     comp = parseMoneyComponents(`$${norm}`, ocrUsed);
+  } else if (norm.startsWith('(') && norm.endsWith(')') && BARE_NUMERIC_CORE_RE.test(norm.slice(1, -1).trim())) {
+    comp = parseMoneyComponents(`($${norm.slice(1, -1).trim()})`, ocrUsed);
   }
   return comp !== null ? { ...comp, hasDollar: false } : null;
 }
@@ -226,6 +228,8 @@ function canJoinNumericFragments(leftNorm: string, rightNorm: string): boolean {
   }
   // Case D: "$1,250." + "50" or "$1,250." + "50)"
   if (leftNorm.endsWith('.') && /\d\.$/.test(leftNorm) && /^\d[\d\-)]*$/.test(rightNorm)) return true;
+  // Case E: "$1,250.5" + "9" (split fractional cent digit, P0-10)
+  if (/\.\d$/.test(leftNorm) && /^\d[\-)]*$/.test(rightNorm)) return true;
   return false;
 }
 

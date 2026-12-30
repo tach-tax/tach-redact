@@ -1,3 +1,4 @@
+import { extractSurvivingAmountReads } from './displayedAmount.ts';
 import { bboxUnion } from './geometry.ts';
 import type { AuditedLayoutPage } from './layout.ts';
 import type { SurvivingToken } from './document.ts';
@@ -63,7 +64,10 @@ const NON_CALENDAR_META_SPAN_RE = new RegExp(
 );
 
 const NON_CALENDAR_CTX_RE =
-  /©|\(c\)|\b(?:rev\s*[.:]?|revised|revision|omb\s+no\.?|cat\.?\s*no\.?|copyright|printed|effective|expires?|updated|version)\b/i;
+  /©|\(c\)|\b(?:rev\s*[.:]?|revised|revision|omb\s+no\.?|cat\.?\s*no\.?|copyright|printed|effective|expires?|updated|version|dept\.?|department|box|line|control|code|account|acct|id|no\.?|#)\b/i;
+const STACKED_META_LABEL_RE =
+  /©|\(c\)|\b(?:copyright|omb\s+no\.?|cat\.?\s*no\.?|printed|effective|expires?|updated|version)\b/i;
+const CURRENCY_PREFIX_TOK_RE = /^(?:\$|usd|us\$|[-+]\$|\$-|\(\$)$/i;
 
 const EXPLICIT_CALENDAR_LABEL_RE = /\b(?:for\s+calendar\s+year|calendar\s+year|tax\s+year)\b/i;
 const FORM_TITLE_RE = /\b(?:form\s+)?(?:w\s*[-–]?\s*2|1099\s*[-–]?\s*[a-z]+)\b/i;
@@ -167,6 +171,21 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
   const out: PageYearToken[] = [];
   const consumedTokenIds = new Set<number>();
 
+  // Pass 0 (Astra P0-16): Reserve ALL monetary expression tokens (and currency-prefixed tokens) so money NEVER becomes a tax year!
+  const ocrUsed = page.ocrUsed === true || page.tokens.some((t) => t.source === 'ocr');
+  for (const entry of extractSurvivingAmountReads(page.tokens, page.pageIndex, page.width, page.height, ocrUsed)) {
+    for (const t of entry.tokens) consumedTokenIds.add(t.id);
+  }
+  for (const { tokens } of rows) {
+    for (let ti = 1; ti < tokens.length; ti += 1) {
+      const prev = tokens[ti - 1]!;
+      const cur = tokens[ti]!;
+      if (CURRENCY_PREFIX_TOK_RE.test(prev.text.trim()) && cur.rect.x - (prev.rect.x + prev.rect.w) <= Math.max(prev.rect.h * 6, 60)) {
+        consumedTokenIds.add(cur.id);
+      }
+    }
+  }
+
   // Pass 1: Reserve ALL RevisionDate spans (single-line and cross-line wrapped) + non-calendar metadata spans.
   for (let ri = 0; ri < rows.length; ri += 1) {
     const { line, tokens } = rows[ri]!;
@@ -192,8 +211,33 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       const mStart = m.index ?? 0;
       const mEnd = mStart + m[0].length;
       const spanTokens = ranges.filter((r) => r.end > mStart && r.start < mEnd).map((r) => r.token);
-      if (spanTokens.length === 0 || spanHasColumnGap(spanTokens, false)) continue;
+      if (spanTokens.length === 0) continue;
+      // Astra P0-17: Allow separated same-row metadata years (`Copyright` at x=340, `2024` at x=451) up to 150pt with no intervening token!
+      let blocked = false;
+      for (let si = 1; si < spanTokens.length; si += 1) {
+        const gap = spanTokens[si]!.rect.x - (spanTokens[si - 1]!.rect.x + spanTokens[si - 1]!.rect.w);
+        if (gap > 150) { blocked = true; break; }
+      }
+      if (blocked) continue;
       for (const t of spanTokens) consumedTokenIds.add(t.id);
+    }
+
+    // Stacked metadata labels (Astra P0-17): `Copyright` / `©` / `OMB` / `Cat.` above `20xx` in same column!
+    for (let ti = 0; ti < tokens.length; ti += 1) {
+      const mt = tokens[ti]!;
+      if (!STACKED_META_LABEL_RE.test(mt.text)) continue;
+      for (let k = ri + 1; k < Math.min(rows.length, ri + 4); k += 1) {
+        const nr = rows[k]!;
+        for (const nt of nr.tokens) {
+          if (consumedTokenIds.has(nt.id)) continue;
+          const dy = nt.rect.y - (mt.rect.y + mt.rect.h);
+          if (dy < -4 || dy > 24) continue;
+          if (nt.rect.x + nt.rect.w >= mt.rect.x - 16 && nt.rect.x <= mt.rect.x + mt.rect.w + 40) {
+            const clean = nt.text.replace(/^[( 	]+|[) 	:.,]+$/g, '');
+            if (/^(?:19|20)\d{2}$/.test(clean)) consumedTokenIds.add(nt.id);
+          }
+        }
+      }
     }
 
     // Wrapped cross-line revision date: "(Rev. January" / "2024)"
@@ -288,6 +332,24 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
         const candidates: SurvivingToken[] = [];
         for (let k = ri + 1; k < Math.min(rows.length, ri + 6); k += 1) {
           const nextRow = rows[k]!;
+          const colToks = nextRow.tokens.filter(
+            (t) =>
+              t.rect.y - (labelRect.y + labelRect.h) >= -4 &&
+              t.rect.y - (labelRect.y + labelRect.h) <= Math.max(labelRect.h * 3.5, 34) &&
+              t.rect.x + t.rect.w >= labelRect.x - 16 &&
+              t.rect.x <= labelRect.x + labelRect.w + 24,
+          );
+          if (
+            colToks.some(
+              (t) =>
+                STACKED_META_LABEL_RE.test(t.text) ||
+                (!consumedTokenIds.has(t.id) &&
+                  (NON_CALENDAR_CTX_RE.test(t.text) ||
+                    (/^\d{1,2}[a-g]?$/i.test(t.text.trim()) && colToks.some((o) => /[A-Za-z]{3,}/.test(o.text))))),
+            )
+          ) {
+            break;
+          }
           for (let ni = 0; ni < nextRow.tokens.length; ni += 1) {
             const t = nextRow.tokens[ni]!;
             if (consumedTokenIds.has(t.id) || hasUnmatchedCloseParen(nextRow.tokens, ni)) continue;
@@ -319,12 +381,29 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
 
     // 2b. Form title line year (e.g. "Form W-2 2025", "Form 1099-INT (Rev. January 2024) 2025").
     if (FORM_TITLE_RE.test(line.text)) {
+      const titleRanges = buildCharRanges(line.text, tokens);
+      const titleMatch = FORM_TITLE_RE.exec(line.text);
+      const titleToks = titleMatch
+        ? titleRanges.filter((r) => r.end > (titleMatch.index ?? 0) && r.start < (titleMatch.index ?? 0) + titleMatch[0].length).map((r) => r.token)
+        : [];
+      const titleRight = titleToks.length > 0 ? Math.max(...titleToks.map((tt) => tt.rect.x + tt.rect.w)) : line.bounds.x;
       for (let ti = 0; ti < tokens.length; ti += 1) {
         const t = tokens[ti]!;
         if (consumedTokenIds.has(t.id) || hasUnmatchedCloseParen(tokens, ti)) continue;
         const clean = t.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
         if (!YEAR_TOKEN_RE.test(clean)) continue;
         if (hasUnconsumedNonCalendarContext(tokens, ti, consumedTokenIds)) continue;
+        // Reject years sitting in a separate trailing metadata/column block (e.g. `Dept 2034`, `Copyright ... 2024`, Opus P2-2/Astra P0-17).
+        const prevUnconsumed = ti > 0 ? tokens[ti - 1]! : undefined;
+        const hasSeparatedNonTitlePrefix =
+          prevUnconsumed !== undefined &&
+          !consumedTokenIds.has(prevUnconsumed.id) &&
+          prevUnconsumed.rect.x > titleRight + 24 &&
+          t.rect.x - (prevUnconsumed.rect.x + prevUnconsumed.rect.w) <= Math.max(t.rect.h * 2.5, 24) &&
+          !/^(?:w-?2|1099(?:-[a-z]+)?|1098(?:-[a-z]+)?|statement|income|dividends|distributions|compensation|tax|year|copy|[a-z])$/i.test(
+            prevUnconsumed.text.replace(/[:.,()]/g, ''),
+          );
+        if (hasSeparatedNonTitlePrefix) continue;
         consumedTokenIds.add(t.id);
         out.push({
           kind: 'calendarYear',

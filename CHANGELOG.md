@@ -4,6 +4,15 @@ All notable changes to `@tach-tax/redact` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-30
+
+### Security, Correctness & Architecture (M10 Hardening)
+- **REDACT-S1 (Positive disclosure & independent witness):** Enforced AST-verified witness independence (`outputWitness.ts`, `outputAudit.ts`, `witnessChecks.ts`, `pdfStructure.ts`), evidence-outranks-exemptions for non-employer ID labels (including signed/decimal/EIN/offset-column shapes), spelled-out and anchored property addresses, tax-vocabulary role names, and case-insensitive compound surname reconciliation.
+- **REDACT-S2 (Canonical monetary syntax & sign ownership):** Modularized `displayedAmount.ts` (`moneySyntax.ts`, `amountOwnership.ts`, `signInk.ts`, `amountReconciliation.ts`), adding `USD`/`US$` currency prefix handling, unified raster/textual sign-uncertainty envelopes, trailing accounting markers (`CR`/`DR`/`(loss)`), split-token accounting and fractional-cent handling, exact emitted-run reconciliation across 0°/90°/180°/270° rotations, and deep-frozen preservation obligations.
+- **REDACT-S3/S4 (Manifest ownership & multi-form isolation):** Extracted `manifestAnchors.ts`, `formCells.ts`, `formFooters.ts`, and `prepare.ts` with 2D manifest partitioning, pre-region atomic amount extraction, 1099-INT/1099-DIV/1099-NEC Box 4 extraction, value-column header & pre-printed `$` handling, segment-level/wrapped reference filtering, and upright reading-frame projection for rotated pages.
+- **REDACT-S5 (Sealed release boundary):** Enforced canonical `sealRelease` validation across `buildRedactWorkerResponse` and `workerEntry.ts` before staging previews, retaining job bytes, or serializing verified/fidelity-review payloads.
+- **REDACT-S6 (Calendar-year ownership):** Extracted `yearRoles.ts` with compile-time branded `CalendarYear` vs `RevisionDate`, monetary-token reservation, and stacked/separated metadata-year exclusion.
+
 ### Added
 - `tach-redact prepare` reviews verified W-2 and 1099 figures locally and releases JSON only after batch approval.
 - `--layout-json` and `--text-stdout` use only verified surviving text. Optional local layout commands supply boxes only.

@@ -23,6 +23,7 @@ export interface OutputPageTransform {
 
 export interface ReconcileDisplayedAmountsOptions {
   readonly pageTransforms?: ReadonlyMap<number, OutputPageTransform>;
+  readonly emittedTokenBoxes?: ReadonlyMap<string, BBox>;
 }
 
 export interface AmountReconciliationResult {
@@ -117,7 +118,7 @@ function groupIntoRowBands<T extends { readonly box: BBox }>(items: readonly T[]
     let bestDiff = Infinity;
     for (const band of bands) {
       const bandCy = band.y + band.h * 0.5;
-      const tol = Math.max(Math.min(band.h, item.box.h) * 0.65, 6);
+      const tol = Math.min(Math.min(band.h, item.box.h) * 0.55, 5);
       const diff = Math.abs(cy - bandCy);
       if (diff <= tol && diff < bestDiff) {
         bestDiff = diff;
@@ -251,8 +252,11 @@ export function reconcileDisplayedAmounts(
       mismatches.push({ input: amt, reason: 'burned' });
       continue;
     }
+    const emittedCore =
+      options?.emittedTokenBoxes?.get(amt.glyphs[amt.glyphs.length - 1]!) ??
+      options?.emittedTokenBoxes?.get(amt.glyphs[0]!);
     const xform = options?.pageTransforms?.get(amt.page);
-    const box = xform !== undefined ? projectUprightBoxToOutput(amt.coreBBox, xform) : amt.coreBBox;
+    const box = emittedCore ?? (xform !== undefined ? projectUprightBoxToOutput(amt.coreBBox, xform) : amt.coreBBox);
     activeInputs.push({ idx: activeInputs.length, amount: amt, box });
   }
 

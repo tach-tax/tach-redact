@@ -62,6 +62,7 @@ export const STREET_SUFFIX_WORD_RE =
 
 export const STREET_DIRECTIONAL_RE = /^(?:N|S|E|W|NE|NW|SE|SW)$/i;
 export const STREET_ORDINAL_RE = /^\d{1,3}(?:st|nd|rd|th)$/i;
+export const NUMBER_WORD_RE = /^(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)$/i;
 export const PO_OR_UNIT_PREFIX_RE = /^(?:apt\.?|apartment|unit|ste\.?|suite|fl\.?|floor|bldg\.?|building|rm\.?|room|lot)$/i;
 
 export const MONTH_NAME_RE =

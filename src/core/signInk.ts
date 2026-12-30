@@ -29,9 +29,9 @@ export const SIGN_GEOMETRY = {
   closeParenGap: (tSize: number): number => Math.max(tSize * 1.5, 16),
   signGlyphWidth: (tSize: number): number => Math.max(tSize * 0.9, 8),
   leftRasterZoneWidth: (tSize: number): number =>
-    SIGN_GEOMETRY.leftSignGap(tSize) + SIGN_GEOMETRY.signGlyphWidth(tSize),
+    SIGN_GEOMETRY.leftAmbiguousMinusGap(tSize) + SIGN_GEOMETRY.signGlyphWidth(tSize),
   trailingRasterZoneWidth: (tSize: number): number =>
-    Math.max(tSize * 2.2, 22) + SIGN_GEOMETRY.signGlyphWidth(tSize),
+    SIGN_GEOMETRY.trailingAmbiguousGap(tSize) + SIGN_GEOMETRY.signGlyphWidth(tSize),
 } as const;
 
 const SIGN_CHECK_LUMA_THRESHOLD = 244;
@@ -99,7 +99,7 @@ function hasSolidDarkSignStroke(data: Uint8Array, f: OrientedFrame): boolean {
   const ru = f.u1 - f.u0;
   const rv = f.v1 - f.v0;
   const darkAt = (u: number, v: number): boolean => (data[f.idx(u, v)] ?? 255) <= SOLID_DARK_LUMA_THRESHOLD;
-  const minURun = Math.max(ru + 4, Math.round(20 * f.scaleU));
+  const minURun = Math.max(12, Math.round(20 * f.scaleU));
   const minVRun = rv + Math.max(3, Math.round(rv * 0.25));
   const isLongU = (u: number, v: number): boolean => {
     let lo = u, hi = u;
@@ -108,9 +108,19 @@ function hasSolidDarkSignStroke(data: Uint8Array, f: OrientedFrame): boolean {
     return hi - lo + 1 >= minURun;
   };
   const isLongV = (u: number, v: number): boolean => {
-    let lo = v, hi = v;
-    while (lo > 0 && hi - lo + 1 < minVRun && darkAt(u, lo - 1)) lo -= 1;
-    while (hi + 1 < f.vMax && hi - lo + 1 < minVRun && darkAt(u, hi + 1)) hi += 1;
+    let lo = v, hi = v, uLo = u, uHi = u;
+    while (lo > 0 && hi - lo + 1 < minVRun) {
+      if (darkAt(uLo, lo - 1)) { lo -= 1; }
+      else if (uLo > 0 && darkAt(uLo - 1, lo - 1)) { uLo -= 1; lo -= 1; }
+      else if (uLo + 1 < f.uMax && darkAt(uLo + 1, lo - 1)) { uLo += 1; lo -= 1; }
+      else break;
+    }
+    while (hi + 1 < f.vMax && hi - lo + 1 < minVRun) {
+      if (darkAt(uHi, hi + 1)) { hi += 1; }
+      else if (uHi > 0 && darkAt(uHi - 1, hi + 1)) { uHi -= 1; hi += 1; }
+      else if (uHi + 1 < f.uMax && darkAt(uHi + 1, hi + 1)) { uHi += 1; hi += 1; }
+      else break;
+    }
     return hi - lo + 1 >= minVRun;
   };
 
@@ -198,6 +208,7 @@ export function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boo
   };
 
   const borderU = new Uint8Array(ru);
+  const border2d = new Uint8Array(ru * rv);
   for (let u = f.u0; u < f.u1; u += 1) {
     const du = u - f.u0;
     if (isShadedFillU(du)) continue;
@@ -211,9 +222,44 @@ export function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boo
     }
     if (neighborBg === 0) neighborBg = paperLuma;
     const cCut = neighborBg <= SIGN_CHECK_LUMA_THRESHOLD ? Math.max(140, Math.round(neighborBg - 18)) : ruleThresh;
-    let covered = 0;
-    for (let v = vLo; v <= vHi; v += 1) if ((data[f.idx(u, v)] ?? 255) <= cCut) covered += 1;
-    if (covered >= (vHi - vLo + 1) * 0.85) borderU[du] = 1;
+    const vMid = (f.v0 + f.v1) >> 1;
+    const isWall = (uu: number, vv: number): boolean => (data[f.idx(uu, vv)] ?? 255) <= cCut;
+    if (isWall(u, vMid)) {
+      const path: [number, number][] = [[u, vMid]];
+      let lo = vMid, hi = vMid, uLo = u, uHi = u;
+      while (lo > vLo) {
+        if (isWall(uLo, lo - 1)) lo -= 1;
+        else if (uLo > 0 && isWall(uLo - 1, lo - 1)) { uLo -= 1; lo -= 1; }
+        else if (uLo + 1 < f.uMax && isWall(uLo + 1, lo - 1)) { uLo += 1; lo -= 1; }
+        else if (lo - 2 >= vLo && isWall(uLo, lo - 2)) lo -= 2;
+        else break;
+        path.push([uLo, lo]);
+      }
+      while (hi < vHi) {
+        if (isWall(uHi, hi + 1)) hi += 1;
+        else if (uHi > 0 && isWall(uHi - 1, hi + 1)) { uHi -= 1; hi += 1; }
+        else if (uHi + 1 < f.uMax && isWall(uHi + 1, hi + 1)) { uHi += 1; hi += 1; }
+        else if (hi + 2 <= vHi && isWall(uHi, hi + 2)) hi += 2;
+        else break;
+        path.push([uHi, hi]);
+      }
+      if (hi - lo + 1 >= (vHi - vLo + 1) * 0.85) {
+        borderU[du] = 1;
+        for (const [pu, pv] of path) {
+          if (pv >= f.v0 && pv < f.v1) {
+            const rowOff = (pv - f.v0) * ru;
+            if (pu >= f.u0 && pu < f.u1) border2d[rowOff + (pu - f.u0)] = 1;
+            // Mask faint anti-aliased fringe on skewed light-gray cell walls without touching solid dark bisecting signs!
+            if (pu - 1 >= f.u0 && pu - 1 < f.u1 && (data[f.idx(pu - 1, pv)] ?? 255) > 175) {
+              border2d[rowOff + (pu - 1 - f.u0)] = 1;
+            }
+            if (pu + 1 >= f.u0 && pu + 1 < f.u1 && (data[f.idx(pu + 1, pv)] ?? 255) > 175) {
+              border2d[rowOff + (pu + 1 - f.u0)] = 1;
+            }
+          }
+        }
+      }
+    }
   }
 
   const shadedRuleCache = new Map<number, boolean>();
@@ -283,7 +329,7 @@ export function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boo
     const bv = (v - midV0) * ru;
     for (let u = f.u0; u < f.u1; u += 1) {
       const du = u - f.u0;
-      if (borderU[du] === 1) continue;
+      if (borderU[du] === 1 || border2d[(v - f.v0) * ru + du] === 1) continue;
       const idx = f.idx(u, v);
       const val = data[idx] ?? 255;
       const isInk = uShaded[du] === 1
@@ -295,12 +341,12 @@ export function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boo
   for (let v = midV0; v < midV1; v += 1) {
     const bv = (v - midV0) * ru;
     for (let du = 0; du < ru; du += 1) {
-      if (borderU[du] !== 1) continue;
+      if (borderU[du] !== 1 && border2d[(v - f.v0) * ru + du] !== 1) continue;
       const val = data[f.idx(f.u0 + du, v)] ?? 255;
       const cut = uShaded[du] === 1 ? uLocalCut[du]! : contrastCutoff;
       if (val > cut) continue;
-      const hasL = (du > 0 && bandGrid[bv + du - 1] === 1) || (du > 1 && bandGrid[bv + du - 2] === 1);
-      const hasR = (du + 1 < ru && bandGrid[bv + du + 1] === 1) || (du + 2 < ru && bandGrid[bv + du + 2] === 1);
+      const hasL = (du > 0 && bandGrid[bv + du - 1] === 1) || (du > 1 && bandGrid[bv + du - 2] === 1) || (du > 2 && bandGrid[bv + du - 3] === 1);
+      const hasR = (du + 1 < ru && bandGrid[bv + du + 1] === 1) || (du + 2 < ru && bandGrid[bv + du + 2] === 1) || (du + 3 < ru && bandGrid[bv + du + 3] === 1);
       if (hasL && hasR) bandGrid[bv + du] = 1;
     }
   }

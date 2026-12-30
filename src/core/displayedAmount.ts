@@ -110,6 +110,11 @@ function freezeDisplayedAmount(amt: DisplayedAmount): AmountRead {
   });
 }
 
+/** Deeply clones and freezes any cached or external `AmountRead` so obligations never share mutable refs (P1-08). */
+export function cloneAndFreezeAmountRead(ar: AmountRead): AmountRead {
+  return ar.kind === 'amount' ? freezeDisplayedAmount(ar.amount) : freezeUnresolvedSign(ar);
+}
+
 function freezeUnresolvedSign(u: UnresolvedSignAmount): UnresolvedSignAmount {
   return Object.freeze({
     ...u,
@@ -178,14 +183,28 @@ export function extractPageAmountReads(
       const rightIdx = frags.indexOf(rightmost) + 1;
       const rightNeighbor = rightIdx < frags.length ? frags[rightIdx] : undefined;
 
-      const wideDollarLeft =
+      const leftIsCurrency =
         leftNeighbor !== undefined &&
-        leftNeighbor.norm === '$' &&
-        leftmost.bbox.x - (leftNeighbor.bbox.x + leftNeighbor.bbox.w) <= 80;
+        (leftNeighbor.norm === '$' || /^us\$?$/i.test(leftNeighbor.norm) || /^usd$/i.test(leftNeighbor.norm));
+      const wideDollarLeft =
+        leftIsCurrency &&
+        leftmost.bbox.x - (leftNeighbor.bbox.x + leftNeighbor.bbox.w) <= SIGN_GEOMETRY.leftWideCurrencySignGap(tSize);
+      const glyphIdxSet = new Set(glyphTokens.map((t) => t.tokenIndex));
+      let anyLeftOverlapRight = leftNeighbor !== undefined ? leftNeighbor.bbox.x + leftNeighbor.bbox.w + 1.5 : 0;
+      let anyRightOverlapLeft = rightNeighbor !== undefined ? rightNeighbor.bbox.x - 1.5 : page.width;
+      for (const vt of visible) {
+        if (glyphIdxSet.has(vt.tokenIndex)) continue;
+        if (vt.y < leftmost.bbox.y + leftmost.bbox.h + 1.5 && vt.y + vt.h > leftmost.bbox.y - 1.5 && vt.x + vt.w <= leftmost.bbox.x + 1.5) {
+          anyLeftOverlapRight = Math.max(anyLeftOverlapRight, vt.x + vt.w + 1.5);
+        }
+        if (vt.y < rightmost.bbox.y + rightmost.bbox.h + 1.5 && vt.y + vt.h > rightmost.bbox.y - 1.5 && vt.x >= rightmost.bbox.x + rightmost.bbox.w - 1.5) {
+          anyRightOverlapLeft = Math.min(anyRightOverlapLeft, vt.x - 1.5);
+        }
+      }
       const maxZoneW = SIGN_GEOMETRY.leftRasterZoneWidth(tSize);
       const minX = wideDollarLeft
-        ? Math.max(0, leftNeighbor.bbox.x + leftNeighbor.bbox.w + 1.0)
-        : Math.max(0, leftmost.bbox.x - maxZoneW, leftNeighbor !== undefined ? leftNeighbor.bbox.x + leftNeighbor.bbox.w + 1.5 : 0);
+        ? Math.max(0, leftNeighbor.bbox.x + leftNeighbor.bbox.w + 1.0, anyLeftOverlapRight)
+        : Math.max(0, leftmost.bbox.x - maxZoneW, anyLeftOverlapRight);
       const signZone: BBox = {
         x: minX,
         y: leftmost.bbox.y,
@@ -200,7 +219,7 @@ export function extractPageAmountReads(
       const maxTrailRight = Math.min(
         page.width,
         trailX + SIGN_GEOMETRY.trailingRasterZoneWidth(tSize),
-        rightNeighbor !== undefined ? rightNeighbor.bbox.x - 1.5 : page.width,
+        anyRightOverlapLeft,
       );
       const trailingSignZone: BBox | undefined =
         maxTrailRight - trailX >= 3 ? { x: trailX, y: rightmost.bbox.y, w: maxTrailRight - trailX, h: rightmost.bbox.h } : undefined;

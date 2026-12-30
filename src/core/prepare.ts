@@ -184,16 +184,29 @@ function extractPage(
     return [];
   }
 
+  // Astra P0-13: Construct canonical page-wide signed atomic amounts BEFORE any region filtering!
+  const pageCanonicalReads = extractSurvivingAmountReads(
+    page.tokens,
+    page.pageIndex,
+    page.width,
+    page.height,
+    ocrUsed,
+  );
   const pageForms = new Set<PreparedFormType>();
   for (const region of regions) {
     const { formType, formInstance, bounds } = region;
     pageForms.add(formType);
-    const regionTokens = regions.length === 1 ? page.tokens : page.tokens.filter((t) => tokenInRegion(t, bounds));
+    // Astra P0-12: ALWAYS enforce region bounds whenever bounds are strictly smaller than the full page!
+    const isFullPage =
+      bounds.x <= 0.5 &&
+      bounds.y <= 0.5 &&
+      bounds.x + bounds.w >= page.width - 0.5 &&
+      bounds.y + bounds.h >= page.height - 0.5;
+    const regionTokens = isFullPage ? page.tokens : page.tokens.filter((t) => tokenInRegion(t, bounds));
     const regionIdSet = new Set(regionTokens.map((t) => t.id));
-    const regionRows =
-      regions.length === 1
-        ? allRows
-        : allRows.map((r) => r.filter((t) => regionIdSet.has(t.id))).filter((r) => r.length > 0);
+    const regionRows = isFullPage
+      ? allRows
+      : allRows.map((r) => r.filter((t) => regionIdSet.has(t.id))).filter((r) => r.length > 0);
 
     const manifest = FORM_MANIFESTS[formType];
     const cells = resolveManifestCells(
@@ -205,6 +218,7 @@ function extractPage(
       page.height,
       bounds,
       ocrUsed,
+      pageCanonicalReads,
     );
 
     const targetSpecs = manifest.boxes.filter((b) => b.extract);

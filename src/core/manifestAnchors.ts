@@ -37,6 +37,8 @@ const NON_CELL_BANNER_RE =
   /^(?:form\s+(?:w-?2|1099|1098|1040)|copy\s+[a-z0-9]|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|omb\s+no|cat\.?\s*no|for\s+(?:calendar|tax)\s+year|\[?redacted)/i;
 const WRAPPED_CONTINUATION_RE =
   /^(?:withheld|withholding|compensation|comp\.?|distributions?|dividends?|interest|tax|wages|tips|paid|income|penalty|gain|code|other|and|or|of|for|from|\(see\b)/i;
+export const GENERIC_VALUE_COL_HEADER_RE =
+  /^(?:amount(?:\s*\(\s*(?:\$|usd)\s*\))?|dollars?|value|usd|box\s+amount|reported\s+amount)$/i;
 
 /** True iff `text` is a pure monetary amount, partial paren amount, or sign/currency token (NOT a glued `Label:$amt`). */
 export function isMoneyOrSignToken(text: string, ocrUsed = false): boolean {
@@ -55,7 +57,7 @@ export function isMoneyOrSignToken(text: string, ocrUsed = false): boolean {
 /** True iff `text` looks like malformed/unparsed monetary evidence (`$1,2O0.00`, `$1,25.00`, `-$`, `($500`). */
 export function isMalformedMoneyCandidate(text: string): boolean {
   const norm = normalizeMoneySignText(text.trim());
-  if (norm.length === 0) return false;
+  if (norm.length === 0 || norm === '$') return false;
   if (norm.includes('$')) return true;
   if (/^\(?[-+]?(?:\d+[OoIl]\d*(?:,\d+)*|\d{1,3}(?:,\d{1,2})+)\.\d{1,2}\)?$/.test(norm)) return true;
   if (/\d{1,3}(?:,\d{3})+|\d+\.\d{2}/.test(norm)) return true;
@@ -212,22 +214,23 @@ export function discoverManifestAnchors(
             splitLabeledMoneyToken(seg[capEnd]!.text, ocrUsed) !== null);
         if (/\p{L}/u.test(capText) && !NON_CELL_BANNER_RE.test(capText) && !/^(?:usd|dollars?)$/i.test(capText)) {
           const rect = capToks.length === 1 ? capToks[0]!.rect : bboxUnion(capToks.map((t) => t.rect));
-          // Check whether this line completes or continues an incomplete manifest anchor directly above (P1-10)!
-          const parent = !hasMoneyAfter
-            ? [...anchors]
-                .reverse()
-                .find(
-                  (a) =>
-                    a.spec.box !== '__caption__' &&
-                    !a.exactMatch &&
-                    Math.abs(rect.x - a.x) <= 24 &&
-                    rect.y >= a.labelBottom - 2 &&
-                    rect.y - a.labelBottom <= Math.max(a.h * 1.5, 12),
-                )
-            : undefined;
+          // Reassemble wrapped manifest captions even when shorter caption already matched OR money follows (Astra P1-09)!
+          const parent = [...anchors]
+            .reverse()
+            .find(
+              (a) =>
+                a.spec.box !== '__caption__' &&
+                Math.abs(rect.x - a.x) <= 24 &&
+                rect.y >= a.labelBottom - 2 &&
+                rect.y - a.labelBottom <= Math.max(a.h * 1.5, 12),
+            );
           const combinedLabel = parent !== undefined ? `${parent.labelText} ${capText}`.replace(/\s*[:.]$/, '').trim() : '';
           const completesParent = parent !== undefined && parent.spec.pattern.test(combinedLabel);
-          const continuesParent = parent !== undefined && (completesParent || WRAPPED_CONTINUATION_RE.test(capText));
+          const continuesParent =
+            parent !== undefined &&
+            (parent.exactMatch
+              ? completesParent && !hasMoneyAfter && WRAPPED_CONTINUATION_RE.test(capText)
+              : completesParent || (!hasMoneyAfter && WRAPPED_CONTINUATION_RE.test(capText)));
           if (parent !== undefined && continuesParent) {
             parent.labelText = combinedLabel;
             parent.labelBottom = Math.max(parent.labelBottom, rect.y + rect.h);

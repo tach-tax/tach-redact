@@ -2,19 +2,17 @@ import {
   BIRTH_CUE_RE, EMPLOYER_STATE_ID_LINE_RE, FINANCIAL_DATE_ROW_RE, INLINE_ACCOUNT_RE, INLINE_DOB_RE,
   INLINE_NAME_RE, INLINE_PHONE_RE, INLINE_PREPARED_FOR_RE, INLINE_SSN_RE, IRS_FORM_TOKEN_RE,
   MASKED_ALL_X_RE, MONTH_NAME_RE, NON_ACCOUNT_CODE_PREFIX_RE, NON_INLINE_ACCOUNT_WORDS,
-  NUMERIC_IRS_FORM_RE, OMB_LINE_RE, PLAIN_PROSE_WORD_RE, PO_OR_UNIT_PREFIX_RE, PUNCT_ONLY_RE,
+  NUMBER_WORD_RE, NUMERIC_IRS_FORM_RE, OMB_LINE_RE, PLAIN_PROSE_WORD_RE, PO_OR_UNIT_PREFIX_RE, PUNCT_ONLY_RE,
   RAW_MASK_GLYPH_RE, SEGMENT_IDENTIFIER_CUE_RE, STREET_DIRECTIONAL_RE, STREET_ORDINAL_RE,
   STREET_SUFFIX_WORD_RE, TAX_BOILERPLATE_WORDS, TAX_YEAR_RE, US_STATE_CODES, US_STATE_NAMES,
-  hasLegalEntitySuffixSimple, isRedactedMarker, isTaxFormBoilerplate, isValidAbaRouting,
+  hasLegalEntitySuffixSimple, isRedactedMarker, isValidAbaRouting,
   isValidCusip, isValidIban, isValidIsin, normalizeTextDashesAndMasks,
 } from './captions.ts';
 import { decide, type KeepProof, type Signal } from './disclosurePolicy.ts';
-import { parseMoneyToken, type DisplayedAmountId } from './displayedAmount.ts';
+import { extractPageAmountReads, parseMoneyToken, type DisplayedAmountId } from './displayedAmount.ts';
 import { bboxFromToken, columnCaptionAbove, groupTokensIntoLines, readingGapBetweenTokens, splitLineIntoSegments, type TextLine } from './geometry.ts';
 import type { ClassifiedToken, PageData, PageToken, RedactionCategory, TokenClass, ValueTokenKind } from './types.ts';
-
 /** Pure default-`ambiguous` token classifier backed by total `decide(signals, proofs)` (REDACT-S1). */
-
 const DOLLAR_RE = /^\(?[-−+]?\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+\.\d{2})\)?$|^\(?[-−+]?\$\d+(?:\.\d{1,2})?\)?$|^\$(?:[-−+]|\()(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\)?$|^\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+\.\d{2})[-−]$|^\$\d+(?:\.\d{1,2})?[-−]$/;
 const PERCENT_RE = /^[-+]?\d+(?:\.\d+)?%$/;
 const DECIMAL_QTY_RE = /^[-+]?\d{1,3}(?:,\d{3})*\.\d{3,8}$|^\d+\.\d{3,8}$/;
@@ -35,11 +33,9 @@ const BOX_CODE_RE = /^(?:\d{1,2}[a-g]?|\d{1,2}[A-G]?)$/;
 const PAGE_GLUED_RE = /^(?:page\d{1,3}|of\d{1,3})$/i;
 const FORM_GLUED_RE = /^form[.\s-]?(?:w-?2[cg]?|w-?4|w-?9|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|1040(?:-[a-z]+)?|1042-s|8949|5498(?:-sa)?|k-1)$/i;
 const UNIT_ALNUM_RE = /^(?:\d{1,3}[A-Za-z]|[A-Za-z]\d{1,3})$/;
-
-const EMPLOYER_EIN_CTX_RE = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|id|identification|ein)\b|(?<!\b(?:employee|participant|worker|student|taxpayer|recipient|borrower|member|client|customer)(?:['’]s|s)?\s+)\bfed(?:eral)?\s*id\b|\bein\b/i;
+const EMPLOYER_EIN_CTX_RE = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|id|identification|ein)\b|(?<!\b(?:employee|participant|worker|student|taxpayer|recipient|borrower|member|client|customer|spouse|dependent|beneficiary|payee)(?:['’]s|s)?\s+(?:(?:id|tin|tax|fed(?:eral)?)\s+){0,2}\(?)(?:\bfed(?:eral)?\s*id\b|\bein\b)/i;
 const KNOWN_ISSUER_INSTITUTION_RE = /^(?:edward\s+jones|charles\s+schwab|fidelity|vanguard|morgan\s+stanley|goldman\s+sachs|merrill\s+lynch|jpmorgan|wells\s+fargo|bank\s+of\s+america|citibank|e\*?trade|robinhood|betterment|wealthfront|raymond\s+james|ameriprise)(?:\s+[&a-z.,]+){0,3}$/i;
-const NON_EMPLOYER_ID_LABEL_RE =
-  /\b(?:(?:employee|participant|worker|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security)(?:['’]s|s)?\s*(?:(?:(?:tax|fed(?:eral)?)\s+)?id(?:entification\s*(?:number|no\.?|#))?|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)|\b(?:ssn|tin|itin)\b)(?=\s|$|:|#)/i;
+const NON_EMPLOYER_ID_LABEL_RE = /\b(?:(?:employee|participant|worker|student|claim|case|taxpayer|recipient|borrower|member|client|customer|reference|ref\.?|file|serial|tracking|confirmation|control|loan|policy|social\s+security|document)(?:['’]s|s)?\s*(?:(?:id\s*\(?\s*)?ein\)?|(?:(?:tax|fed(?:eral)?)\s+)?id(?:entification\s*(?:number|no\.?|#))?|identifier|number|no\.?|#|code)|(?:badge|clock)(?:\s*(?:id|number|no\.?|#))?|(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)|(?<!(?:employer|payer|filer|lender|state|fed(?:eral)?)(?:['’]s|s)?\s+)id(?=\s*[:#])|\b(?:ssn|tin|itin)\b)(?=\s|$|:|#|\))/i;
 const ACCOUNT_COLON_RE = /\b(?:account|acct\.?|a\/c)\s*[:#]/gi;
 const VALUE_PROSE_RE = /\b(?:value|balance|cash|total|amount|equity|net|gross|interest|dividends?|yield|gain|loss|income|fees?|charges?|cost|basis|proceeds)(?:\s+\w+){0,2}\s+(?:of|in|from|for|on|per|by)\b/i;
 function lastAccountColonEnd(text: string): number {
@@ -55,30 +51,26 @@ function lastMatchEnd(re: RegExp, text: string): number {
   return best;
 }
 const ROLE_INLINE_NAME_RE = /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer|beneficiary|payee|borrower)(?:['’]s|s)?\s+name|spouse|preparer|beneficiary|dependent)\s*[:#]\s*(.+)$/i;
+const ROLE_COLONLESS_NAME_RE = /\b(?:employee|recipient|taxpayer|spouse|dependent|preparer|beneficiary|payee|borrower)(?:['’]s|s)?\s+name\s+([A-Z][\p{L}'’-]+(?:\s+[A-Z][\p{L}'’-]+){1,3})$/u;
 const SALUTATION_NAME_RE = /(?:^|\s)(?:dear(?:\s+(?:mr\.?|mrs\.?|ms\.?|miss|dr\.?))?|attn\s*:|attention\s*:|hello)\s+([A-Z][\p{L}'’-]{1,28}(?:\s+[A-Z][\p{L}'’-]{1,28})?)/iu;
 const ISSUER_HEADER_RE = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+name\b/i;
 const IRS_TEMPLATE_TOKEN_RE = /^(?:www\.irs\.gov\/form[a-z0-9-]+|(?:1[0-2]|0?[1-9])-(?:19|20)\d{2}|199A|1250|1202|897|28%|2[a-f]|1[a-b])$/i;
 const IRS_TEMPLATE_LINE_RE = /\b(?:unrecap\.?\s*sec\.?\s*1250\b|section\s+1202\b|collectibles\s*\(28%\)|section\s+897\b|section\s+199a\b|(?:rev\s*\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[.,]*(?:\s*,)?(?:\s+\d{1,2}\s*,?)?|\d{1,2})[-/\s]+\d{4}\b|www\.irs\.gov\/form[a-z0-9-]*\b|cat\.?\s*no(?:\.|\b)|omb(?:\s+(?:no(?:\.|\b)|number\b))?\s*[:#]?\s*1545-\d{4}(?:\s*,\s*1545-\d{4})*\b)/gi;
-
 function stripEdgePunct(s: string): string { return s.trim().replace(/^[,;:()[\]"'‘’“”]+|[,;:()[\]"'‘’“”]+$/g, ''); }
-
 function isItin(d: string): boolean {
   if (d.length !== 9 || !d.startsWith('9')) return false;
   const g = Number.parseInt(d.slice(3, 5), 10);
   return (g >= 50 && g <= 65) || (g >= 70 && g <= 88) || (g >= 90 && g <= 92) || (g >= 94 && g <= 99);
 }
-
 function sameHorizontalSegment(tokens: readonly PageToken[]): boolean {
   for (let i = 1; i < tokens.length; i += 1) {
     if (readingGapBetweenTokens(tokens[i - 1]!, tokens[i]!) > Math.max(tokens[i - 1]!.fontSize * 1.8, 16)) return false;
   }
   return true;
 }
-
 function lineHasSameSegmentRange(line: TextLine, start: number, end: number): PageToken[] {
   return line.tokens.filter((_, i) => line.tokenCharRanges[i]!.end > start && line.tokenCharRanges[i]!.start < end);
 }
-
 function getLocalSegmentAround(lineTokens: readonly PageToken[], idx: number): { readonly segTokens: readonly PageToken[]; readonly localIdx: number } {
   let start = idx, end = idx + 1;
   while (start > 0 && readingGapBetweenTokens(lineTokens[start - 1]!, lineTokens[start]!) <= Math.max(lineTokens[start - 1]!.fontSize * 1.8, 16)) start -= 1;
@@ -94,7 +86,6 @@ function isHouseNumberInStreetRun(segTokens: readonly PageToken[], localIdx: num
   const first = after[0] ?? '';
   return STREET_DIRECTIONAL_RE.test(first) || STREET_ORDINAL_RE.test(first) || /^[A-Za-z][A-Za-z.'’-]{1,20}$/.test(first);
 }
-
 function isPrecededByUsState(segTokens: readonly PageToken[], localIdx: number, segHasIdCue: boolean): boolean {
   if (localIdx < 2) return false;
   const rawState = segTokens[localIdx - 1]!.str.trim();
@@ -105,10 +96,8 @@ function isPrecededByUsState(segTokens: readonly PageToken[], localIdx: number, 
   if (!segHasIdCue && !endsDot && US_STATE_CODES.has(stateTok) && stateTok !== 'ID' && /^[A-Za-z]{2,}$/.test(stripEdgePunct(beforeStateRaw))) return true;
   return localIdx >= 3 && US_STATE_NAMES.has(`${stripEdgePunct(segTokens[localIdx - 2]!.str)} ${stateTok}`.toLowerCase()) && segTokens[localIdx - 3]!.str.trim().endsWith(',');
 }
-
 const PURE_CITY_STATE_ZIP_RE = /^[A-Za-z][A-Za-z .'-]{1,28},?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$/;
 const NON_ISSUER_ADDR_WORD_RE = /\b(?:residence|address|home|mailing|insured|customer|owner|beneficiary|taxpayer|employee|recipient|borrower|spouse|dependent)\b/i;
-
 function isPositiveIssuerStreetLine(colText: string): boolean {
   const t = colText.trim();
   if (NON_ISSUER_ADDR_WORD_RE.test(t) || /\b(?:property|mortgage|wages|interest|dividends|securing)\b/i.test(t) || /:/.test(t)) return false;
@@ -116,7 +105,6 @@ function isPositiveIssuerStreetLine(colText: string): boolean {
   const words = t.split(/\s+/).map(stripEdgePunct);
   return /^(?:\d{1,6}[A-Za-z]?|one|two|three)$/i.test(words[0] ?? '') && words.slice(1).some((w) => STREET_SUFFIX_WORD_RE.test(w));
 }
-
 function findIssuerBlockTokenIndices(lines: readonly TextLine[]): ReadonlySet<number> {
   const out = new Set<number>();
   for (let i = 0; i < lines.length; i += 1) {
@@ -155,7 +143,6 @@ function findIssuerBlockTokenIndices(lines: readonly TextLine[]): ReadonlySet<nu
   }
   return out;
 }
-
 function markInlineIdentifiersOnLine(
   line: TextLine,
   redactEin: boolean,
@@ -170,7 +157,6 @@ function markInlineIdentifiersOnLine(
       if (!inlineTags.has(tok.tokenIndex)) inlineTags.set(tok.tokenIndex, { category, reason });
     }
   };
-
   const tagMatch = (m: RegExpMatchArray, category: RedactionCategory, reason: string): void => {
     const val = m[1] ?? '', start = (m.index ?? 0) + m[0].lastIndexOf(val);
     tagRange(start, start + val.length, category, reason);
@@ -190,7 +176,6 @@ function markInlineIdentifiersOnLine(
     if (NON_INLINE_ACCOUNT_WORDS.has(val.split(/\s+/)[0]?.toLowerCase() ?? '') || TAX_YEAR_RE.test(val) || DOLLAR_RE.test(val) || DATE_NUMERIC_RE.test(val) || val.replace(/\D/g, '').length < 2) continue;
     tagMatch(m, 'ACCOUNT_NUMBER', 'inline_account');
   }
-
   for (let i = 0; i + 1 < line.tokens.length; i += 1) {
     const a = line.tokens[i]!, b = line.tokens[i + 1]!;
     if (/^\(\d{3}\)$/.test(a.str.trim()) && /^\d{3}[-.]\d{4}[,;.]?$/.test(normalizeTextDashesAndMasks(b.str.trim())) && sameHorizontalSegment([a, b])) {
@@ -205,30 +190,28 @@ function markInlineIdentifiersOnLine(
       for (const tok of [a, b, c]) if (!inlineTags.has(tok.tokenIndex)) inlineTags.set(tok.tokenIndex, { category: cat, reason: 'spaced_ssn' });
     }
   }
-
-  const scanInlineNames = (text: string, tagFn: (s: number, e: number, r: string) => void): void => {
-    const nm = ROLE_INLINE_NAME_RE.exec(text) ?? INLINE_NAME_RE.exec(text);
+  const scanInlineNames = (text: string, allowColonLess: boolean, tagFn: (s: number, e: number, r: string) => void): void => {
+    const nm = ROLE_INLINE_NAME_RE.exec(text) ?? (allowColonLess ? ROLE_COLONLESS_NAME_RE.exec(text) : null) ?? INLINE_NAME_RE.exec(text);
     if (nm?.[1] !== undefined) {
       const rhs = nm[1].trim();
-      if (rhs.length >= 2 && !isRedactedMarker(rhs) && !DOLLAR_RE.test(rhs) && !/^\d+$/.test(rhs) && !/^(?:n\/a|none|see\s+instructions|optional|required|box\b|line\b|and\s+(?:address|middle|initial|zip)|address\b|social\s+security)/i.test(rhs))
+      if (rhs.length >= 2 && !isRedactedMarker(rhs) && !DOLLAR_RE.test(rhs) && !/^\d+$/.test(rhs) && !/^(?:n\/a|none|see\s+instructions|optional|required|box\b|line\b|and\s+(?:address|middle|initial|zip)|(?:street\s+)?address\b|(?:employee|recipient|payer|employer|lender|borrower|filer|taxpayer)(?:['’]s|s)?\b|social\s+security|tin\b|ssn\b|ein\b|street\b|city\b|state\b|zip\b)/i.test(rhs))
         tagFn((nm.index ?? 0) + nm[0].lastIndexOf(nm[1]), (nm.index ?? 0) + nm[0].lastIndexOf(nm[1]) + nm[1].length, 'inline_name');
     }
     const sm = SALUTATION_NAME_RE.exec(text);
     if (sm?.[1] !== undefined && !isRedactedMarker(sm[1]) && !/^(?:taxpayer|employee|recipient|sir|madam|customer|client)$/i.test(sm[1]))
       tagFn((sm.index ?? 0) + sm[0].lastIndexOf(sm[1]), (sm.index ?? 0) + sm[0].lastIndexOf(sm[1]) + sm[1].length, 'salutation_name');
     const pm = INLINE_PREPARED_FOR_RE.exec(text);
-    if (pm?.[1] !== undefined && !isTaxFormBoilerplate(pm[1]) && !hasLegalEntitySuffixSimple(pm[1]))
+    if (pm?.[1] !== undefined && !hasLegalEntitySuffixSimple(pm[1]) && !/^(?:n\/a|none|taxpayer|employee|recipient|federal|state|local|your\s+records|internal\s+revenue|department\s+of|instructions|information)\b/i.test(pm[1].trim()))
       tagFn((pm.index ?? 0) + pm[0].lastIndexOf(pm[1]), (pm.index ?? 0) + pm[0].lastIndexOf(pm[1]) + pm[1].length, 'inline_name');
   };
-  scanInlineNames(line.text, (s, e, r) => tagRange(s, e, 'NAME', r));
+  scanInlineNames(line.text, false, (s, e, r) => tagRange(s, e, 'NAME', r));
   for (const seg of splitLineIntoSegments(line)) {
-    scanInlineNames(seg.map((t) => t.str).join(' '), (s, e, r) => {
+    scanInlineNames(seg.map((t) => t.str).join(' '), true, (s, e, r) => {
       let off = 0;
       for (const tok of seg) { const tEnd = off + tok.str.length; if (tEnd > s && off < e && !isRedactedMarker(tok.str) && !inlineTags.has(tok.tokenIndex)) inlineTags.set(tok.tokenIndex, { category: 'NAME', reason: r }); off = tEnd + 1; }
     });
   }
 }
-
 function markAmbiguousDigitRunsOnLine(line: TextLine, out: Map<number, string>, pageHasBirthCue: boolean): void {
   if (!OMB_LINE_RE.test(line.text)) {
     let runToks: PageToken[] = [], runDigits = 0;
@@ -245,7 +228,6 @@ function markAmbiguousDigitRunsOnLine(line: TextLine, out: Map<number, string>, 
       } else { flushComb(); if (isComb) { runToks.push(tok); runDigits = (s.match(/\d/g) ?? []).length; } }
     }
     flushComb();
-
     let grpToks: PageToken[] = [], grpDigits = 0;
     const flushGrp = (): void => {
       if (grpToks.length >= 3 && grpDigits >= 10 && grpDigits <= 19) for (const t of grpToks) if (!out.has(t.tokenIndex)) out.set(t.tokenIndex, 'grouped_digits');
@@ -261,7 +243,6 @@ function markAmbiguousDigitRunsOnLine(line: TextLine, out: Map<number, string>, 
     }
     flushGrp();
   }
-
   const isRevBefore = (idx: number): boolean => {
     const p1 = line.tokens[idx - 1];
     if (!p1 || !sameHorizontalSegment([p1, line.tokens[idx]!])) return false;
@@ -288,7 +269,6 @@ function markAmbiguousDigitRunsOnLine(line: TextLine, out: Map<number, string>, 
     else if (line.tokens.length === 1 && yearToks.length === 1) out.set(yearToks[0]!.tokenIndex, 'year_near_birth_cue');
   }
 }
-
 function classifySingleToken(
   tok: PageToken,
   idxInLine: number,
@@ -300,19 +280,18 @@ function classifySingleToken(
   aboveCaption: string,
   inlineTag: { readonly category: RedactionCategory; readonly reason: string } | undefined,
   ambiguousRunReason: string | undefined,
+  amountTokenIndices: ReadonlySet<number>,
+  rowLeftIdCue: boolean,
 ): { readonly tokenClass: TokenClass; readonly reason: string; readonly valueKind?: ValueTokenKind; readonly identifierKind?: RedactionCategory } {
   const raw = tok.str.trim();
   const clean = stripEdgePunct(raw);
   const norm = normalizeTextDashesAndMasks(clean);
   const upper = norm.toUpperCase();
   const { segTokens, localIdx } = getLocalSegmentAround(line.tokens, idxInLine);
-
   if (isRedactedMarker(raw)) return { tokenClass: 'structural', reason: 'redacted_marker' };
-
   // Collect ALL signals and ALL KeepProofs BEFORE deciding via total `decide(signals, proofs)`!
   const signals: Signal[] = [];
   const proofs: KeepProof[] = [];
-
   const segText = segTokens.map((t) => t.str).join(' ');
   let prefixStart = 0;
   for (let k = localIdx - 1; k >= 0; k -= 1) {
@@ -329,8 +308,9 @@ function classifySingleToken(
   const empEnd = lastMatchEnd(EMPLOYER_EIN_CTX_RE, prefixText);
   const prefixExplicitEnd = lastMatchEnd(NON_EMPLOYER_ID_LABEL_RE, prefixNoEmp), prefixAcctEnd = lastAccountColonEnd(prefixNoEmp);
   const nonEmpEnd = Math.max(prefixExplicitEnd, prefixAcctEnd);
-  const hasEmployerEinCue = (empEnd >= 0 && empEnd >= nonEmpEnd) || (EMPLOYER_EIN_CTX_RE.test(aboveCaption) && nonEmpEnd < 0 && !aboveHasIdCue);
-  const sameLineIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (nonEmpEnd >= 0 || /\bending\s+in\b/i.test(prefixText));
+  const hasPosEmpRole = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\b/i.test(prefixText) || /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\b/i.test(aboveCaption);
+  const hasEmployerEinCue = (empEnd >= 0 && (hasPosEmpRole ? empEnd >= nonEmpEnd : nonEmpEnd < 0 && !aboveHasIdCue && !rowLeftIdCue)) || (EMPLOYER_EIN_CTX_RE.test(aboveCaption) && nonEmpEnd < 0 && !aboveHasIdCue && !rowLeftIdCue);
+  const sameLineIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (nonEmpEnd >= 0 || rowLeftIdCue || /\bending\s+in\b/i.test(prefixText));
   const explicitIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (sameLineIdCue || aboveHasIdCue);
   const bareAcctOnly = prefixExplicitEnd < 0 && !/\bending\s+in\b/i.test(prefixText) && !aboveExplicit && (prefixAcctEnd >= 0 || aboveAcct);
   const segHasIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (sameLineIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
@@ -339,9 +319,7 @@ function classifySingleToken(
   const segTokCs = segTokStart + tok.str.length - tok.str.replace(/^[\s,;:()[\]"'‘’“”]+/, '').length;
   const segTokCe = segTokStart + tok.str.replace(/[\s,;:()[\]"'‘’“”]+$/, '').length;
   const tokInIrsTemplate = [...segText.replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, '-').matchAll(IRS_TEMPLATE_LINE_RE)].some((m) => segTokCs >= (m.index ?? 0) && segTokCe <= (m.index ?? 0) + m[0].length);
-
   if (inIssuerBlock) proofs.push({ kind: 'issuerBlock', label: 'issuer_header' });
-
   if (inlineTag !== undefined) {
     if (inlineTag.category === 'NAME') signals.push({ kind: 'label', role: 'person', reason: inlineTag.reason });
     else if (inlineTag.category === 'STREET_ADDRESS') signals.push({ kind: 'label', role: 'address', reason: inlineTag.reason });
@@ -365,16 +343,19 @@ function classifySingleToken(
   if (ZIP_EXT_ONLY_RE.test(norm) && localIdx > 0 && ZIP5_RE.test(stripEdgePunct(segTokens[localIdx - 1]!.str)) && isPrecededByUsState(segTokens, localIdx - 1, segHasIdCue)) signals.push({ kind: 'shape', category: 'STREET_ADDRESS', reason: 'zip_plus4_suffix' });
   if (STRUCTURED_HYPHEN_ID_RE.test(upper) && !NON_ACCOUNT_CODE_PREFIX_RE.test(upper) && !IRS_FORM_TOKEN_RE.test(upper)) signals.push({ kind: 'shape', category: 'ACCOUNT_NUMBER', reason: 'structured_account_shape' });
   if (ALPHA_PREFIX_ID_RE.test(upper) && !isValidIsin(upper) && !IRS_FORM_TOKEN_RE.test(upper)) signals.push({ kind: 'shape', category: 'ACCOUNT_NUMBER', reason: 'alpha_account_shape' });
-
   // F3 + Opus P1-1: Explicit non-employer ID label signal on EIN, decimal, comma-grouped, or trailing-dash values (bare ungrouped integers stay ambiguous!).
-  if (explicitIdCue && /\d/.test(norm) && !/^\(?[-+]?\$/.test(raw) && !(localIdx > 0 && segTokens[localIdx - 1]!.str.trim() === '$') && !(ZIP5_RE.test(clean) && isPrecededByUsState(segTokens, localIdx, false)) && !(bareAcctOnly && /^(?:\d{1,3}(?:,\d{3})+|\d{1,4})\.\d{2}[-−]?$/.test(clean)) &&
-      (EIN_TOKEN_RE.test(norm) || DECIMAL_QTY_RE.test(clean) || /^\d+\.\d+[-−]?$/.test(clean) || /^\d{1,3}(?:,\d{3})+(?:\.\d+)?[-−]?$/.test(clean))) {
+  const unsignedNorm = norm.replace(/^[-+]+|[-+]+$/g, '');
+  if (explicitIdCue && /\d/.test(norm) && !raw.includes('$') && !(localIdx > 0 && segTokens[localIdx - 1]!.str.trim() === '$') && !(ZIP5_RE.test(clean) && isPrecededByUsState(segTokens, localIdx, false)) && !(bareAcctOnly && /^(?:\d{1,3}(?:,\d{3})+|\d{1,4})\.\d{2}$/.test(unsignedNorm)) &&
+      (EIN_TOKEN_RE.test(unsignedNorm) || DECIMAL_QTY_RE.test(unsignedNorm) || /^\d+\.\d+$/.test(unsignedNorm) || /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(unsignedNorm))) {
     signals.push({ kind: 'label', role: 'id', reason: 'labelled_id_value' });
   }
-
   // F1 + Opus P0-2: Street address run (including lettered house numbers like "12A Oak Street") BEFORE box-code rules!
-  if (/^\d{1,5}[A-Za-z]?$/.test(clean) && isHouseNumberInStreetRun(segTokens, localIdx)) {
+  if ((/^\d{1,5}[A-Za-z]?$/.test(clean) || NUMBER_WORD_RE.test(clean)) && isHouseNumberInStreetRun(segTokens, localIdx)) {
     signals.push({ kind: 'streetRun', reason: 'street_house_number' });
+  }
+  const explicitAddrAbove = !inIssuerBlock && /\b(?:property\s+securing|address\s+of\s+property|address\s+or\s+description\s+of\s+property|home\s+address|street\s+address|mailing\s+address|residence\s+address)\b/i.test(aboveCaption) && !/\b(?:employer|payer|filer|lender)(?:['’]s|s)?\b/i.test(aboveCaption);
+  if (explicitAddrAbove && /[A-Za-z]{2,}/.test(clean) && !DOLLAR_RE.test(raw) && !isRedactedMarker(raw) && !US_STATE_CODES.has(clean) && (STREET_SUFFIX_WORD_RE.test(clean) || segTokens.some((st) => STREET_SUFFIX_WORD_RE.test(stripEdgePunct(st.str))))) {
+    signals.push({ kind: 'label', role: 'address', reason: 'labelled_property_address' });
   }
   if (UNIT_ALNUM_RE.test(clean) && localIdx > 0 && PO_OR_UNIT_PREFIX_RE.test(stripEdgePunct(segTokens[localIdx - 1]!.str))) {
     signals.push({ kind: 'streetRun', reason: 'street_unit_designator' });
@@ -391,7 +372,7 @@ function classifySingleToken(
   }
   if (ambiguousRunReason !== undefined) return { tokenClass: 'ambiguous', reason: ambiguousRunReason };
   const isDetachedDollarAmt = localIdx > 0 && segTokens[localIdx - 1]!.str.trim() === '$' && /^\d+(?:,\d{3})*(?:\.\d{1,2})?$/.test(clean);
-  if (parseMoneyToken(raw, ocrUsed) !== null || isDetachedDollarAmt) {
+  if (parseMoneyToken(raw, ocrUsed) !== null || isDetachedDollarAmt || amountTokenIndices.has(tok.tokenIndex)) {
     const amtProof: KeepProof = { kind: 'amount', amount: `amt:${tok.page}:${tok.tokenIndex}` as DisplayedAmountId };
     if (decide([], [amtProof], { redactEin }).kind === 'keep') return { tokenClass: 'value', reason: 'dollar_amount', valueKind: 'dollar' };
   }
@@ -440,12 +421,13 @@ function classifySingleToken(
     const prevWord = localIdx > 0 ? stripEdgePunct(segTokens[localIdx - 1]!.str) : '';
     const nextWord = localIdx + 1 < segTokens.length ? stripEdgePunct(segTokens[localIdx + 1]!.str) : '';
     const explicitBoxPrefix = /^(?:box|line|part|page|copy|schedule|form|code|w-?2|1099|1040|1098|1095)$/i.test(prevWord);
+    const prevIsMoney = localIdx > 0 && /^\d$/.test(clean) && /\.\d$/.test(segTokens[localIdx - 1]!.str.trim());
+    const isKnownBoxKeyword = /^(?:of|wages|federal|state|local|social|medicare|tips|code|other|total|ordinary|qualified|foreign|interest|dividends|proceeds|cost|basis|acquired|sold|tax|withheld|allocated|dependent|nonqualified|wash|sale|short|long|gross|address|mortgage|nonemployee|compensation|nondividend|cash|noncash|exempt|exempt-interest|tax-exempt|bond|market|early|specified|fatca|investment|unrecap|section|collectibles)$/i.test(nextWord);
     const hasStructuralNeighbor =
       explicitBoxPrefix ||
-      (!segHasIdOrBirthCue && (
-        /^of$/i.test(prevWord) ||
-        /^(?:of|wages|federal|state|local|social|medicare|tips|code|other|total|ordinary|qualified|foreign|interest|dividends|proceeds|cost|basis|acquired|sold|tax|withheld|allocated|dependent|nonqualified|wash|sale|short|long|gross|address|mortgage|nonemployee|nondividend|cash|noncash|exempt|exempt-interest|tax-exempt|bond|market|early|specified|fatca|investment|unrecap|section|collectibles)$/i.test(nextWord) ||
-        (localIdx === 0 && nextWord.length >= 2 && /[A-Za-z]{2,}/.test(nextWord))
+      (!prevIsMoney && !segHasBirthCue && (
+        isKnownBoxKeyword ||
+        (!segHasIdOrBirthCue && !aboveHasIdCue && (/^of$/i.test(prevWord) || (localIdx === 0 && nextWord.length >= 2 && /[A-Za-z]{2,}/.test(nextWord))))
       ));
     if (hasStructuralNeighbor) return { tokenClass: 'structural', reason: 'box_or_line_number' };
   }
@@ -470,19 +452,37 @@ export function classifyPageTokens(
   const issuerTokens = findIssuerBlockTokenIndices(lines);
   const pageHasBirthCue = lines.some((l) => BIRTH_CUE_RE.test(l.text));
 
+  const amountTokenIndices = new Set<number>();
+  for (const ar of page.amountReads ?? extractPageAmountReads(page)) {
+    if (ar.kind === 'amount') for (const k of ar.amount.glyphs) amountTokenIndices.add(Number(k.split(':')[1]));
+  }
   const results: ClassifiedToken[] = [];
   for (let li = 0; li < lines.length; li += 1) {
     const line = lines[li]!;
+    const segs = splitLineIntoSegments(line);
     const inlineTags = new Map<number, { readonly category: RedactionCategory; readonly reason: string }>();
     const ambiguousRuns = new Map<number, string>();
     markInlineIdentifiersOnLine(line, options.redactEin, inlineTags);
     markAmbiguousDigitRunsOnLine(line, ambiguousRuns, pageHasBirthCue);
     for (let i = 0; i < line.tokens.length; i += 1) {
       const tok = line.tokens[i]!;
-      const aboveCap = /\d/.test(tok.str) ? columnCaptionAbove(lines, li, tok) : '';
+      let aboveCap = /[A-Za-z0-9]/.test(tok.str) ? columnCaptionAbove(lines, li, tok) : '';
+      let rowLeftIdCue = false;
+      const mySegI = segs.findIndex((sg) => sg.some((t) => t.tokenIndex === tok.tokenIndex));
+      if (mySegI > 0 && segs[mySegI]![0]!.tokenIndex === tok.tokenIndex && aboveCap.length === 0) {
+        const ps = segs[mySegI - 1]!, pt = ps.map((t) => t.str).join(' ');
+        if (tok.x - (ps[ps.length - 1]!.x + ps[ps.length - 1]!.w) <= 80 && !/\d/.test(pt) && (NON_EMPLOYER_ID_LABEL_RE.test(pt) || lastAccountColonEnd(pt) >= 0)) rowLeftIdCue = true;
+      }
+      if (aboveCap.length === 0 && li > 0 && /\d/.test(tok.str) && tok.y - (lines[li - 1]!.y + lines[li - 1]!.h) <= 24 && !/\d{2,}|\[REDACTED/i.test(lines[li - 1]!.text)) {
+        for (const ps of splitLineIntoSegments(lines[li - 1]!)) {
+          const pt = ps.map((t) => t.str).join(' ').trim();
+          if (ps[0]!.x <= tok.x && tok.x - (ps[ps.length - 1]!.x + ps[ps.length - 1]!.w) <= 60 && !/[:#]$/.test(pt) && !/\d/.test(pt) && (NON_EMPLOYER_ID_LABEL_RE.test(pt) || lastAccountColonEnd(pt) >= 0)) { aboveCap = pt; break; }
+        }
+      }
       const cls = classifySingleToken(
         tok, i, line, options.redactEin, page.ocrUsed, pageHasBirthCue,
         issuerTokens.has(tok.tokenIndex), aboveCap, inlineTags.get(tok.tokenIndex), ambiguousRuns.get(tok.tokenIndex),
+        amountTokenIndices, rowLeftIdCue,
       );
       results.push({
         page: page.pageIndex, tokenIndex: tok.tokenIndex, text: tok.str, tokenClass: cls.tokenClass, reason: cls.reason,

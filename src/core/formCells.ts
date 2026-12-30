@@ -1,9 +1,14 @@
 import type { SurvivingToken } from './document.ts';
-import { extractSurvivingAmountReads, type DisplayedAmount } from './displayedAmount.ts';
+import {
+  extractSurvivingAmountReads,
+  type DisplayedAmount,
+  type SurvivingAmountEntry,
+} from './displayedAmount.ts';
 import type { FormManifest } from './formManifests.ts';
 import { bboxOverlapArea, bboxUnion } from './geometry.ts';
 import {
   discoverManifestAnchors,
+  GENERIC_VALUE_COL_HEADER_RE,
   isMalformedMoneyCandidate,
   type ManifestAnchor,
 } from './manifestAnchors.ts';
@@ -41,9 +46,9 @@ const ENTITY_ANYWHERE_RE =
   /\b(?:llc|inc|corp|corporation|ltd|lp|llp|fund|portfolio|reit|etf|credit\s+union|partners|holdings|logistics|athletics|administrators|processing|solutions|technologies|industries|association|foundation|properties|realty|mortgage|supply|xpress|express|center|centre|clinic|class\s+[a-z0-9]+|series\s+[a-z0-9]+|shares|advisers|advisors|tax\s+free|tax_free|municipal|muni)\b/i;
 const ENTITY_TAIL_RE = /\b(?:co|company|services|systems|more|group|bank|trust|index)\s*$/i;
 const SUMMARY_HEAD_RE =
-  /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund|current|prior|tax(?:es)?|withheld|pretax|pre_tax|post_tax|after_tax|overtime|voluntary|additional|insurance|regular|bonus|deferred|commission|severance|vacation|sick|pto|holiday|reimbursement|stipend|allowance)\b/i;
+  /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund|current|prior|tax(?:es)?|withheld|pretax|pre_tax|post_tax|after_tax|overtime|voluntary|additional|insurance|regular|bonus|deferred|commission|severance|vacation|sick|pto|holiday|reimbursement|stipend|allowance|direct_deposit|401k|social_security|medicare|retirement|pension|savings|checking|hsa|fsa|roth)\b/i;
 const SUMMARY_NOUN_RE =
-  /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|direct|deposit|stock|company|fica|medicare|oasdi|social_security|health|life|insurance|pretax|pre_tax|post_tax|after_tax|before|after|post|other|overtime|voluntary|additional|less|paid|hours|roth|fsa|hsa|unemployment|disability|medical|dental|vision|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer|bonus|deferred|commission|severance|vacation|sick|pto|holiday|reimbursement|stipend|allowance)$/i;
+  /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|direct|deposit|direct_deposit|stock|company|fica|medicare|oasdi|social_security|health|life|insurance|pretax|pre_tax|post_tax|after_tax|before|after|post|other|overtime|voluntary|additional|less|paid|hours|roth|fsa|hsa|unemployment|disability|medical|dental|vision|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer|bonus|deferred|commission|severance|vacation|sick|pto|holiday|reimbursement|stipend|allowance)$/i;
 
 function pointInBox(x: number, y: number, b: BBox): boolean {
   return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
@@ -53,7 +58,7 @@ export function isSummaryRowCaption(label: string): boolean {
   const clean = label.replace(/401\s*\(\s*k\s*\)/gi, '401k').replace(/[():.,/&'-]+/g, ' ').trim();
   if (clean.length === 0 || ENTITY_ANYWHERE_RE.test(clean) || ENTITY_TAIL_RE.test(clean)) return false;
   const norm = clean.replace(
-    /\b(?:social\s+security|pre\s+tax|post\s+tax|after\s+tax|year\s+to\s+date|take\s+home|grand\s+total|amount\s+due)\b/gi,
+    /\b(?:social\s+security|direct\s+deposit|pre\s+tax|post\s+tax|after\s+tax|year\s+to\s+date|take\s+home|grand\s+total|amount\s+due)\b/gi,
     (m) => m.toLowerCase().replace(/\s+/g, '_'),
   );
   const words = norm.split(/\s+/);
@@ -63,6 +68,33 @@ export function isSummaryRowCaption(label: string): boolean {
 }
 
 /** Partitions a region into non-overlapping 2D box cells BEFORE any amount filtering. */
+function isTableValueColumnHeader(a: ManifestAnchor, anchors: readonly ManifestAnchor[]): boolean {
+  if (a.spec.box !== '__caption__') return false;
+  const label = a.spec.label.trim();
+  if (GENERIC_VALUE_COL_HEADER_RE.test(label)) return true;
+  if (/^(?:total(?:\s+amount)?|amount)$/i.test(label)) {
+    const stackedLeftBoxes = anchors.filter(
+      (b) =>
+        b.spec.box !== '__caption__' &&
+        b.x + 12 < a.x &&
+        b.y > a.y + 2 &&
+        b.y - a.labelBottom <= 140,
+    );
+    if (stackedLeftBoxes.length >= 2) {
+      const hasInterveningHeader = anchors.some(
+        (h) =>
+          h !== a &&
+          h.spec.box === '__caption__' &&
+          Math.abs(h.y - a.y) <= Math.max(a.h, 10) &&
+          h.x > stackedLeftBoxes[0]!.x + 12 &&
+          h.x < a.x - 12,
+      );
+      if (!hasInterveningHeader) return true;
+    }
+  }
+  return false;
+}
+
 export function partitionPageIntoCells(
   anchors: readonly ManifestAnchor[],
   regionBounds: BBox,
@@ -71,11 +103,12 @@ export function partitionPageIntoCells(
   const minY = regionBounds.y;
   const maxX = regionBounds.x + regionBounds.w;
   const maxY = regionBounds.y + regionBounds.h;
+  const activeAnchors = anchors.filter((a) => !isTableValueColumnHeader(a, anchors));
 
-  const tentative = anchors.map((a) => {
+  const tentative = activeAnchors.map((a) => {
     const colTol = Math.max(a.labelRight - a.x, 45);
     let bottom = Math.min(maxY, a.labelBottom + Math.max(a.h * 4.5, 42));
-    for (const b of anchors) {
+    for (const b of activeAnchors) {
       if (b === a || b.y <= a.y + 4) continue;
       if (Math.abs(b.x - a.x) <= colTol) bottom = Math.min(bottom, b.y - 2);
     }
@@ -126,6 +159,10 @@ export function partitionPageIntoCells(
 /**
  * Resolves all manifest cells and atomic signed amounts within one form-instance region.
  */
+function tokenCenterInBox(t: SurvivingToken, b: BBox): boolean {
+  return pointInBox(t.rect.x + t.rect.w * 0.5, t.rect.y + t.rect.h * 0.5, b);
+}
+
 export function resolveManifestCells(
   regionTokens: readonly SurvivingToken[],
   rows: readonly (readonly SurvivingToken[])[],
@@ -135,6 +172,7 @@ export function resolveManifestCells(
   pageHeight: number,
   regionBounds: BBox,
   ocrUsed: boolean,
+  pageCanonicalReads?: readonly SurvivingAmountEntry[],
 ): readonly PartitionedCell[] {
   const anchors = discoverManifestAnchors(rows, manifest.boxes, ocrUsed);
   const cells = partitionPageIntoCells(anchors, regionBounds);
@@ -142,12 +180,23 @@ export function resolveManifestCells(
   for (const a of anchors) for (const id of a.labelTokenIds) allLabelIds.add(id);
 
   const nonLabelTokens = regionTokens.filter((t) => !allLabelIds.has(t.id));
-  const canonicalReads = extractSurvivingAmountReads(regionTokens, pageIndex, pageWidth, pageHeight, ocrUsed);
+  const canonicalReads =
+    pageCanonicalReads ?? extractSurvivingAmountReads(regionTokens, pageIndex, pageWidth, pageHeight, ocrUsed);
   const parsedTokenIds = new Set<number>();
   const allAmounts: AtomicAmount[] = [];
   const unresolvedSignBounds: BBox[] = [];
+  const straddlingRegionBounds: BBox[] = [];
 
   for (const entry of canonicalReads) {
+    const insideCount = entry.tokens.filter((t) => tokenCenterInBox(t, regionBounds)).length;
+    if (insideCount === 0) continue;
+    if (insideCount < entry.tokens.length) {
+      // Astra P0-13: expression straddles a multi-form partition boundary (e.g. `-` left of x=318, `$1,250.00` right)!
+      for (const t of entry.tokens) if (tokenCenterInBox(t, regionBounds)) parsedTokenIds.add(t.id);
+      const b = entry.kind === 'unresolvedSign' ? entry.unresolved.bbox : entry.read.bbox;
+      straddlingRegionBounds.push(b);
+      continue;
+    }
     if (entry.tokens.some((t) => allLabelIds.has(t.id))) continue;
     for (const t of entry.tokens) parsedTokenIds.add(t.id);
     if (entry.kind === 'unresolvedSign') {
@@ -163,21 +212,38 @@ export function resolveManifestCells(
     });
   }
 
-  // Row-level summary ownership (P0-08): a summary row owns ALL numeric columns to its right on that row!
+  for (const b of straddlingRegionBounds) {
+    for (const c of cells) {
+      if (bboxOverlapArea(b, c.cell) > 0) c.crossingConflict = true;
+    }
+  }
+
+  // Row-level summary ownership (Astra P0-11): summary/multi-column caption owns numeric columns to its right!
   const hasCompetingSummaryRow = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;
     if (amt.bounds.y < c.anchor.labelBottom) return false;
     return anchors.some((cap) => {
       if (cap.spec.box !== '__caption__' || cap.x >= c.cell.x) return false;
       if (Math.abs(cap.y + cap.h * 0.5 - rowMidY) > Math.max(amt.bounds.h, 10)) return false;
-      if (!isSummaryRowCaption(cap.spec.label)) return false;
-      const hasOwnDashPlaceholder = nonLabelTokens.some(
-        (t) =>
-          /^[-−–—]$/.test(t.text.trim()) &&
-          Math.abs(t.rect.y + t.rect.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) &&
-          t.rect.x >= cap.labelRight - 2 &&
-          t.rect.x < c.cell.x,
+      const isEntity = ENTITY_ANYWHERE_RE.test(cap.spec.label) || ENTITY_TAIL_RE.test(cap.spec.label);
+      if (isEntity) return false;
+      const hasLeftRowAmount = allAmounts.some(
+        (other) =>
+          other !== amt &&
+          Math.abs(other.bounds.y + other.bounds.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) &&
+          other.bounds.x >= cap.labelRight - 2 &&
+          other.bounds.x < c.cell.x,
       );
+      if (!isSummaryRowCaption(cap.spec.label) && !hasLeftRowAmount) return false;
+      const hasOwnDashPlaceholder =
+        !hasLeftRowAmount &&
+        nonLabelTokens.some(
+          (t) =>
+            /^[-−–—]$/.test(t.text.trim()) &&
+            Math.abs(t.rect.y + t.rect.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) &&
+            t.rect.x >= cap.labelRight - 2 &&
+            t.rect.x < c.cell.x,
+        );
       if (hasOwnDashPlaceholder) return false;
       const insideLeftManifestCell = cells.some(
         (mc) => mc.anchor.spec.box !== '__caption__' && mc.anchor.y < cap.y && pointInBox(cap.x + 2, cap.y + cap.h * 0.5, mc.cell),
@@ -257,18 +323,82 @@ export function resolveManifestCells(
     candidate.amounts.push(amt);
   }
 
-  // Check malformed/unparsed monetary evidence AND orphaned sign-currency tokens inside EVERY cell (P0-01, P1-12).
+  // Post-assignment cell invariants: pre-printed `$` attachment (Opus P1-2/Astra P1-04),
+  // wide detached `-`/`(` sign check (Astra P0-08), split fractional digit check (Astra P0-10), & malformed money.
   for (const c of cells) {
-    for (const t of nonLabelTokens) {
+    const cellUnparsed = nonLabelTokens.filter((t) => !parsedTokenIds.has(t.id) && tokenCenterInBox(t, c.cell));
+
+    // Attach lone pre-printed `$` inside a cell with a single unsigned amount on the same row (no intervening caption/sign).
+    if (c.amounts.length === 1) {
+      const only = c.amounts[0]!;
+      if (!only.text.includes('$')) {
+        const rowMidY = only.bounds.y + only.bounds.h * 0.5;
+        const bareDollars = cellUnparsed.filter(
+          (t) =>
+            t.text.trim() === '$' &&
+            Math.abs(t.rect.y + t.rect.h * 0.5 - rowMidY) <= Math.max(only.bounds.h, 10) &&
+            t.rect.x + t.rect.w <= only.bounds.x + 2,
+        );
+        if (bareDollars.length === 1) {
+          const dTok = bareDollars[0]!;
+          const intervening = cellUnparsed.some(
+            (t) =>
+              t.id !== dTok.id &&
+              Math.abs(t.rect.y + t.rect.h * 0.5 - rowMidY) <= Math.max(only.bounds.h, 10) &&
+              t.rect.x >= dTok.rect.x + dTok.rect.w - 2 &&
+              t.rect.x + t.rect.w <= only.bounds.x + 2,
+          );
+          if (!intervening) {
+            const combinedToks = [dTok, ...only.tokens];
+            c.amounts[0] = {
+              read: only.read,
+              tokens: combinedToks,
+              text: combinedToks.map((t) => t.text).join(' '),
+              bounds: bboxUnion(combinedToks.map((t) => t.rect)),
+              coreBounds: only.coreBounds,
+            };
+            parsedTokenIds.add(dTok.id);
+          }
+        }
+      }
+    }
+
+    for (const t of cellUnparsed) {
       if (parsedTokenIds.has(t.id)) continue;
-      const cx = t.rect.x + t.rect.w * 0.5;
-      const cy = t.rect.y + t.rect.h * 0.5;
-      if (!pointInBox(cx, cy, c.cell)) continue;
       const norm = normalizeMoneySignText(t.text.trim());
       if (ORPHAN_CURRENCY_SIGN_RE.test(norm)) {
         c.unresolvedSignConflict = true;
       } else if (isMalformedMoneyCandidate(t.text)) {
         c.malformedMoneyConflict = true;
+      } else if ((norm === '-' || norm === '(') && c.amounts.length > 0) {
+        // Astra P0-08: unconsumed standalone `-` or `(` left of an unsigned amount on same row inside cell!
+        const tMidY = t.rect.y + t.rect.h * 0.5;
+        const hitsAmt = c.amounts.some(
+          (a) =>
+            a.read.sign.kind !== 'negative' &&
+            Math.abs(a.bounds.y + a.bounds.h * 0.5 - tMidY) <= Math.max(a.bounds.h, 10) &&
+            t.rect.x + t.rect.w <= a.bounds.x + 2 &&
+            !cellUnparsed.some(
+              (m) =>
+                m.id !== t.id &&
+                /\p{L}/u.test(m.text) &&
+                Math.abs(m.rect.y + m.rect.h * 0.5 - tMidY) <= Math.max(a.bounds.h, 10) &&
+                m.rect.x >= t.rect.x + t.rect.w &&
+                m.rect.x + m.rect.w <= a.bounds.x,
+            ),
+        );
+        if (hitsAmt) c.unresolvedSignConflict = true;
+      } else if (/^\d$/.test(norm) && c.amounts.length > 0) {
+        // Astra P0-10: unparsed single digit immediately right of a 1-decimal amount (`$1,250.5` + `9`)!
+        const tMidY = t.rect.y + t.rect.h * 0.5;
+        const splitCents = c.amounts.some(
+          (a) =>
+            /\.\d$/.test(a.text.trim()) &&
+            Math.abs(a.bounds.y + a.bounds.h * 0.5 - tMidY) <= Math.max(a.bounds.h, 10) &&
+            t.rect.x - (a.bounds.x + a.bounds.w) >= -2 &&
+            t.rect.x - (a.bounds.x + a.bounds.w) <= 15,
+        );
+        if (splitCents) c.malformedMoneyConflict = true;
       }
     }
   }
