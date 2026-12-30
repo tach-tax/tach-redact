@@ -308,10 +308,12 @@ function buildCanonicalSignedText(
 ): string {
   const trimmed = rawMagnitudeText.trim();
   if (cents < 0) {
-    if (trimmed.startsWith('-') || trimmed.startsWith('−') || trimmed.startsWith('(') || trimmed.startsWith('$-')) {
-      return trimmed;
+    const norm = normalizeTextDashesAndMasks(trimmed);
+    if (norm.startsWith('-') || norm.startsWith('(') || norm.startsWith('$-') || (norm.startsWith('$(') && norm.endsWith(')'))) {
+      return norm;
     }
-    const core = trimmed.endsWith(')') && !trimmed.startsWith('(') ? trimmed.slice(0, -1).trim() : trimmed;
+    if (norm.endsWith('-')) return `-${norm.slice(0, -1).trim()}`;
+    const core = norm.endsWith(')') && !norm.startsWith('(') ? norm.slice(0, -1).trim() : norm;
     return style === 'paren' ? `(${core})` : `-${core}`;
   }
   return trimmed;
@@ -532,19 +534,33 @@ export function extractPageAmountReads(
             ambiguousZone = bboxFromToken(next);
           }
         }
-        // Check trailing detached minus (accounting style: "$1,250.00 -") with exclusive ownership (kills Codex P0-4 & P0-5!):
+        // Check trailing detached minus (accounting style: "$1,250.00 -") with exclusive ownership (kills Codex P0-1, P0-4, P0-5, P1-4!):
         if (signKind === 'none' && !ambiguousSignMark && i + 1 < line.tokens.length) {
           const next = line.tokens[i + 1]!;
           const nextGap = next.x - (tok.x + tok.w);
-          if (!consumedSignTokens.has(next.tokenIndex) && nextGap >= -2 && nextGap <= Math.max(tok.fontSize * 1.4, 14) && /^[-−–—]$/.test(next.str.trim())) {
+          const maxTrailGap = Math.max(tok.fontSize * 1.4, 14);
+          const maxTrailAmbigGap = Math.max(tok.fontSize * 4.0, 40);
+          if (!consumedSignTokens.has(next.tokenIndex) && nextGap >= -2 && nextGap <= maxTrailAmbigGap && /^[-−–—]$/.test(next.str.trim())) {
             const afterLead = followingAmountLead(line.tokens, i + 2, page.ocrUsed);
             const gapToAfter = afterLead !== undefined ? afterLead.x - (next.x + next.w) : Infinity;
-            if (afterLead === undefined || nextGap + 2 < gapToAfter) {
-              signKind = 'negative';
-              signStyle = 'minus';
-              glyphTokens.push(next);
-              consumedSignTokens.add(next.tokenIndex);
-              signMarkKeys.push(tokKey(page.pageIndex, next.tokenIndex));
+            const afterLeadInSignRange =
+              afterLead !== undefined && gapToAfter <= Math.max(afterLead.fontSize * 4.0, 40);
+            const tightlyBoundTrailing =
+              nextGap <= Math.max(tok.fontSize * 0.4, 4) && gapToAfter >= Math.max(nextGap * 3, 8);
+            if (!afterLeadInSignRange || tightlyBoundTrailing) {
+              if (nextGap <= maxTrailGap) {
+                signKind = 'negative';
+                signStyle = 'minus';
+                glyphTokens.push(next);
+                consumedSignTokens.add(next.tokenIndex);
+                signMarkKeys.push(tokKey(page.pageIndex, next.tokenIndex));
+              } else {
+                // Detached trailing '-' in (14pt, 40pt] with no following amount in sign range -> unresolvedSign (NEVER silently positive)!
+                glyphTokens.push(next);
+                consumedSignTokens.add(next.tokenIndex);
+                ambiguousSignMark = true;
+                ambiguousZone = bboxFromToken(next);
+              }
             }
           }
         }

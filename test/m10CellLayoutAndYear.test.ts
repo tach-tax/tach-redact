@@ -601,16 +601,25 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       expect(resolveDocumentCalendarYear([crossColRevPg]), `rightX=${rightX}, yearX=${yearX} leaked rev year!`).toBe('2025');
     }
 
-    // Round-7 & Round-8 regressions (Opus P0 & Codex P0-2): Closed payroll summary captions under blank Box 2 -> 'unresolved' (competingLabels)!
+    // Round-7, Round-8 & Round-9 regressions (Opus P0/P1-1 & Codex P0-2): Closed payroll summary captions under blank Box 2 -> 'unresolved' (competingLabels)!
     for (const payCaption of [
       'Net pay (YTD)',
       'Net pay this period',
       'Net pay for this period',
+      'Net pay for the period',
       'Net pay YTD',
+      'Net check',
       'Total net pay',
       'Total pay',
+      'Total wages',
+      'Gross wages',
+      'YTD wages',
+      'Gross income',
+      'Total compensation',
       'Total tax',
       'Total federal tax',
+      'Total federal income tax',
+      'Total taxes withheld',
       'Net tax',
       'Take-home pay',
       'Take home',
@@ -630,6 +639,30 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       expect(r?.kind, `"${payCaption}" leaked into blank Box 2!`).toBe('unresolved');
       if (r?.kind === 'unresolved') expect(r.why).toBe('competingLabels');
     }
+
+    // Round-9 Codex P0-1: Adjacent Box 1 ($85,000.00) + Box 2 (- $500.00) MUST NOT steal Box 2's minus!
+    const crossBoxW2 = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '1 Wages', x: 140, y: 180, size: 10 },
+      { text: '2 Federal income tax withheld', x: 300, y: 180, size: 10 },
+      { text: '$85,000.00', x: 240, y: 204, size: 10 },
+      { text: '-', x: 300, y: 204, size: 10 },
+      { text: '$500.00', x: 320, y: 204, size: 10 },
+    ]);
+    const cbReads = extractFormBoxReads(crossBoxW2).boxReads;
+    const cb1 = cbReads.find((b) => b.box === '1');
+    const cb2 = cbReads.find((b) => b.box === '2');
+    expect(cb1?.kind === 'read' ? cb1.cents : null).toBe(8500000);
+    expect(cb2?.kind === 'read' ? cb2.cents : null).toBe(-50000);
+
+    // Round-9 Codex P0-3 & Opus P2: Single-line "(Rev. January" MUST NOT span across column gap to "2025"!
+    const colGapRevPg = buildLayoutPage([
+      { text: 'For calendar year', x: 200, y: 40, size: 10 },
+      { text: '(Rev. January', x: 40, y: 54, size: 10 },
+      { text: '2025', x: 200, y: 54, size: 10 },
+      { text: '2024) Form 1099-DIV', x: 40, y: 68, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([colGapRevPg])).toBe('2025');
 
     // Positive control: non-core captions like "Home State" MUST NOT blank Box 2!
     const homeStatePg = buildLayoutPage([

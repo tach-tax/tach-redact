@@ -210,6 +210,17 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       const mEnd = mStart + m[0].length;
       const spanTokens = ranges.filter((r) => r.end > mStart && r.start < mEnd).map((r) => r.token);
       if (spanTokens.length === 0) continue;
+      // Codex P0-3: Require horizontal continuity across matched tokens so "(Rev. January" NEVER spans across a column gap!
+      let hasColumnGap = false;
+      for (let si = 1; si < spanTokens.length; si += 1) {
+        const prevT = spanTokens[si - 1]!;
+        const currT = spanTokens[si]!;
+        if (currT.rect.x - (prevT.rect.x + prevT.rect.w) > Math.max(prevT.rect.h * 2.5, 24)) {
+          hasColumnGap = true;
+          break;
+        }
+      }
+      if (hasColumnGap) continue;
       for (const t of spanTokens) consumedTokenIds.add(t.id);
       out.push({
         kind: 'revisionDate',
@@ -240,10 +251,10 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
         segStartIdx -= 1;
       }
       const segStartX = segStartIdx >= 0 ? tokens[segStartIdx]!.rect.x : headRect.x;
-      revWrap: for (let k = ri + 1; k < Math.min(rows.length, ri + 6); k += 1) {
-        const nextRow = rows[k]!;
-        const rowHasCalLabel = EXPLICIT_CALENDAR_LABEL_RE.test(nextRow.line.text);
-        for (const requireClose of [true, false]) {
+      revWrap: for (const requireClose of [true, false]) {
+        for (let k = ri + 1; k < Math.min(rows.length, ri + 6); k += 1) {
+          const nextRow = rows[k]!;
+          const rowHasCalLabel = EXPLICIT_CALENDAR_LABEL_RE.test(nextRow.line.text);
           if (!requireClose && rowHasCalLabel) continue;
           for (let ni = 0; ni < nextRow.tokens.length; ni += 1) {
             const nt = nextRow.tokens[ni]!;
@@ -354,6 +365,8 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       for (let ti = 0; ti < tokens.length; ti += 1) {
         const t = tokens[ti]!;
         if (consumedTokenIds.has(t.id)) continue;
+        // Codex P0-3: Never treat an unmatched closing revision paren like "2024)" as a title calendar year!
+        if (/\)$/.test(t.text.trim()) && !/^\(/.test(t.text.trim())) continue;
         const clean = t.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
         if (!YEAR_TOKEN_RE.test(clean)) continue;
         const prevWindow = tokens.slice(Math.max(0, ti - 3), ti).map((p) => p.text).join(' ');

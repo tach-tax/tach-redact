@@ -391,6 +391,18 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       ],
     };
     expect(detectPageFormInstances([noticeSingleForm])).toHaveLength(1);
+
+    // Round-9 Codex P1-5: Split single W-2 header banner ("Form W-2" at x=40 + "Wage and Tax Statement 2025" at x=170, 130pt apart) -> 1 instance!
+    const splitBannerW2: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 100, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form W-2', x: 40, y: 40, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: 'Wage and Tax Statement 2025', x: 170, y: 40, w: 150, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: "a Employee's social security number: 900-00-1234", x: 40, y: 80, w: 180, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: '1 Wages: $85,000.00', x: 40, y: 120, w: 100, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    expect(detectPageFormInstances([splitBannerW2])).toHaveLength(1);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {

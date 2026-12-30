@@ -429,7 +429,7 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       expect(classifyPageTokens(pYearId, { redactEin: false }).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
       expect(scanOutputPageIndependently(pYearId, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
 
-      // 3b. Round-8 Codex P0-3: Same-row distant "OMB No. 1545-0110" at x=300 MUST NEVER exempt "1250" under "Participant ID" at x=40!
+      // 3b. Round-8 Codex P0-3 & Round-9 Opus P1-2: IRS template span containment — OMB No. NEVER exempts adjacent 1250 or 3-1985!
       const pOmbSameRow: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
         tokens: [
@@ -443,6 +443,46 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       };
       expect(classifyPageTokens(pOmbSameRow, { redactEin: false }).find((c) => c.text === '1250')?.tokenClass).toBe('ambiguous');
       expect(scanOutputPageIndependently(pOmbSameRow, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+
+      for (const [tokens, target] of [
+        [[
+          { str: 'Participant', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 92, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1250', x: 106, y: 100, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'OMB', x: 134, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: 'No.', x: 160, y: 100, w: 14, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+          { str: '1545-0008', x: 178, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        ], '1250'],
+        [[
+          { str: 'Participant', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 92, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1250', x: 40, y: 116, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'OMB', x: 78, y: 116, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: 'No.', x: 104, y: 116, w: 14, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+          { str: '1545-0008', x: 122, y: 116, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        ], '1250'],
+        [[
+          { str: 'Born', x: 40, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '3-1985', x: 66, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'OMB', x: 102, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'No.', x: 128, y: 100, w: 14, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: '1545-0008', x: 146, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        ], '3-1985'],
+      ] as const) {
+        const pg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false, tokens };
+        expect(classifyPageTokens(pg, { redactEin: false }).find((c) => c.text === target)?.tokenClass, `${target} leaked next to OMB No.!`).toBe('ambiguous');
+        expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount, `witness missed ${target} next to OMB No.!`).toBeGreaterThanOrEqual(1);
+      }
+
+      // 3c. Round-9 Codex P1-6: Accounting formats $-1,250.00, $(1,250.00), $1,250.00- classify cleanly as dollar values (no false hold)!
+      for (const acctTok of ['$-1,250.00', '$(1,250.00)', '$1,250.00-'] as const) {
+        const acctPg: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+          tokens: [{ str: acctTok, x: 100, y: 100, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
+        };
+        expect(classifyPageTokens(acctPg, { redactEin: false })[0]?.tokenClass, `${acctTok} must classify as value`).toBe('value');
+        expect(scanOutputPageIndependently(acctPg, { redactEin: false }).ambiguousCount, `${acctTok} must not trigger witness hold`).toBe(0);
+      }
 
       // 4. Opus P2 (2nd row of Participant ID decimal column): BOTH row 1 and row 2 MUST classify as identifier!
       const pTwoRowId: PageData = {

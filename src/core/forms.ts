@@ -214,8 +214,8 @@ function findHeaderOccurrencesOnLine(line: TextLine, sig: FormSignature): Header
     const x = line.tokens[tokIdx]!.x;
     const matchedStr = m[0];
     const explicitCode = sig.explicitCodeRe.test(matchedStr);
-    // Keep distinct horizontal occurrences separated by >= 120pt; upgrade explicitCode if same column.
-    const existing = hits.find((h) => Math.abs(h.x - x) < 120);
+    // Keep distinct horizontal occurrences separated by >= 120pt (160pt when pairing an explicit form code with its split title banner).
+    const existing = hits.find((h) => Math.abs(h.x - x) < (h.explicitCode !== explicitCode ? 160 : 120));
     if (existing === undefined) {
       hits.push({ label: sig.label, x, y: line.y, explicitCode });
     } else if (explicitCode && !existing.explicitCode) {

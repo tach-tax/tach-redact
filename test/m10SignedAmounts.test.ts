@@ -2,7 +2,7 @@ import { createCanvas } from '@napi-rs/canvas';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
 import { createNodeAdapters } from '../src/cli/index.ts';
-import { buildSignZoneLumaContext, extractPageAmountReads, reconcileDisplayedAmounts } from '../src/core/displayedAmount.ts';
+import { buildSignZoneLumaContext, extractPageAmountReads, parseMoneyToken, reconcileDisplayedAmounts } from '../src/core/displayedAmount.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { prepareAuditedDocument } from '../src/core/prepare.ts';
 import type { PageData, PageToken } from '../src/core/types.ts';
@@ -575,5 +575,46 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
     expect(trailInkReads).toHaveLength(1);
     expect(trailInkReads[0]?.kind).toBe('unresolvedSign');
     if (trailInkReads[0]?.kind === 'unresolvedSign') expect(trailInkReads[0].reason).toBe('unexplained_sign_ink');
+
+    // Round-9 Codex P0-1, P1-4, P1-6:
+    // 1. Cross-box detached minus: "$85,000.00" (8pt) "-" (16pt) "$500.00" -> +8500000 and -50000 (NEVER flips both boxes)!
+    const crossBoxMinusPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$85,000.00', x: 240, y: 204, w: 52, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 300, y: 204, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$500.00', x: 320, y: 204, w: 38, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    const crossBoxReads = extractPageAmountReads(crossBoxMinusPg);
+    expect(crossBoxReads).toHaveLength(2);
+    expect(crossBoxReads[0]?.kind === 'amount' ? crossBoxReads[0].amount.cents : null).toBe(8500000);
+    expect(crossBoxReads[1]?.kind === 'amount' ? crossBoxReads[1].amount.cents : null).toBe(-50000);
+
+    // 2. Detached trailing '-' at 16pt gap with no following amount -> unresolvedSign (NEVER silently positive)!
+    const wideTrailMinusPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 15, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$1,250.00', x: 100, y: 30, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 166, y: 30, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+      ],
+    };
+    expect(extractPageAmountReads(wideTrailMinusPg)[0]?.kind).toBe('unresolvedSign');
+
+    // 3. Accounting negative formats round-trip cleanly through canonical text & parseMoneyToken!
+    for (const rawFmt of ['$-1,250.00', '$(1,250.00)', '$1,250.00-'] as const) {
+      const fmtPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 15, isImageOnly: false, ocrUsed: false,
+        tokens: [{ str: rawFmt, x: 100, y: 30, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
+      };
+      const fr = extractPageAmountReads(fmtPg)[0];
+      expect(fr?.kind).toBe('amount');
+      if (fr?.kind === 'amount') {
+        expect(fr.amount.cents).toBe(-125000);
+        const rt = parseMoneyToken(fr.amount.text);
+        expect(rt?.inlineSign, `Canonical text "${fr.amount.text}" for "${rawFmt}" must round-trip!`).toBe('negative');
+        expect(rt?.magnitudeCents).toBe(125000);
+      }
+    }
   });
 });

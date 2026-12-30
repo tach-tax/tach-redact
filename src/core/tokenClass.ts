@@ -15,7 +15,7 @@ import type { ClassifiedToken, PageData, PageToken, RedactionCategory, TokenClas
 
 /** Pure default-`ambiguous` token classifier backed by total `decide(signals, proofs)` (REDACT-S1). */
 
-const DOLLAR_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})+(?:\.\d{2,4})?\)?$|^\(?[-+]?\$\d+(?:\.\d{1,4})?\)?$|^\(?[-+]?\d+\.\d{2}\)?$/;
+const DOLLAR_RE = /^\(?[-−+]?\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d{2,4})?|\d+\.\d{2})\)?$|^\(?[-−+]?\$\d+(?:\.\d{1,4})?\)?$|^\$(?:[-−+]|\()(?:\d{1,3}(?:,\d{3})+(?:\.\d{2,4})?|\d+(?:\.\d{1,4})?)\)?$|^\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d{2,4})?|\d+\.\d{2})[-−]$|^\$\d+(?:\.\d{1,4})?[-−]$/;
 const OCR_S_DOLLAR_RE = /^\(?[-+]?S\d{1,3}(?:,\d{3})+\.\d{2}\)?$/;
 const LABELED_DOLLAR_RE = /^[A-Za-z][A-Za-z0-9._-]{0,18}:\(?[-+]?\$\d{1,3}(?:,\d{3})*(?:\.\d{1,4})?\)?$/;
 const PERCENT_RE = /^[-+]?\d+(?:\.\d+)?%$/;
@@ -49,7 +49,7 @@ const SALUTATION_NAME_RE =
 const ISSUER_HEADER_RE = /\b(?:employer(?:'s|s)?|payer(?:'s|s)?|filer(?:'s|s)?|lender(?:'s|s)?)\s+name\b/i;
 const IRS_TEMPLATE_TOKEN_RE = /^(?:www\.irs\.gov\/form[a-z0-9-]+|(?:1[0-2]|0?[1-9])-(?:19|20)\d{2}|199A|1250|1202|897|28%|2[a-f]|1[a-b])$/i;
 const IRS_TEMPLATE_LINE_RE =
-  /\b(?:unrecap\.?\s*sec\.?\s*1250\b|section\s+1202\b|collectibles\s*\(28%\)|section\s+897\b|section\s+199a\b|rev\.?\s*(?:january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2})[-/\s]+\d{4}\b|www\.irs\.gov\/form[a-z0-9-]*\b|cat\.?\s*no(?:\.|\b)|omb\s+no(?:\.|\b))/i;
+  /\b(?:unrecap\.?\s*sec\.?\s*1250\b|section\s+1202\b|collectibles\s*\(28%\)|section\s+897\b|section\s+199a\b|rev\.?\s*(?:january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2})[-/\s]+\d{4}\b|www\.irs\.gov\/form[a-z0-9-]*\b|cat\.?\s*no(?:\.|\b)|omb\s+no(?:\.|\b))/gi;
 
 function stripEdgePunct(s: string): string { return s.trim().replace(/^[,;:()[\]"'‘’“”]+|[,;:()[\]"'‘’“”]+$/g, ''); }
 
@@ -340,7 +340,10 @@ function classifySingleToken(
   const explicitIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (sameLineIdCue || aboveHasIdCue);
   const segHasIdCue = !(hasEmployerEinCue && EIN_TOKEN_RE.test(norm)) && (sameLineIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
   const segHasIdOrBirthCue = segHasIdCue || segHasBirthCue;
-  const segIsIrsTemplate = IRS_TEMPLATE_LINE_RE.test(segText);
+  const segTokStart = segTokens.slice(0, localIdx).reduce((acc, t) => acc + t.str.length + 1, 0);
+  const segTokCs = segTokStart + tok.str.length - tok.str.replace(/^[\s,;:()[\]"'‘’“”]+/, '').length;
+  const segTokCe = segTokStart + tok.str.replace(/[\s,;:()[\]"'‘’“”]+$/, '').length;
+  const tokInIrsTemplate = [...segText.matchAll(IRS_TEMPLATE_LINE_RE)].some((m) => segTokCs >= (m.index ?? 0) && segTokCe <= (m.index ?? 0) + m[0].length);
 
   if (inIssuerBlock) proofs.push({ kind: 'issuerBlock', label: 'issuer_header' });
 
@@ -416,7 +419,7 @@ function classifySingleToken(
     if (TAX_BOILERPLATE_WORDS.has(lower) || US_STATE_CODES.has(clean) || US_STATE_NAMES.has(lower) || IRS_FORM_TOKEN_RE.test(clean)) {
       return { tokenClass: 'structural', reason: 'closed_tax_caption' };
     }
-    if (segIsIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) {
+    if (tokInIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) {
       const tplProof: KeepProof = { kind: 'templateText', form: 'IRS', phrase: clean, at: bboxFromToken(tok) };
       if (decide([], [tplProof], { redactEin }).kind === 'keep') return { tokenClass: 'structural', reason: 'irs_template_text' };
     }
@@ -428,7 +431,7 @@ function classifySingleToken(
 
   if (OMB_LINE_RE.test(segText) && /^1545-\d{4}$/.test(norm)) return { tokenClass: 'structural', reason: 'omb_number' };
   if (EMPLOYER_STATE_ID_LINE_RE.test(segText) && /^[A-Z0-9-]{4,14}$/i.test(norm)) return { tokenClass: 'structural', reason: 'employer_state_id' };
-  if (segIsIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) return { tokenClass: 'structural', reason: 'irs_template_text' };
+  if (tokInIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) return { tokenClass: 'structural', reason: 'irs_template_text' };
   if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || (!segHasIdOrBirthCue && (!aboveHasIdCue || (localIdx > 0 && /^form$/i.test(stripEdgePunct(segTokens[localIdx - 1]!.str))))))) return { tokenClass: 'structural', reason: 'irs_form_id' };
   if (FORM_GLUED_RE.test(clean)) return { tokenClass: 'structural', reason: 'irs_form_id' };
   if (PAGE_GLUED_RE.test(clean)) return { tokenClass: 'structural', reason: 'page_counter' };

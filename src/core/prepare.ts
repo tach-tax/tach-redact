@@ -372,7 +372,7 @@ function extractPage(
   // summary/pay-stub vocabulary AND include >= 1 core summary word, catching "Net pay (YTD)", "Net pay this period",
   // "Total net pay", "Grand total", etc. while NEVER matching fund/employer/bank names!
   const PAYROLL_SUMMARY_WORD_RE =
-    /^(?:total|subtotal|grand|net|gross|current|prior|period|this|for|of|ytd|year|to|date|pay|take|home|summary|balance|deductions?|earnings?|contributions?|401k|withholdings?|amount|due|refund|tax(?:es)?|federal|state|local)$/i;
+    /^(?:total|subtotal|grand|net|gross|current|prior|period|this|the|for|of|ytd|year|to|date|pay|take|home|check|wages?|income|compensation|summary|balance|deductions?|earnings?|contributions?|401k|withholdings?|withheld|amount|due|refund|tax(?:es)?|federal|state|local)$/i;
   const PAYROLL_CORE_WORD_RE =
     /^(?:total|subtotal|net|gross|ytd|summary|balance|deductions?|earnings?|contributions?|401k|withholdings?|refund)$/i;
   const PAYROLL_CORE_PHRASE_RE = /\b(?:take\s+home|year\s+to\s+date|amount\s+due)\b/i;
@@ -446,8 +446,13 @@ function extractPage(
     const cx = amt.bounds.x + amt.bounds.w * 0.5;
     const cy = amt.bounds.y + amt.bounds.h * 0.5;
     const overlapping = cells.filter((c) => bboxOverlapArea(amt.bounds, c.cell) / area >= 0.15);
-    if (overlapping.length > 1) {
-      for (const c of overlapping) c.crossingConflict = true;
+    const tokenCells = new Set<PartitionedCell>();
+    for (const t of amt.tokens) {
+      const tc = cells.find((c) => pointInBox(t.rect.x + t.rect.w * 0.5, t.rect.y + t.rect.h * 0.5, c.cell));
+      if (tc !== undefined) tokenCells.add(tc);
+    }
+    if (overlapping.length > 1 || tokenCells.size > 1) {
+      for (const c of new Set([...overlapping, ...tokenCells])) c.crossingConflict = true;
       continue;
     }
     const owner = overlapping.length === 1 ? overlapping[0]! : cells.find((c) => pointInBox(cx, cy, c.cell));
