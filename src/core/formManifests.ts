@@ -228,13 +228,15 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       const headToks = ranges.filter((r) => r.end > mStart && r.start < mEnd).map((r) => r.token);
       if (headToks.length === 0 || headToks.every((t) => consumedTokenIds.has(t.id))) continue;
       const headRect = lineBounds(headToks);
-      // Codex P1-4: Measure the horizontal segment containing headToks[0] (NOT full line.bounds.x!),
-      // so "(Rev. January" in a right column beside "For calendar year" never consumes the left column's year!
+      // Codex P1-3 & Opus P2: Measure the horizontal segment containing headToks[0] using tight column-gutter gap
+      // (and never crossing an adjacent "For calendar year" label!), so tight 10pt gutters stay separate!
       let segStartIdx = tokens.indexOf(headToks[0]!);
       while (segStartIdx > 0) {
         const pTok = tokens[segStartIdx - 1]!;
         const cTok = tokens[segStartIdx]!;
-        if (cTok.rect.x - (pTok.rect.x + pTok.rect.w) > Math.max(pTok.rect.h * 2.5, 22)) break;
+        if (cTok.rect.x - (pTok.rect.x + pTok.rect.w) >= Math.max(pTok.rect.h * 0.9, 8)) break;
+        const leftSlice = tokens.slice(Math.max(0, segStartIdx - 3), segStartIdx).map((t) => t.text).join(' ');
+        if (EXPLICIT_CALENDAR_LABEL_RE.test(leftSlice)) break;
         segStartIdx -= 1;
       }
       const segStartX = segStartIdx >= 0 ? tokens[segStartIdx]!.rect.x : headRect.x;

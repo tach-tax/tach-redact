@@ -590,13 +590,36 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       if (b1?.kind === 'read') expect(b1.value).toBe('$85,000.00');
     }
 
-    // 15. Codex P1-4: Right-column "(Rev. January" beside left-column "For calendar year" -> MUST return '2025' (NEVER 2024)!
-    const crossColRevPg = buildLayoutPage([
-      { text: 'For calendar year', x: 40, y: 40, size: 10 },
-      { text: '(Rev. January', x: 240, y: 40, size: 10 },
-      { text: '2025', x: 40, y: 54, size: 10 },
-      { text: '2024) Form 1099-DIV', x: 240, y: 54, size: 10 },
-    ]);
-    expect(resolveDocumentCalendarYear([crossColRevPg])).toBe('2025');
+    // 15. Codex P1-4 & Round-7 Codex P1-3 (tight 10.5pt gutter at x=140): Right-column "(Rev. January" beside left-column "For calendar year" -> '2025'!
+    for (const rightX of [240, 140] as const) {
+      const crossColRevPg = buildLayoutPage([
+        { text: 'For calendar year', x: 40, y: 40, size: 10 },
+        { text: '(Rev. January', x: rightX, y: 40, size: 10 },
+        { text: '2025', x: 40, y: 54, size: 10 },
+        { text: '2024) Form 1099-DIV', x: rightX, y: 54, size: 10 },
+      ]);
+      expect(resolveDocumentCalendarYear([crossColRevPg]), `rightX=${rightX} leaked rev year!`).toBe('2025');
+    }
+
+    // Round-7 regression (Opus P0 & Codex P0-2): Multi-word pay-stub captions under blank Box 2 -> 'unresolved' (competingLabels)!
+    for (const payCaption of [
+      'Net pay (YTD)',
+      'Net pay this period',
+      'Net pay YTD',
+      'Total net pay',
+      'Total pay',
+      'Grand total',
+      'Current net pay',
+    ] as const) {
+      const payPg = buildLayoutPage([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+        { text: '2 Federal income tax withheld', x: 300, y: 180, size: 8 },
+        { text: payCaption, x: 40, y: 204, size: 10 },
+        { text: '$1,250.00', x: 300, y: 204, size: 10 },
+      ]);
+      const r = extractFormBoxReads(payPg).boxReads.find((b) => b.box === '2');
+      expect(r?.kind, `"${payCaption}" leaked into blank Box 2!`).toBe('unresolved');
+      if (r?.kind === 'unresolved') expect(r.why).toBe('competingLabels');
+    }
   });
 });

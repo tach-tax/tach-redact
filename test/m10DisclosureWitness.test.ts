@@ -527,6 +527,14 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       expect(classifyPageTokens(p1040Active, { redactEin: false }).find((c) => c.text === '1040')?.tokenClass).toBe('ambiguous');
       expect(scanOutputPageIndependently(p1040Active, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
 
+      // Round-7 Codex P1-1: "Participant ID" above "2025 Active Form W-2" -> 2025 MUST still be ambiguous!
+      const p2025FormTrail: PageData = {
+        ...p1040Active,
+        tokens: p1040Active.tokens.map((t) => (t.tokenIndex === 2 ? { ...t, str: '2025' } : t)),
+      };
+      expect(classifyPageTokens(p2025FormTrail, { redactEin: false }).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
+      expect(scanOutputPageIndependently(p2025FormTrail, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+
       const collegeStreetPdf = await buildLinesPdf([
         { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 42, size: 12 },
         { text: "LENDER'S name", x: 40, y: 80, size: 8 },

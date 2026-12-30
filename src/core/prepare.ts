@@ -368,17 +368,29 @@ function extractPage(
     });
   }
 
-  // Anchored whole-caption summary/pay-stub matcher (NEVER matches words inside fund/employer names like
-  // "Vanguard Total Stock Market Index Fund", "Total Wine & More LLC", or "New Balance Athletics Inc"!).
-  const SUMMARY_ROW_CAPTION_RE =
-    /^\s*(?:total|subtotal|net\s+pay|gross\s+pay|take[- ]home(?:\s+pay)?|ytd(?:\s+total)?|year[- ]to[- ]date|summary|balance|total\s+(?:deductions?|earnings?|contributions?|withholding|tax(?:es)?)|deductions?|earnings?|contributions?|401\(?k\)?|withholding|amount\s+due|refund)\s*[:.]?$/i;
+  // Closed payroll/summary vocabulary matcher (Opus P0 + Codex P0-2): every word must belong to the closed
+  // summary/pay-stub vocabulary AND include >= 1 core summary word, catching "Net pay (YTD)", "Net pay this period",
+  // "Total net pay", "Grand total", etc. while NEVER matching fund/employer/bank names!
+  const PAYROLL_SUMMARY_WORD_RE =
+    /^(?:total|subtotal|grand|net|gross|current|prior|period|this|ytd|year|to|date|pay|take|home|summary|balance|deductions?|earnings?|contributions?|401k|withholdings?|amount|due|refund|taxes?|federal|state|local)$/i;
+  const PAYROLL_CORE_WORD_RE =
+    /^(?:total|subtotal|net|gross|ytd|summary|balance|deductions?|earnings?|contributions?|401k|withholdings?|refund)$/i;
+  const isSummaryRowCaption = (label: string): boolean => {
+    const words = label
+      .replace(/401\s*\(\s*k\s*\)/gi, '401k')
+      .replace(/[():.,/-]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((w) => w.length > 0);
+    return words.length > 0 && words.every((w) => PAYROLL_SUMMARY_WORD_RE.test(w)) && words.some((w) => PAYROLL_CORE_WORD_RE.test(w));
+  };
   const hasCompetingSummaryRow = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;
     if (amt.bounds.y < c.anchor.labelBottom) return false;
     return anchors.some((cap) => {
       if (cap.spec.box !== '__caption__' || cap.x >= c.cell.x) return false;
       if (Math.abs(cap.y + cap.h * 0.5 - rowMidY) > Math.max(amt.bounds.h, 10)) return false;
-      if (!SUMMARY_ROW_CAPTION_RE.test(cap.spec.label)) return false;
+      if (!isSummaryRowCaption(cap.spec.label)) return false;
       const hasOwnDashPlaceholder = nonLabelTokens.some(
         (t) =>
           /^[-−–—]$/.test(t.text.trim()) &&

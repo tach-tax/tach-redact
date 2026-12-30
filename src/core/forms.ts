@@ -273,7 +273,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
               const aboveFirst = lines.filter((ml) => ml.y < firstInCol.y - 16 && segInCol(ml, firstInCol.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t) && !sig.re.test(t)));
               const bottomTitledCol = aboveFirst.length >= 2 || aboveFirst.some((ml) => segInCol(ml, firstInCol.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t)));
               const inBetween = lines.filter((ml) => ml.y > lastSameCol.y + 12 && ml.y < occ.y - 8);
-              const betweenSsn = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b(?:ssn|social\s+security\s+(?:number|no\.?)|recipient['’]?s?\s+tin|borrower['’]?s?\s+tin)\b/i.test(t)));
+              const betweenSsn = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b(?:ssn\b|social\s+security\s+(?:number\b|no\.?|#)|recipient['’]?s?\s+tin\b|borrower['’]?s?\s+tin\b)/i.test(t)));
               const betweenWages = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b1[.:]?\s+wages\b/i.test(t)));
               const ssnSplit = betweenSsn.length >= 2 && betweenSsn[betweenSsn.length - 1]!.y - betweenSsn[0]!.y >= 80;
               const wageSplit = betweenWages.length >= 2 && betweenWages[betweenWages.length - 1]!.y - betweenWages[0]!.y >= 80;

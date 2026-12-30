@@ -432,7 +432,9 @@ function classifySingleToken(
   if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || (!segHasIdOrBirthCue && (!aboveHasIdCue || (localIdx > 0 && /^form$/i.test(stripEdgePunct(segTokens[localIdx - 1]!.str))))))) return { tokenClass: 'structural', reason: 'irs_form_id' };
   if (FORM_GLUED_RE.test(clean)) return { tokenClass: 'structural', reason: 'irs_form_id' };
   if (PAGE_GLUED_RE.test(clean)) return { tokenClass: 'structural', reason: 'page_counter' };
-  if (TAX_YEAR_RE.test(clean) && !segHasIdOrBirthCue && (!aboveHasIdCue || /\b(?:form|w-?2|1099|1098|1040|year|copy)\b/i.test(segText))) return { tokenClass: 'structural', reason: 'tax_year' };
+  const adjYearForm = (localIdx > 0 && /^(?:form|year|copy|w-?2|1099|1098|1040)$/i.test(stripEdgePunct(segTokens[localIdx - 1]!.str))) ||
+    (localIdx + 1 < segTokens.length && /^(?:form|w-?2|1099|1098|1040)$/i.test(stripEdgePunct(segTokens[localIdx + 1]!.str)));
+  if (TAX_YEAR_RE.test(clean) && !segHasIdOrBirthCue && (!aboveHasIdCue || adjYearForm)) return { tokenClass: 'structural', reason: 'tax_year' };
   if (ZIP5_RE.test(clean) && isPrecededByUsState(segTokens, localIdx, segHasIdCue)) return { tokenClass: 'structural', reason: 'zip_after_state' };
   if (/^(?:401\(?k\)?|403\(?b\)?|457\(?b\)?)$/i.test(clean)) return { tokenClass: 'structural', reason: 'retirement_plan_code' };
   if (BOX_CODE_RE.test(clean)) {

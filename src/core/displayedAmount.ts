@@ -69,7 +69,7 @@ export interface AmountReconciliationResult {
 const SIGN_CHECK_LUMA_THRESHOLD = 244;
 const MONEY_CORE_RE = /^(?:\$)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,4}))?$/;
 const OCR_S_MONEY_RE = /^S(\d{1,3}(?:,\d{3})+\.\d{2})$/;
-const DETACHED_MINUS_RE = /^[-−–—]\$?$|^\$-$/;
+const DETACHED_MINUS_RE = /^[-−–—]\$?$|^\$[-−–—]$/;
 const DETACHED_PLUS_RE = /^\+\$?$/;
 const DETACHED_OPEN_PAREN_RE = /^\(\$?$/;
 const DETACHED_CLOSE_PAREN_RE = /^\)$/;
@@ -497,12 +497,12 @@ export function extractPageAmountReads(
               signMarkKeys.push(tokKey(page.pageIndex, prev.tokenIndex));
             }
           } else if (
-            gap > maxSignGap &&
+            gap >= -2 &&
             ((DETACHED_MINUS_RE.test(prevTrim) &&
-              gap <= (prevTrim.includes('$') ? Math.max(tok.fontSize * 8, 80) : maxAmbiguousGap) &&
-              !boundToEarlierWord) ||
+              gap <= (prevTrim.includes('$') ? Math.max(tok.fontSize * 8, 80) : maxAmbiguousGap)) ||
               (isOpenParen && gap <= Math.max(tok.fontSize * 12, 120)))
           ) {
+            // Covers BOTH wide-gap signs AND bare '-' after a word within 11..55pt (e.g. "Loss - [15pt] 1,250.00")!
             glyphTokens.unshift(prev);
             consumedSignTokens.add(prev.tokenIndex);
             ambiguousSignMark = true;

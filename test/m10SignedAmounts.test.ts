@@ -530,23 +530,37 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       expect(distRecon.mismatches).toHaveLength(1);
     }
 
-    // Round-6 regression (Opus P1-1 & Codex P0-1): "Loss -$ [gap] 1,250.00" NEVER reads positive at gaps 15/24/40/60pt!
-    for (const gap of [15, 24, 40, 60] as const) {
-      const labeledMinusDollar: PageData = {
+    // Round-6 & Round-7 regressions (Opus P1-1 & Codex P0-1 & P1-2):
+    // "Loss -$ [gap] 1,250.00", "Loss $− [15pt] 1,250.00", and "Loss - [11..40pt] 1,250.00" NEVER read positive!
+    for (const signTok of ['-$', '$\u2212'] as const) {
+      for (const gap of [15, 24, 40, 60] as const) {
+        const labeledMinusDollar: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+          tokens: [
+            { str: 'Loss', x: 76, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+            { str: signTok, x: 100, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+            { str: '1,250.00', x: 110 + gap, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          ],
+        };
+        const lr = extractPageAmountReads(labeledMinusDollar);
+        expect(lr).toHaveLength(1);
+        if (gap <= 26) {
+          expect(lr[0]?.kind === 'amount' ? lr[0].amount.cents : null, `${signTok} gap=${gap}pt must be -125000`).toBe(-125000);
+        } else {
+          expect(lr[0]?.kind, `${signTok} gap=${gap}pt must be unresolvedSign`).toBe('unresolvedSign');
+        }
+      }
+    }
+    for (const gap of [11, 20, 40] as const) {
+      const bareMinusAfterWord: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
         tokens: [
           { str: 'Loss', x: 76, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
-          { str: '-$', x: 100, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
-          { str: '1,250.00', x: 110 + gap, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '-', x: 100, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1,250.00', x: 104 + gap, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
         ],
       };
-      const lr = extractPageAmountReads(labeledMinusDollar);
-      expect(lr).toHaveLength(1);
-      if (gap <= 26) {
-        expect(lr[0]?.kind === 'amount' ? lr[0].amount.cents : null, `gap=${gap}pt must be -125000`).toBe(-125000);
-      } else {
-        expect(lr[0]?.kind, `gap=${gap}pt must be unresolvedSign`).toBe('unresolvedSign');
-      }
+      expect(extractPageAmountReads(bareMinusAfterWord)[0]?.kind, `Loss - gap=${gap}pt must be unresolvedSign`).toBe('unresolvedSign');
     }
   });
 });

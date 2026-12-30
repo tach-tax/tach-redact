@@ -358,6 +358,20 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       tokens: mixedWagesOnly.tokens.map((t) => (t.tokenIndex === 9 ? { ...t, str: '1.' } : t)),
     };
     expect(detectPageFormInstances([mixedDotWages])).toHaveLength(2);
+
+    // Round-7 Codex P0-1 & Opus P2 #2: Mixed 2-up W-2 with "a Employee's social security #" -> 2 instances!
+    const mixedSsnHash: PageData = {
+      ...mixed2Up,
+      tokens: [
+        ...mixed2Up.tokens.filter((t) => t.tokenIndex !== 4),
+        { str: 'a', x: 40, y: 280, w: 6, h: 9, fontSize: 9, page: 0, tokenIndex: 40 },
+        { str: "Employee's", x: 50, y: 280, w: 46, h: 9, fontSize: 9, page: 0, tokenIndex: 41 },
+        { str: 'social', x: 100, y: 280, w: 24, h: 9, fontSize: 9, page: 0, tokenIndex: 42 },
+        { str: 'security', x: 128, y: 280, w: 32, h: 9, fontSize: 9, page: 0, tokenIndex: 43 },
+        { str: '#', x: 164, y: 280, w: 8, h: 9, fontSize: 9, page: 0, tokenIndex: 44 },
+      ],
+    };
+    expect(detectPageFormInstances([mixedSsnHash])).toHaveLength(2);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {
