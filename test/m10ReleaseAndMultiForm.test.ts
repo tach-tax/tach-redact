@@ -525,9 +525,10 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       expect(offInsts[0]?.formTypes).toEqual([label]);
     }
 
-    // Round-14 Opus P1 #2: Top-right Form 1 + bottom-left bare "Form 1099-INT" (NO IRS footer evidence) -> MUST stay 2 instances!
+    // Round-14/15 Opus P1 #2 + Codex P0-5: Top-right Form 1 + bottom-left bare "Form 1099-INT" MUST stay 2 instances
+    // EVEN WHEN an unrelated right-column segment on y=360 contains "Department of the Treasury"!
     const twoFormTopRightBottomLeft: PageData = {
-      pageIndex: 0, width: 612, height: 792, rawCharCount: 100, isImageOnly: false, ocrUsed: false,
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 120, isImageOnly: false, ocrUsed: false,
       tokens: [
         { str: 'Form', x: 412, y: 53, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
         { str: '1099-INT', x: 438, y: 53, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
@@ -536,11 +537,30 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
         { str: 'number', x: 160, y: 132, w: 28, h: 8, fontSize: 8, page: 0, tokenIndex: 4 },
         { str: 'Form', x: 50, y: 360, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
         { str: '1099-INT', x: 76, y: 360, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 6 },
+        { str: 'Department', x: 350, y: 360, w: 50, h: 8, fontSize: 8, page: 0, tokenIndex: 7 },
+        { str: 'of', x: 404, y: 360, w: 10, h: 8, fontSize: 8, page: 0, tokenIndex: 8 },
+        { str: 'the', x: 418, y: 360, w: 14, h: 8, fontSize: 8, page: 0, tokenIndex: 9 },
+        { str: 'Treasury', x: 436, y: 360, w: 38, h: 8, fontSize: 8, page: 0, tokenIndex: 10 },
       ],
     };
     expect(detectPageFormInstances([twoFormTopRightBottomLeft])).toHaveLength(2);
 
-    // Round-14 Codex P0-3: Staggered 2-up bottom-titled 1099-INT (left y=100, right y=145) -> MUST stay 2 instances!
+    // Round-15 Codex P1-5 & Opus P2 #4: Footer with spelled-out month "(Rev. April 2025)" OR "www.irs.gov/Form1099INT" alone -> 1 instance!
+    for (const footerTail of ['(Rev. April 2025)', 'www.irs.gov/Form1099INT'] as const) {
+      const monthRevFooterPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 80, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Form', x: 412, y: 53, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: '1099-INT', x: 438, y: 53, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'Form', x: 50, y: 360, w: 22, h: 9, fontSize: 9, page: 0, tokenIndex: 2 },
+          { str: '1099-INT', x: 76, y: 360, w: 44, h: 9, fontSize: 9, page: 0, tokenIndex: 3 },
+          { str: footerTail, x: 124, y: 360, w: 80, h: 9, fontSize: 9, page: 0, tokenIndex: 4 },
+        ],
+      };
+      expect(detectPageFormInstances([monthRevFooterPg]), `Footer "${footerTail}" MUST yield 1 instance`).toHaveLength(1);
+    }
+
+    // Round-14/15 Codex P0-3 & P2: Staggered 2-up bottom-titled 1099-INT (left y=100, right y=145 EVEN WITH "(Rev. 1-2024)") -> MUST stay 2 instances!
     const staggered2Up: PageData = {
       pageIndex: 0, width: 612, height: 792, rawCharCount: 80, isImageOnly: false, ocrUsed: false,
       tokens: [
@@ -548,6 +568,8 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
         { str: '1099-INT', x: 92, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
         { str: 'Form', x: 366, y: 145, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
         { str: '1099-INT', x: 392, y: 145, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        { str: '(Rev.', x: 442, y: 145, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        { str: '1-2024)', x: 466, y: 145, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
       ],
     };
     expect(detectPageFormInstances([staggered2Up])).toHaveLength(2);

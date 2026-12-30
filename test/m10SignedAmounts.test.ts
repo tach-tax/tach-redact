@@ -747,8 +747,23 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
         ],
       };
       const rr = extractPageAmountReads(pg);
+      expect(rr, `${label} MUST produce 2 reads`).toHaveLength(2);
       expect(rr[0]?.kind, `${label} MUST emit unresolvedSign for $85,000.00`).toBe('unresolvedSign');
+      expect(rr[1]?.kind === 'amount' ? rr[1].amount.cents : null, `${label} MUST parse second amount as -50000`).toBe(-50000);
     }
+
+    // Codex P1-3: Split "$ (500.00 )" attaches '$' into glyphs & canonical text!
+    const splitDollarParenPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$', x: 100, y: 100, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '(500.00', x: 108, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: ')', x: 144, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    const sdpRead = extractPageAmountReads(splitDollarParenPg)[0];
+    expect(sdpRead?.kind === 'amount' ? sdpRead.amount.cents : null).toBe(-50000);
+    expect(sdpRead?.kind === 'amount' ? sdpRead.amount.glyphs : []).toContain('0:0');
 
     // Round-14 Opus P0 #1 + Codex P0-5: Trailing '-' before prose words NEVER silently flips positive!
     // Hugging dash ("$1,250.00 -" [2.8pt] "Adjusted" [12pt]) -> -125000; symmetric ("$1,250.00 - CR", "- USD", "- Regular") -> unresolvedSign!
@@ -788,11 +803,23 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
             ],
           };
           const r = extractPageAmountReads(matPg)[0];
+          expect(r, `font=${fontSize} left=${leftGap} right=${rightGap} produced no read!`).toBeDefined();
           const flippedPositive = r?.kind === 'amount' && r.amount.cents > 0;
           expect(flippedPositive, `font=${fontSize} left=${leftGap} right=${rightGap} silently flipped positive!`).toBe(false);
         }
       }
     }
+
+    // Codex P1-4: 14pt amount + 8pt dash (6pt left, 23pt right) -> negative in BOTH audit & prepare!
+    const mixedSizeDashPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$85,000.00', x: 40, y: 100, w: 60, h: 14, fontSize: 14, page: 0, tokenIndex: 0 },
+        { str: '-', x: 106, y: 103, w: 4, h: 8, fontSize: 8, page: 0, tokenIndex: 1 },
+        { str: 'Regular', x: 133, y: 103, w: 36, h: 8, fontSize: 8, page: 0, tokenIndex: 2 },
+      ],
+    };
+    expect(extractPageAmountReads(mixedSizeDashPg)[0]?.kind === 'amount' ? (extractPageAmountReads(mixedSizeDashPg)[0] as { amount: { cents: number } }).amount.cents : null).toBe(-8500000);
 
     // Round-13 & Round-14 Codex P0-2 / P0-6: Single black speckle pixel MUST NOT collapse contrastCutoff to 140 (upright + 90° + 270°, incl. n=4 narrow zone)!
     const dSpeck0 = new Uint8Array(w2 * h2).fill(255);
@@ -845,12 +872,40 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       const ctxSh270 = buildSignZoneLumaContext({ data: sh270, width: rw90, height: rh90 }, 2, 2, 80, 200, 270);
       expect(extractPageAmountReads(drawnTrail16Pg, ctxSh270)[0]?.kind, `bg=${bg} rot=270 MUST emit unresolvedSign`).toBe('unresolvedSign');
     }
-    // Positive control on 10% gray shaded cell WITH a black box border and NO minus sign -> reads cleanly as +125000!
+    // Positive control on 10% gray shaded cell WITH black top+bottom+left box borders (Codex P1-1 empty bgSamples!) and NO minus sign -> +125000!
     const shClean = new Uint8Array(w2 * h2).fill(230);
-    for (let x = 0; x < w2; x += 1) shClean[60 * w2 + x] = 0;
+    for (let x = 0; x < w2; x += 1) { shClean[60 * w2 + x] = 0; shClean[79 * w2 + x] = 0; }
     for (let y = 0; y < h2; y += 1) shClean[y * w2 + 320] = 0;
     const ctxShClean = buildSignZoneLumaContext({ data: shClean, width: w2, height: h2 }, 2, 2, 200, 80, 0);
     const shCleanRead = extractPageAmountReads(drawnTrail16Pg, ctxShClean)[0];
     expect(shCleanRead?.kind === 'amount' ? shCleanRead.amount.cents : null).toBe(125000);
+
+    // Round-15 Opus P1-3 + Codex P0-4: Mixed white + shaded cell edge inside sign zone (0°/90°/270° for luma 230/237/242) -> ALWAYS unresolvedSign!
+    for (const bg of [230, 237, 242] as const) {
+      // Codex P0-4 exact geometry: white through x=81, gray cell from x=82..150, black minus at x=88..94, y=35..36, amount at x=100
+      const mix0 = new Uint8Array(200 * 80).fill(255);
+      for (let y = 20; y < 55; y += 1) for (let x = 82; x < 160; x += 1) mix0[y * 200 + x] = bg;
+      for (let y = 35; y <= 36; y += 1) for (let x = 88; x <= 94; x += 1) mix0[y * 200 + x] = 0;
+      const ctxMix0 = buildSignZoneLumaContext({ data: mix0, width: 200, height: 80 }, 1, 1, 200, 80, 0);
+      const mixAmtPg: PageData = {
+        pageIndex: 0, width: 200, height: 80, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+        tokens: [{ str: '$1,250.00', x: 100, y: 30, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 0 }],
+      };
+      expect(extractPageAmountReads(mixAmtPg, ctxMix0)[0]?.kind, `mixed white+gray(${bg}) rot=0 MUST emit unresolvedSign`).toBe('unresolvedSign');
+
+      // Rotated 90° mixed white + gray cell edge around vertical stroke at x=69..70, y=58..67
+      const mix90 = new Uint8Array(rw90 * rh90).fill(255);
+      for (let y = 52; y < 95; y += 1) for (let x = 55; x < 85; x += 1) mix90[y * rw90 + x] = bg;
+      for (let y = 58; y <= 67; y += 1) for (let x = 69; x <= 70; x += 1) mix90[y * rw90 + x] = 0;
+      const ctxMix90 = buildSignZoneLumaContext({ data: mix90, width: rw90, height: rh90 }, 2, 2, 80, 200, 90);
+      expect(extractPageAmountReads(drawnTrail16Pg, ctxMix90)[0]?.kind, `mixed white+gray(${bg}) rot=90 MUST emit unresolvedSign`).toBe('unresolvedSign');
+
+      // Rotated 270° mixed white + gray cell edge around vertical stroke at x=89..90, y=332..341
+      const mix270 = new Uint8Array(rw90 * rh90).fill(255);
+      for (let y = 326; y < 370; y += 1) for (let x = 75; x < 105; x += 1) mix270[y * rw90 + x] = bg;
+      for (let y = 332; y <= 341; y += 1) for (let x = 89; x <= 90; x += 1) mix270[y * rw90 + x] = 0;
+      const ctxMix270 = buildSignZoneLumaContext({ data: mix270, width: rw90, height: rh90 }, 2, 2, 80, 200, 270);
+      expect(extractPageAmountReads(drawnTrail16Pg, ctxMix270)[0]?.kind, `mixed white+gray(${bg}) rot=270 MUST emit unresolvedSign`).toBe('unresolvedSign');
+    }
   });
 });

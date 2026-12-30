@@ -157,7 +157,7 @@ function mintRevisionDate(raw: string): RevisionDate {
 }
 
 const REVISION_SPAN_RE =
-  /\(?\b(?:rev\s*\.?|revised|revision)\s*(?:[a-z]+\s*[.,]*(?:\s*,)?\s+(?:\d{1,2}\s*,?\s+)?)?(?:\d{1,2}[-/])?(?:19|20)\d{2}\s*\)?/gi;
+  /\(?\b(?:rev\s*\.?|revised|revision)\s*(?:[a-z]+\s*[.,]*(?:\s*,)?\s+(?:\d{1,2}\s*,?\s+)?)?(?:\d{1,2}\s*[-/]\s*)?(?:19|20)\d{2}\s*\)?/gi;
 const NON_CALENDAR_YEAR_CTX_RE =
   /\b(?:rev\s*\.?|revised|revision|omb\s+no\.?|cat\.?\s*no\.?|copyright|©|printed|effective|expires?)\b/i;
 const EXPLICIT_CALENDAR_LABEL_RE = /\b(?:for\s+calendar\s+year|calendar\s+year|tax\s+year)\b/i;

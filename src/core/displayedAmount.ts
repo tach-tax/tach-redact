@@ -169,8 +169,14 @@ export function buildSignZoneLumaContext(
   return { luma, ruleFreeMask, scaleX, scaleY, pageWidth, pageHeight, rotationDeg };
 }
 
-function computeContrastCutoff(bgSamples: number[]): number {
-  if (bgSamples.length === 0) return Math.min(SIGN_CHECK_LUMA_THRESHOLD, 245);
+const SOLID_DARK_LUMA_THRESHOLD = 120;
+
+function computeContrastCutoff(bgSamples: number[], paperLuma = 255): number {
+  if (bgSamples.length === 0) {
+    return paperLuma <= SIGN_CHECK_LUMA_THRESHOLD
+      ? Math.max(140, Math.round(paperLuma - 18))
+      : Math.min(SIGN_CHECK_LUMA_THRESHOLD, 245);
+  }
   bgSamples.sort((a, b) => a - b);
   const n = bgSamples.length;
   const median = bgSamples[Math.floor(n * 0.5)]!;
@@ -183,6 +189,99 @@ function computeContrastCutoff(bgSamples: number[]): number {
       ? Math.min(SIGN_CHECK_LUMA_THRESHOLD, Math.round(median - 10))
       : Math.min(240, Math.round(median - Math.max(18, bgNoise * 1.5))),
   );
+}
+
+/**
+ * Dedicated solid-dark (luma <= 120) stroke check using contiguous run-length grid-rule exclusion ONLY.
+ * Handles T-junction/corner box borders cleanly AND is immune to 5-25% gray shading (uniform OR mixed white+shaded cell edges) at 0/90/270 deg!
+ */
+function hasSolidDarkSignStroke(
+  data: Uint8Array,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  scaleX: number,
+  scaleY: number,
+  rotated90: boolean,
+): boolean {
+  const rw = x1 - x0;
+  const rh = y1 - y0;
+  const darkAt = (x: number, y: number): boolean => (data[y * width + x] ?? 255) <= SOLID_DARK_LUMA_THRESHOLD;
+  const minHRun = rotated90 ? Math.max(rw + 3, Math.round(14 * scaleX)) : Math.max(rw + 4, Math.round(20 * scaleX));
+  const minVRun = rotated90 ? Math.max(rh + 4, Math.round(20 * scaleY)) : Math.max(rh + 3, Math.round(14 * scaleY));
+  const isLongDarkH = (x: number, y: number): boolean => {
+    let lx = x, rx = x;
+    while (lx > 0 && rx - lx + 1 < minHRun && darkAt(lx - 1, y)) lx -= 1;
+    while (rx + 1 < width && rx - lx + 1 < minHRun && darkAt(rx + 1, y)) rx += 1;
+    return rx - lx + 1 >= minHRun;
+  };
+  const isLongDarkV = (x: number, y: number): boolean => {
+    let ty = y, by = y;
+    while (ty > 0 && by - ty + 1 < minVRun && darkAt(x, ty - 1)) ty -= 1;
+    while (by + 1 < height && by - ty + 1 < minVRun && darkAt(x, by + 1)) by += 1;
+    return by - ty + 1 >= minVRun;
+  };
+  if (rotated90) {
+    const midX0 = x0 + Math.floor(rw * 0.15);
+    const midX1 = Math.max(midX0 + 1, x1 - Math.floor(rw * 0.15));
+    const minDashPx = Math.max(3, Math.round(2.0 * scaleY));
+    const bandW = midX1 - midX0;
+    const grid = new Uint8Array(bandW * rh);
+    const rowHit = new Uint8Array(rh);
+    let total = 0, maxRun = 0, rows = 0;
+    for (let x = midX0; x < midX1; x += 1) {
+      let run = 0;
+      for (let y = y0; y < y1; y += 1) {
+        if (darkAt(x, y) && !isLongDarkH(x, y) && !isLongDarkV(x, y)) {
+          total += 1; rowHit[y - y0] = 1; grid[(y - y0) * bandW + (x - midX0)] = 1;
+          if (++run > maxRun) maxRun = run;
+        } else run = 0;
+      }
+    }
+    for (let i = 0; i < rh; i += 1) if (rowHit[i] === 1) rows += 1;
+    if (total >= 4 && maxRun >= minDashPx && rows >= minDashPx) return true;
+    const minParen = Math.max(5, Math.round(rw * 0.45));
+    for (let ry = 0; ry < rh; ry += 1) {
+      let hRun = 0;
+      for (let dx = 0; dx < bandW; dx += 1) {
+        const hit = grid[ry * bandW + dx] === 1 || (ry + 1 < rh && grid[(ry + 1) * bandW + dx] === 1) || (ry + 2 < rh && grid[(ry + 2) * bandW + dx] === 1);
+        if (hit) { if (++hRun >= minParen) return true; } else hRun = 0;
+      }
+    }
+    return false;
+  }
+  const midY0 = y0 + Math.floor(rh * 0.15);
+  const midY1 = Math.max(midY0 + 1, y1 - Math.floor(rh * 0.15));
+  const minDashPx = Math.max(3, Math.round(2.0 * scaleX));
+  const bandH = midY1 - midY0;
+  const grid = new Uint8Array(rw * bandH);
+  const colHit = new Uint8Array(rw);
+  let total = 0, maxRun = 0, cols = 0;
+  for (let y = midY0; y < midY1; y += 1) {
+    const by = (y - midY0) * rw;
+    let run = 0;
+    for (let x = x0; x < x1; x += 1) {
+      if (darkAt(x, y) && !isLongDarkH(x, y) && !isLongDarkV(x, y)) {
+        total += 1; colHit[x - x0] = 1; grid[by + (x - x0)] = 1;
+        if (++run > maxRun) maxRun = run;
+      } else run = 0;
+    }
+  }
+  for (let i = 0; i < rw; i += 1) if (colHit[i] === 1) cols += 1;
+  if (total >= 4 && maxRun >= minDashPx && cols >= minDashPx) return true;
+  const minParen = Math.max(5, Math.round(rh * 0.45));
+  for (let cx = 0; cx < rw; cx += 1) {
+    let vRun = 0;
+    for (let dy = 0; dy < bandH; dy += 1) {
+      const o = dy * rw + cx;
+      const hit = grid[o] === 1 || (cx + 1 < rw && grid[o + 1] === 1) || (cx + 2 < rw && grid[o + 2] === 1);
+      if (hit) { if (++vRun >= minParen) return true; } else vRun = 0;
+    }
+  }
+  return false;
 }
 
 /**
@@ -204,6 +303,8 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
   if (rotated90 ? (rw < 2 || rh < 3) : (rw < 3 || rh < 2)) return false;
 
   const { data, width, height } = ctx.luma;
+  // First check solid-dark strokes (luma <= 120) with thin-grid-rule exclusion only: immune to mixed white+shaded cell edges!
+  if (hasSolidDarkSignStroke(data, width, height, x0, y0, x1, y1, ctx.scaleX, ctx.scaleY, rotated90)) return true;
   // Estimate local paper/shading luma (p80 of zone pixels) BEFORE grid-rule masking so 5-10% gray shaded boxes
   // (luma <= 244) NEVER treat the entire cell as ink and erase solid black minus signs (kills Opus P1 #4)!
   const zoneSamples: number[] = [];
@@ -261,7 +362,7 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
       if (leftBgOk) bgSamples.push(data[y * width + x0] ?? 255);
       if (rightBgOk) bgSamples.push(data[y * width + (x1 - 1)] ?? 255);
     }
-    const contrastCutoff = computeContrastCutoff(bgSamples);
+    const contrastCutoff = computeContrastCutoff(bgSamples, paperLuma);
     const midX0 = x0 + Math.floor(rw * 0.15);
     const midX1 = Math.max(midX0 + 1, x1 - Math.floor(rw * 0.15));
     const minDashPx = Math.max(3, Math.round(2.0 * ctx.scaleY));
@@ -350,7 +451,7 @@ function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boolean {
     if (topBgOk) bgSamples.push(data[y0 * width + x] ?? 255);
     if (botBgOk) bgSamples.push(data[(y1 - 1) * width + x] ?? 255);
   }
-  const contrastCutoff = computeContrastCutoff(bgSamples);
+  const contrastCutoff = computeContrastCutoff(bgSamples, paperLuma);
 
   // Scan the vertical middle band (where minus signs and parens live) for a contiguous sign stroke.
   const midY0 = y0 + Math.floor(rh * 0.15);
@@ -558,9 +659,9 @@ export function extractPageAmountReads(
         }
       }
 
-      // Attach immediate detached '$' to the left (up to 32pt accounting column gap: "$ 1,250.00" or "- $ 20.00").
+      // Attach immediate detached '$' to the left (up to 32pt accounting column gap: "$ 1,250.00", "- $ 20.00", or "$ (500.00 )").
       let leadIdx = i;
-      if (!unclosedInlineParen && !tok.str.includes('$') && leadIdx > 0) {
+      if (!tok.str.includes('$') && leadIdx > 0) {
         const left = line.tokens[leadIdx - 1]!;
         const gap = tok.x - (left.x + left.w);
         if (!consumedSignTokens.has(left.tokenIndex) && left.str.trim() === '$' && gap >= -2 && gap <= Math.max(tok.fontSize * 3.0, 32)) {
@@ -703,7 +804,7 @@ export function extractPageAmountReads(
               afterClass.kind === 'none' &&
               nextAnyTok !== undefined &&
               /^\p{L}/u.test(nextAnyTok.str.trim()) &&
-              gapToNextWord <= Math.max(tok.fontSize * 1.8, 18);
+              gapToNextWord <= Math.max(Math.min(next.h, tok.fontSize) * 1.8, 18);
             const hugsAmountBeforeProse =
               nextGap <= Math.max(tok.fontSize * 0.38, 2.5) &&
               gapToNextWord >= Math.max(nextGap * 2.5, tok.fontSize * 0.5);
@@ -846,7 +947,7 @@ export function extractSurvivingAmountReads(
 ): readonly SurvivingAmountEntry[] {
   const byId = new Map(tokens.map((t) => [t.id, t]));
   const pageData: PageData = {
-    pageIndex, width, height, rawCharCount: 0, isImageOnly: false, ocrUsed: false,
+    pageIndex, width, height, rawCharCount: 0, isImageOnly: false, ocrUsed: tokens.some((t) => t.source === 'ocr'),
     tokens: tokens.map((t) => ({
       str: t.text, x: t.rect.x, y: t.rect.y, w: t.rect.w, h: t.rect.h,
       fontSize: Math.max(t.rect.h, 6), page: pageIndex, tokenIndex: t.id,

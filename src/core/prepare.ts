@@ -94,11 +94,11 @@ function evidence(page: AuditedLayoutPage, tokens: readonly SurvivingToken[]): E
   };
 }
 
-const SIGN_OR_CURRENCY_PREFIX_RE = /^(?:[-−–—+]\$?|\$[-−–—]?|\(\$?)$/;
+const SIGN_OR_CURRENCY_PREFIX_RE = /^(?:[-−–—+]\$?|\$[-−–—(]?|\(\$?)$/;
 const UNPARSED_MONEY_LIKE_RE = /\$\s*\d|\d{1,3}(?:,\d{3})+|\d+\.\d{2}/;
 
-function isMoneyOrSignToken(text: string): boolean {
-  return parseMoneyToken(text) !== null || SIGN_OR_CURRENCY_PREFIX_RE.test(text.trim());
+function isMoneyOrSignToken(text: string, ocrUsed = false): boolean {
+  return parseMoneyToken(text, ocrUsed) !== null || SIGN_OR_CURRENCY_PREFIX_RE.test(text.trim());
 }
 
 function splitRowSegments(row: readonly SurvivingToken[]): SurvivingToken[][] {
@@ -155,6 +155,7 @@ const NON_BOX_PREFIX_RE = /^(?:page|copy|form|part|line|year|for|omb|cat|rev|sec
 function discoverManifestAnchors(
   rows: readonly (readonly SurvivingToken[])[],
   manifestSpecs: readonly FormBoxSpec[],
+  ocrUsed = false,
 ): ManifestAnchor[] {
   const byBox = new Map(manifestSpecs.map((s) => [s.box.toLowerCase(), s]));
   const anchors: ManifestAnchor[] = [];
@@ -178,7 +179,7 @@ function discoverManifestAnchors(
         let end = start + 1;
         while (end < seg.length) {
           const t = seg[end]!;
-          if (isMoneyOrSignToken(t.text)) break;
+          if (isMoneyOrSignToken(t.text, ocrUsed)) break;
           const nextBox = t.text.replace(/[.:]$/, '').toLowerCase();
           if (end > start + 1 && (nextBox === 'box' || (BOX_CODE_TOKEN_RE.test(t.text) && byBox.has(nextBox)))) break;
           end += 1;
@@ -215,11 +216,11 @@ function discoverManifestAnchors(
       // Register any uncovered leading caption in this segment (e.g. "Total", "Net pay", "401(k) $1,250.00")
       // as a boundary-only cell anchor, UNLESS it is a tightly-wrapped label tail for an incomplete manifest label above!
       let capEnd = 0;
-      while (capEnd < seg.length && !covered.has(seg[capEnd]!.id) && !isMoneyOrSignToken(seg[capEnd]!.text)) capEnd += 1;
+      while (capEnd < seg.length && !covered.has(seg[capEnd]!.id) && !isMoneyOrSignToken(seg[capEnd]!.text, ocrUsed)) capEnd += 1;
       if (capEnd > 0) {
         const capToks = seg.slice(0, capEnd);
         const capText = capToks.map((t) => t.text).join(' ').trim();
-        const hasMoneyAfter = capEnd < seg.length && isMoneyOrSignToken(seg[capEnd]!.text);
+        const hasMoneyAfter = capEnd < seg.length && isMoneyOrSignToken(seg[capEnd]!.text, ocrUsed);
         if (
           /\p{L}/u.test(capText) &&
           !NON_CELL_BANNER_RE.test(capText) &&
@@ -344,7 +345,8 @@ function extractPage(
   }
 
   const manifest = FORM_MANIFESTS[formType];
-  const anchors = discoverManifestAnchors(rows, manifest.boxes);
+  const ocrUsed = page.tokens.some((t) => t.source === 'ocr');
+  const anchors = discoverManifestAnchors(rows, manifest.boxes, ocrUsed);
   const cells = partitionPageIntoCells(anchors, page.width, page.height);
   const allLabelIds = new Set<number>();
   for (const a of anchors) for (const id of a.labelTokenIds) allLabelIds.add(id);
@@ -368,26 +370,25 @@ function extractPage(
     });
   }
 
-  // Tail-anchored entity/fund/org suffix exclusion + summary/payroll grammar (Opus #1 + Codex P0-3):
-  const ENTITY_TAIL_RE =
-    /\b(?:llc|inc|corp|corporation|ltd|lp|llp|co|company|fund|portfolio|reit|etf|bank|trust|credit\s+union|group|partners|holdings|logistics|athletics|administrators|processing|services|solutions|technologies|systems|industries|association|foundation|properties|realty|mortgage|more)\s*$/i;
+  // Entity/fund/org exclusion (anywhere + tail-anchored) + payroll/summary grammar (Opus P1-1 + Codex P0-1):
+  const ENTITY_ANYWHERE_RE =
+    /\b(?:llc|inc|corp|corporation|ltd|lp|llp|fund|portfolio|reit|etf|bank|trust|credit\s+union|group|partners|holdings|logistics|athletics|administrators|processing|solutions|technologies|industries|association|foundation|properties|realty|mortgage|supply|xpress|express|center|centre|clinic|class\s+[a-z0-9]+|series\s+[a-z0-9]+|shares|advisers|advisors)\b/i;
+  const ENTITY_TAIL_RE = /\b(?:co|company|services|systems|more)\s*$/i;
   const SUMMARY_HEAD_RE =
-    /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund|current|prior|tax(?:es)?|withheld|pretax|pre_tax)\b/i;
+    /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund|current|prior|tax(?:es)?|withheld|pretax|pre_tax|post_tax|after_tax|overtime|voluntary|additional)\b/i;
   const SUMMARY_NOUN_RE =
-    /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|direct|deposit|stock|company|fica|medicare|oasdi|social_security|health_insurance|insurance|pretax|pre_tax|medical|dental|vision|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer)$/i;
-  const SUMMARY_CONNECTOR_RE = /^(?:for|this|the|of|to|and)$/i;
+    /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|direct|deposit|stock|company|fica|medicare|oasdi|social_security|health_insurance|insurance|pretax|pre_tax|post_tax|after_tax|before|after|post|other|overtime|voluntary|additional|less|paid|hours|roth|fsa|hsa|unemployment|disability|medical|dental|vision|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer)$/i;
   const isSummaryRowCaption = (label: string): boolean => {
     const clean = label.replace(/401\s*\(\s*k\s*\)/gi, '401k').replace(/[():.,/&'-]+/g, ' ').trim();
-    if (clean.length === 0 || ENTITY_TAIL_RE.test(clean)) return false;
+    if (clean.length === 0 || ENTITY_ANYWHERE_RE.test(clean) || ENTITY_TAIL_RE.test(clean)) return false;
     const norm = clean.replace(
-      /\b(?:social\s+security|health\s+insurance|pre\s+tax|year\s+to\s+date|take\s+home|grand\s+total|amount\s+due)\b/gi,
+      /\b(?:social\s+security|health\s+insurance|pre\s+tax|post\s+tax|after\s+tax|year\s+to\s+date|take\s+home|grand\s+total|amount\s+due)\b/gi,
       (m) => m.toLowerCase().replace(/\s+/g, '_'),
     );
     if (/^(?:take_home|year_to_date|amount_due|grand_total)\b/i.test(norm)) return true;
-    const contentWords = norm.split(/\s+/).filter((w) => !SUMMARY_CONNECTOR_RE.test(w));
-    if (contentWords.length === 0) return false;
-    if (contentWords.length === 1) return SUMMARY_HEAD_RE.test(contentWords[0]!);
-    return SUMMARY_HEAD_RE.test(norm) && contentWords.every((w) => SUMMARY_NOUN_RE.test(w));
+    const words = norm.split(/\s+/);
+    if (words.length === 1) return SUMMARY_HEAD_RE.test(norm);
+    return SUMMARY_HEAD_RE.test(norm) && words.filter((w) => SUMMARY_NOUN_RE.test(w)).length >= 2;
   };
   const hasCompetingSummaryRow = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;

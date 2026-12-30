@@ -71,7 +71,7 @@ const FORM_SIGNATURES: readonly FormSignature[] = [
 const EXPLICIT_CONTINUATION_RE = /\b(?:form\s+[a-z0-9-]+\s*\(?\s*continued\s*\)?|continuation\s+(?:sheet|page|statement)|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
 const FULL_FORM_START_HEADER_RE = /\b(?:wage\s+and\s+tax\s+statement|(?:a\s+)?employee(?:['’]s|s)?\s+(?:social\s+security(?:\s+(?:number|no\.?))?|ssn)|(?:e\s+)?employee(?:['’]s|s)?\s+(?:first\s+)?name|1\s+wages,\s*tips|recipient(?:['’]s|s)?\s+(?:tin|ssn|name)|borrower(?:['’]s|s)?\s+(?:tin|ssn|name)|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
 const FOOTER_BOILERPLATE_RE = /^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|do\s+not\s+(?:file|cut)|see\s+instructions|important\s+tax\s+return\s+document|notice\s+to\s+(?:employee|recipient))/i;
-const EXPLICIT_FORM_FOOTER_RE = /\b(?:rev\s*\.?\s*(?:\d{1,2}[-/])?(?:19|20)\d{2}|cat\.?\s*no\.?|www\.irs\.gov\/form|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|do\s+not\s+cut)\b/i;
+const EXPLICIT_FORM_FOOTER_RE = /\b(?:rev\s*\.?\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[.,]*(?:\s+\d{1,2}\s*,?)?\s+|\d{1,2}\s*[-/]\s*)?(?:19|20)\d{2}|cat\.?\s*no\.?|www\.irs\.gov\/form[a-z0-9-]*|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|do\s+not\s+cut)\b/i;
 
 function isKnownFormType(label: string): label is FormType {
   return Object.prototype.hasOwnProperty.call(FORM_FLOORS, label);
@@ -263,7 +263,8 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
           const sameLabelHits = rawHits.filter((h) => h.label === occ.label);
           const withOcc = [...rawHits, occ];
           const pageHasMultiCol = occs.length > 1 || withOcc.some((a, ai) => withOcc.slice(ai + 1).some((b) => Math.abs(a.y - b.y) < 55 && Math.abs(a.x - b.x) >= 120));
-          const refHits = sameColHits.length > 0 ? sameColHits : !pageHasMultiCol && sameLabelHits.length > 0 && EXPLICIT_FORM_FOOTER_RE.test(line.text) ? sameLabelHits : [];
+          const occSegText = splitLineIntoSegments(line).find((s) => occ.x >= s[0]!.x - 2 && occ.x <= s[s.length - 1]!.x + s[s.length - 1]!.w + 2)?.map((t) => t.str).join(' ') ?? '';
+          const refHits = sameColHits.length > 0 ? sameColHits : !pageHasMultiCol && sameLabelHits.length > 0 && EXPLICIT_FORM_FOOTER_RE.test(occSegText) ? sameLabelHits : [];
           const lastRef = refHits[refHits.length - 1];
           if (lastRef !== undefined) {
             const firstRef = refHits[0]!;

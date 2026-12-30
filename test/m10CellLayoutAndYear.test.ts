@@ -736,7 +736,7 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     ]);
     expect(resolveDocumentCalendarYear([tightColGapRevPg])).toBe('2025');
 
-    // 4. Round-11..14 Codex P0-4/P0-7 / Opus P2 #2: Comma/abbreviated/day & split "(Rev . Jan . 2024)" revision dates -> '2025'!
+    // 4. Round-11..15 Codex P0-4/P0-7/P0-6 / Opus P2 #2: Comma/abbreviated/day & split "(Rev . Jan . 2024)" / "(Rev . 1 - 2024)" revision dates -> '2025'!
     for (const revLine of [
       '(Rev. January, 2024)',
       '(Rev. Jan., 2024)',
@@ -746,6 +746,7 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       '(Rev . January 1, 2024)',
       '(Rev . Jan . 2024)',
       '(Rev . Jan . 1, 2024)',
+      '(Rev . 1 - 2024)',
     ] as const) {
       const commaRevPg = buildLayoutPage([
         { text: 'For calendar year', x: 40, y: 40, size: 10 },
@@ -754,6 +755,8 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       ]);
       expect(resolveDocumentCalendarYear([commaRevPg]), `"${revLine}" reversed calendar year!`).toBe('2025');
     }
+    const splitNumTitlePg = buildLayoutPage([{ text: 'Form 1099-INT (Rev . 1 - 2024)', x: 40, y: 40, size: 10 }]);
+    expect(resolveDocumentCalendarYear([splitNumTitlePg])).toBeUndefined();
     const splitWrappedRevPg = buildLayoutPage([
       { text: 'For calendar year', x: 40, y: 40, size: 10 },
       { text: '(Rev . January', x: 180, y: 40, size: 10 },
@@ -762,11 +765,25 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     ]);
     expect(resolveDocumentCalendarYear([splitWrappedRevPg])).toBe('2025');
 
-    // Round-13 & Round-14 Opus P1 #5 + Codex P0-8: Payroll summary captions (incl. singular tax & dental/vision/insurance) -> 'unresolved' (competingLabels)!
+    // Round-13..15 Opus P1-1/P1-5 + Codex P0-1/P0-8: Payroll summary captions (incl. post-tax/after-tax/overtime/voluntary/other/additional/Roth/unemployment) -> 'unresolved'!
     for (const payCaption of [
       'Current wages',
       'Prior year wages',
       'Pretax deductions',
+      'Post-tax deductions',
+      'After-tax deductions',
+      'Other deductions',
+      'Total other deductions',
+      'Total voluntary deductions',
+      'Total overtime pay',
+      'Total overtime earnings',
+      'Gross pay less deductions',
+      'Net pay after deductions',
+      'Net pay after taxes',
+      'Roth 401(k) contributions',
+      'Additional Medicare tax withheld',
+      'Total federal unemployment tax',
+      'Total taxes paid',
       'Medical deductions',
       'Dental deductions',
       'Vision deductions',
@@ -790,7 +807,7 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       if (r?.kind === 'unresolved') expect(r.why).toBe('competingLabels');
     }
 
-    // Round-14 Codex P0-5: Audit vs prepare parity on 8pt "$85,000.00" (5pt) "-" (23pt) "Regular" under W-2 Box 1 -> BOTH negative (-8500000)!
+    // Round-14/15 Codex P0-5, P1-2, P1-3, P1-4, P0-3: Audit vs prepare parity on 8pt & 14pt/8pt dash-prose, inline "$( 500.00 )", "$ (500.00 )", and OCR "S1,250.00"!
     const parityBox1Pg = buildLayoutPage([
       { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
       { text: '1 Wages', x: 40, y: 180, size: 8 },
@@ -800,6 +817,27 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
     ]);
     const pb1 = extractFormBoxReads(parityBox1Pg).boxReads.find((b) => b.box === '1');
     expect(pb1?.kind === 'read' ? pb1.cents : null).toBe(-8500000);
+
+    const inlineDollarParenPg = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '1 Wages $( 500.00 )', x: 40, y: 180, size: 10 },
+    ]);
+    const idp1 = extractFormBoxReads(inlineDollarParenPg).boxReads.find((b) => b.box === '1');
+    expect(idp1?.kind === 'read' ? idp1.cents : null).toBe(-50000);
+
+    // OCR provenance parity (Codex P0-3): "$85,000.00 - S1,250.00" with OCR tokens stays +8500000 / -125000 in prepare.ts!
+    const ocrParityPg = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '1 Wages', x: 40, y: 180, size: 10 },
+      { text: '2 Federal income tax withheld', x: 102, y: 180, size: 10 },
+      { text: '$85,000.00', x: 40, y: 204, size: 10 },
+      { text: '-', x: 102, y: 204, size: 10 },
+      { text: 'S1,250.00', x: 114, y: 204, size: 10 },
+    ]);
+    const ocrMarkedPg = { ...ocrParityPg, tokens: ocrParityPg.tokens.map((t) => ({ ...t, source: 'ocr' as const })) };
+    const ocrReads = extractFormBoxReads(ocrMarkedPg).boxReads;
+    expect(ocrReads.find((b) => b.box === '1')?.kind === 'read' ? (ocrReads.find((b) => b.box === '1') as { cents: number }).cents : null).toBe(8500000);
+    expect(ocrReads.find((b) => b.box === '2')?.kind === 'read' ? (ocrReads.find((b) => b.box === '2') as { cents: number }).cents : null).toBe(-125000);
 
     // Positive controls: portfolio/REIT/employer/admin/medical org & fund names MUST NEVER blank real Box 1a / Box 2 amounts!
     for (const orgName of [

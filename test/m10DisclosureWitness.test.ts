@@ -607,12 +607,17 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         ['Account:'],
         ['Brokerage', 'Account:'],
         ['Savings', 'Account:'],
+        ['Health', 'Savings', 'Account:'],
+        ['Your', 'Individual', 'Brokerage', 'Account:'],
+        ['Fidelity', 'Brokerage', 'Account:'],
+        ['Money', 'Market', 'Account:'],
+        ['PAYER\u2019S', 'TIN:', 'Brokerage', 'Account:'],
         ['Your', 'Account:'],
         ['Joint', 'Account:'],
         ['Recipient\u2019s', 'Account:'],
       ] as const) {
         const acctColonPg: PageData = {
-          pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
           tokens: [
             ...acctPrefix.map((str, idx) => ({ str, x: 40 + idx * 46, y: 100, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
             { str: '48,213', x: 40 + acctPrefix.length * 46, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: acctPrefix.length },
@@ -622,19 +627,64 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         expect(scanOutputPageIndependently(acctColonPg, { redactEin: false }).findings.some((f) => f.token.str === '48,213'), `${acctPrefix.join(' ')} 48,213 MUST be witness finding`).toBe(true);
       }
 
-      // Codex P0-2: Same-segment proximity — nearer RECIPIENT ID beats earlier PAYER’S TIN!
-      const proximityEinPg: PageData = {
-        pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
+      // Opus P2 #1: Two-decimal balances under bare Checking/Savings Account: remain financial values!
+      for (const [words, amt] of [
+        [['Checking', 'Account:'], '1,250.00'],
+        [['Savings', 'Account:'], '12,345.67'],
+      ] as const) {
+        const balPg: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
+          tokens: [
+            ...words.map((str, idx) => ({ str, x: 40 + idx * 46, y: 100, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
+            { str: amt, x: 40 + words.length * 46, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: words.length },
+          ],
+        };
+        expect(classifyPageTokens(balPg, { redactEin: false }).find((c) => c.text === amt)?.tokenClass).toBe('value');
+        expect(scanOutputPageIndependently(balPg, { redactEin: false }).findings).toHaveLength(0);
+      }
+
+      // Codex P0-2 & Opus P2 #3: Same-segment proximity (RECIPIENT ID:, RECIPIENT ID#:, RECIPIENT’S IDENTIFICATION NUMBER:) + Client employer identification number:
+      for (const proxWords of [
+        ['PAYER\u2019S', 'TIN', 'RECIPIENT', 'ID:'],
+        ['PAYER\u2019S', 'TIN', 'RECIPIENT', 'ID#:'],
+        ['PAYER\u2019S', 'TIN', 'RECIPIENT\u2019S', 'IDENTIFICATION', 'NUMBER:'],
+      ] as const) {
+        const proximityEinPg: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 50, isImageOnly: false, ocrUsed: false,
+          tokens: [
+            ...proxWords.map((str, idx) => ({ str, x: 40 + idx * 54, y: 100, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
+            { str: '12-3456789', x: 40 + proxWords.length * 54, y: 100, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: proxWords.length },
+          ],
+        };
+        expect(classifyPageTokens(proximityEinPg, { redactEin: false }).find((c) => c.text === '12-3456789')?.tokenClass, `${proxWords.join(' ')} MUST be identifier`).toBe('identifier');
+        expect(scanOutputPageIndependently(proximityEinPg, { redactEin: false }).findings.some((f) => f.token.str === '12-3456789'), `${proxWords.join(' ')} MUST be witness finding`).toBe(true);
+      }
+      const clientEmpEinPg: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 45, isImageOnly: false, ocrUsed: false,
         tokens: [
-          { str: 'PAYER\u2019S', x: 40, y: 100, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
-          { str: 'TIN', x: 80, y: 100, w: 16, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
-          { str: 'RECIPIENT', x: 100, y: 100, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
-          { str: 'ID:', x: 148, y: 100, w: 14, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
-          { str: '12-3456789', x: 166, y: 100, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+          { str: 'Client', x: 40, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'employer', x: 72, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'identification', x: 116, y: 100, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'number:', x: 174, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: '12-3456789', x: 212, y: 100, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
         ],
       };
-      expect(classifyPageTokens(proximityEinPg, { redactEin: false }).find((c) => c.text === '12-3456789')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(proximityEinPg, { redactEin: false }).findings.some((f) => f.token.str === '12-3456789')).toBe(true);
+      expect(classifyPageTokens(clientEmpEinPg, { redactEin: false }).find((c) => c.text === '12-3456789')?.tokenClass).toBe('structural');
+      expect(scanOutputPageIndependently(clientEmpEinPg, { redactEin: false }).findings).toHaveLength(0);
+
+      // Opus P1-2: Ordinary words after a comma ("Employee record, Id 48213", "Case file, or 48213") MUST NEVER pass as ZIP codes!
+      for (const word of ['Id', 'or', 'in', 'me'] as const) {
+        const fakeStatePg: PageData = {
+          pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
+          tokens: [
+            { str: 'Record,', x: 40, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+            { str: word, x: 78, y: 100, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+            { str: '48213', x: 94, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          ],
+        };
+        expect(classifyPageTokens(fakeStatePg, { redactEin: false }).find((c) => c.text === '48213')?.tokenClass, `", ${word} 48213" MUST stay ambiguous`).toBe('ambiguous');
+        expect(scanOutputPageIndependently(fakeStatePg, { redactEin: false }).ambiguousCount, `", ${word} 48213" MUST be witness-ambiguous`).toBeGreaterThanOrEqual(1);
+      }
 
       // Codex P1: Curly apostrophe in street name ("12 O’Connor Road") + witness grouped-digits ("2024 2025 2024 2025")
       const curlyStreetPg: PageData = {
@@ -1119,6 +1169,7 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         { text: 'Adjusted', x: 325, y: 154, size: 10 },
       ]);
       const adjRes = await redactPdf(adjTrailPdf, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(adjRes.verdict).toBe('verified');
       if (adjRes.verdict === 'verified') {
         const adjPrep = await prepareAuditedDocument(adjRes.audited, 'adj-trail');
         const b2 = adjPrep.boxReads.find((r) => r.box === '2');
