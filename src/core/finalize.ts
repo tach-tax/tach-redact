@@ -155,6 +155,9 @@ export function sealRelease(result: RedactResult): Release {
     if (!PrivacyClear.matchesRelease(result.privacy, result.pdf, 'verified', result.audited)) {
       throw new TypeError('Verified release requires a PrivacyClear bound to these exact verified PDF bytes and audited document.');
     }
+    if (result.auditedText !== formatAuditedText(result.audited)) {
+      throw new TypeError('Verified release auditedText does not match the sealed AuditedDocument.');
+    }
     return {
       verdict: 'verified',
       privacy: result.privacy,

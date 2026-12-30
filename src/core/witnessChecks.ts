@@ -136,15 +136,18 @@ function isPrecededByState(segTokens: readonly PageToken[], localIdx: number, se
   return false;
 }
 
+const PURE_CITY_STATE_ZIP_RE = /^[A-Za-z][A-Za-z .'-]{1,28},?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$/;
+const NON_ISSUER_ADDR_WORD_RE = /\b(?:residence|address|home|mailing|insured|customer|owner|beneficiary|taxpayer|employee|recipient|borrower|spouse|dependent)\b/i;
+
 function isPositiveIssuerStreetLine(colText: string): boolean {
   const t = colText.trim();
-  if (/\b(?:address|residence|property|mortgage|wages|interest|dividends|securing)\b/i.test(t) || /:/.test(t)) return false;
+  if (NON_ISSUER_ADDR_WORD_RE.test(t) || /\b(?:property|mortgage|wages|interest|dividends|securing)\b/i.test(t) || /:/.test(t)) return false;
   if (/^(?:p\.?\s*o\.?\s*box\s+\d+|(?:suite|ste\.?|unit|apt\.?|bldg\.?|building|floor|fl\.?|room|rm\.?)\b)/i.test(t)) return true;
   const words = t.split(/\s+/).map(stripEdge);
   return /^(?:\d{1,6}[A-Za-z]?|one|two|three)$/i.test(words[0] ?? '') && words.slice(1).some((w) => STREET_SUFFIX_WORD_RE.test(w));
 }
 
-/** Positive issuer-block grammar on an output page: header -> corp -> optional street -> optional City/State/ZIP. */
+/** Positive issuer-block grammar on an output page: header -> corp -> optional street -> optional pure City/State/ZIP. */
 export function findOutputIssuerBlockTokens(lines: readonly TextLine[]): ReadonlySet<number> {
   const allowed = new Set<number>();
   for (let i = 0; i < lines.length; i += 1) {
@@ -174,7 +177,7 @@ export function findOutputIssuerBlockTokens(lines: readonly TextLine[]): Readonl
           }
           break;
         }
-        if (/\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b/.test(colText)) { for (const t of colToks) allowed.add(t.tokenIndex); break; }
+        if (PURE_CITY_STATE_ZIP_RE.test(colText.trim()) && !NON_ISSUER_ADDR_WORD_RE.test(colText)) { for (const t of colToks) allowed.add(t.tokenIndex); break; }
         if (isPositiveIssuerStreetLine(colText)) { for (const t of colToks) allowed.add(t.tokenIndex); stage = 'addr'; lastY = cand.y + cand.h; continue; }
         if (stage === 'corp' && hasLegalEntitySuffixSimple(colText)) { for (const t of colToks) allowed.add(t.tokenIndex); lastY = cand.y + cand.h; continue; }
         break;
@@ -363,9 +366,11 @@ export function scanOutputPageIndependently(
       const prefixText = segTokens.slice(prefixStart, localIdx).map((t) => t.str).join(' ');
       const segHasBirthCue = BIRTH_CUE_RE.test(segText);
       const aboveCap = /\d/.test(norm) ? columnCaptionAbove(lines, li, tok) : '';
+      const aboveWithoutEmployer = aboveCap.replace(new RegExp(EMPLOYER_EIN_CTX_RE.source, 'gi'), ' ');
+      const aboveHasIdCue = NON_EMPLOYER_ID_LABEL_RE.test(aboveWithoutEmployer);
       const hasEmployerEinCue =
-        EMPLOYER_EIN_CTX_RE.test(prefixText) || (EMPLOYER_EIN_CTX_RE.test(aboveCap) && !NON_EMPLOYER_ID_LABEL_RE.test(prefixText));
-      const aboveHasIdCue = !EMPLOYER_EIN_CTX_RE.test(aboveCap) && NON_EMPLOYER_ID_LABEL_RE.test(aboveCap);
+        EMPLOYER_EIN_CTX_RE.test(prefixText) ||
+        (EMPLOYER_EIN_CTX_RE.test(aboveCap) && !NON_EMPLOYER_ID_LABEL_RE.test(prefixText) && !aboveHasIdCue);
       const sameLineIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (NON_EMPLOYER_ID_LABEL_RE.test(prefixText) || /\bending\b/i.test(segText));
       const explicitIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (sameLineIdCue || aboveHasIdCue);
       const segHasIdCue = !(hasEmployerEinCue && EIN_RE.test(norm)) && (sameLineIdCue || SEGMENT_IDENTIFIER_CUE_RE.test(prefixText));
@@ -443,7 +448,7 @@ export function scanOutputPageIndependently(
       if (lineIsIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) continue;
       if (IRS_FORM_TOKEN_RE.test(clean) && (!NUMERIC_IRS_FORM_RE.test(clean) || !segHasIdCue)) continue;
       if (FORM_GLUED_RE.test(clean) || PAGE_GLUED_RE.test(clean)) continue;
-      if (TAX_YEAR_RE.test(clean) && !segHasIdCue && !segHasBirthCue && !(aboveHasIdCue && segTokens.length === 1)) continue;
+      if (TAX_YEAR_RE.test(clean) && !segHasIdCue && !segHasBirthCue && (!aboveHasIdCue || /\b(?:form|w-?2|1099|1098|1040|year|copy)\b/i.test(segText))) continue;
       if (ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, segHasIdCue)) continue;
       if (UNIT_ALNUM_RE.test(clean) && localIdx > 0 && PO_OR_UNIT_PREFIX_RE.test(stripEdge(segTokens[localIdx - 1]!.str))) {
         if (!issuerTokens.has(tok.tokenIndex)) pushFinding(tok, 'STREET_ADDRESS', 'witness_street_unit');

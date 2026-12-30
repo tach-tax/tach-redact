@@ -117,6 +117,8 @@ interface ManifestAnchor {
   readonly spec: FormBoxSpec;
   /** True only when the caption matches the manifest's exact extractable spec; false for competing/boundary-only captions. */
   readonly extractableMatch: boolean;
+  /** True when the caption fully matched its manifest regex (not a partial/wrapped prefix). */
+  readonly exactMatch: boolean;
   readonly x: number;
   readonly y: number;
   readonly h: number;
@@ -198,6 +200,7 @@ function discoverManifestAnchors(
         anchors.push({
           spec,
           extractableMatch: exactMatch && spec.extract,
+          exactMatch,
           x: rect.x,
           y: rect.y,
           h: Math.max(rect.h, 6),
@@ -208,8 +211,8 @@ function discoverManifestAnchors(
         start = Math.max(start, end - 1);
       }
 
-      // Register any uncovered leading alphabetic caption in this segment (e.g. "Total", "Net pay $1,250.00")
-      // as a boundary-only cell anchor, UNLESS it is a tightly-wrapped lowercase continuation of a manifest label above!
+      // Register any uncovered leading caption in this segment (e.g. "Total", "Net pay", "401(k) $1,250.00")
+      // as a boundary-only cell anchor, UNLESS it is a tightly-wrapped label tail for an incomplete manifest label above!
       let capEnd = 0;
       while (capEnd < seg.length && !covered.has(seg[capEnd]!.id) && !isMoneyOrSignToken(seg[capEnd]!.text)) capEnd += 1;
       if (capEnd > 0) {
@@ -217,17 +220,18 @@ function discoverManifestAnchors(
         const capText = capToks.map((t) => t.text).join(' ').trim();
         const hasMoneyAfter = capEnd < seg.length && isMoneyOrSignToken(seg[capEnd]!.text);
         if (
-          /\p{L}{2}/u.test(capText) &&
+          /\p{L}/u.test(capText) &&
           !NON_CELL_BANNER_RE.test(capText) &&
           !/^(?:usd|dollars?)$/i.test(capText)
         ) {
           const rect = capToks.length === 1 ? capToks[0]!.rect : bboxUnion(capToks.map((t) => t.rect));
           const isWrappedLabelContinuation =
             !hasMoneyAfter &&
-            /^[a-z(]/.test(capText) &&
+            /^(?:withheld|withholding|compensation|comp\.?|distributions?|dividends?|interest|tax|wages|tips|paid|income|penalty|gain|code|other|and|or|of|for|from|\(see\b)/i.test(capText) &&
             anchors.some(
               (a) =>
                 a.spec.box !== '__caption__' &&
+                !a.exactMatch &&
                 Math.abs(rect.x - a.x) <= 18 &&
                 rect.y >= a.labelBottom - 2 &&
                 rect.y - a.labelBottom <= Math.max(a.h * 0.9, 6),
@@ -236,6 +240,7 @@ function discoverManifestAnchors(
             anchors.push({
               spec: { box: '__caption__', label: capText, pattern: /(?!)/, extract: false },
               extractableMatch: false,
+              exactMatch: false,
               x: rect.x,
               y: rect.y,
               h: Math.max(rect.h, 6),
@@ -361,24 +366,49 @@ function extractPage(
     });
   }
 
-  // Codex P1-8: An open right edge (`cell.x + cell.w >= page.width - 1`) must NOT absorb an amount
-  // sitting far to the right under an unrelated right-column caption (e.g. `Total $1,250.00` at x=420 below blank Box 2 at x=40).
+  // Codex P1-8 & Opus P0-2: Guard against (a) open right edge absorbing unrelated right-column amounts,
+  // and (b) blank box absorbing an amount on a lower left-aligned tabular summary row ("Net pay ... $1,250.00", "Total ... $1,250.00").
   const isForeignRightColumnAmount = (amt: AtomicAmount, c: PartitionedCell): boolean => {
+    const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;
+    const strictlyBelow = amt.bounds.y > c.anchor.labelBottom + 2;
+    if (strictlyBelow) {
+      const leftRowCaption = anchors.find((cap) => {
+        if (cap.spec.box !== '__caption__' || cap.x >= c.cell.x) return false;
+        if (Math.abs(cap.y + cap.h * 0.5 - rowMidY) > Math.max(amt.bounds.h, 10)) return false;
+        if (/[-−–—]$/.test(cap.spec.label)) return false;
+        const hasOwnDashPlaceholder = nonLabelTokens.some(
+          (t) =>
+            /^[-−–—]$/.test(t.text.trim()) &&
+            Math.abs(t.rect.y + t.rect.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) &&
+            t.rect.x >= cap.labelRight - 2 &&
+            t.rect.x < c.cell.x,
+        );
+        if (hasOwnDashPlaceholder) return false;
+        if (/(?:\b(?:inc|llc|corp|corporation|ltd|co)\.?$|\b[A-Z]{2}\s+\d{5}\b|^\d{1,6}\s+)/i.test(cap.spec.label)) return false;
+        const insideLeftManifestCell = cells.some(
+          (mc) => mc.anchor.spec.box !== '__caption__' && mc.anchor.y < cap.y && pointInBox(cap.x + 2, cap.y + cap.h * 0.5, mc.cell),
+        );
+        if (insideLeftManifestCell) return false;
+        const hasOwnAmount = allAmounts.some(
+          (o) => o !== amt && Math.abs(o.bounds.y + o.bounds.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) && o.bounds.x >= cap.labelRight - 2 && o.bounds.x < amt.bounds.x - 4,
+        );
+        return !hasOwnAmount;
+      });
+      if (leftRowCaption !== undefined) return true;
+    }
     if (c.cell.x + c.cell.w < page.width - 1) return false;
     const farRight = amt.bounds.x > c.anchor.labelRight + 30;
     if (!farRight) return false;
-    const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;
     const hasInterveningCaption = nonLabelTokens.some(
       (t) =>
         !parsedTokenIds.has(t.id) &&
-        /\p{L}{2}/u.test(t.text) &&
+        /\p{L}/u.test(t.text) &&
         !/^(?:usd|dollars?)$/i.test(t.text.trim()) &&
         Math.abs(t.rect.y + t.rect.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) &&
         t.rect.x >= c.anchor.labelRight + 12 &&
         t.rect.x + t.rect.w <= amt.bounds.x + 4,
     );
     if (hasInterveningCaption) return true;
-    const strictlyBelow = amt.bounds.y > c.anchor.labelBottom + 2;
     return strictlyBelow && amt.bounds.x > Math.max(c.anchor.labelRight + 80, c.anchor.x + 180);
   };
 

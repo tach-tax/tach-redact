@@ -442,10 +442,66 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       const twoRowCls = classifyPageTokens(pTwoRowId, { redactEin: false });
       expect(twoRowCls.find((c) => c.text === '1234.5678')?.tokenClass).toBe('identifier');
       expect(twoRowCls.find((c) => c.text === '8421.9034')?.tokenClass).toBe('identifier');
+
+      // Round-4 strict unconditional regressions (Opus P0-1, Codex P0-1, P0-2, P1-1):
+      // 1. Single-line personal address with ZIP after lender name MUST NEVER survive in verified output!
+      for (const badLine of [
+        'Residence 12 Oak Street, Austin, TX 78701',
+        'John Smith, 12 Oak Street, Austin, TX 78701',
+        'Insured address 5 Elm St Austin, TX 78701',
+      ] as const) {
+        const singleLineAddrPdf = await buildLinesPdf([
+          { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 42, size: 12 },
+          { text: "RECIPIENT'S/LENDER'S name, street address, city or town, state or province, ZIP", x: 40, y: 80, size: 7 },
+          { text: 'First Horizon Mortgage Corp', x: 40, y: 94, size: 10 },
+          { text: badLine, x: 40, y: 112, size: 8 },
+          { text: "BORROWER'S name", x: 40, y: 160, size: 8 },
+          { text: 'MARIA ELENA VASQUEZ', x: 40, y: 176, size: 10 },
+          { text: '418 CEDAR CREEK ROAD', x: 40, y: 192, size: 10 },
+          { text: 'AUSTIN, TX 78701', x: 40, y: 208, size: 10 },
+          { text: "BORROWER'S TIN: 666-12-3456", x: 300, y: 160, size: 10 },
+          { text: '1 Mortgage interest received $18,450.00', x: 40, y: 240, size: 10 },
+        ]);
+        const rr = await redactPdf(singleLineAddrPdf, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+        if (rr.verdict === 'verified') {
+          expect(rr.auditedText, `Single-line personal address "${badLine}" leaked!`).not.toContain('Oak Street');
+          expect(rr.auditedText, `Single-line personal address "${badLine}" leaked!`).not.toContain('Elm St');
+          expect(rr.auditedText, `Single-line personal name "${badLine}" leaked!`).not.toContain('John Smith');
+        } else {
+          expect(rr.withheld).toBe(true);
+        }
+      }
+
+      // 2. Codex P0-1: Tight 10pt merged header "Employer EIN" + "Participant ID" above "98-7654321" -> evidence outranks exemption!
+      const pGap10: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Employer', x: 40, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'EIN', x: 82, y: 100, w: 16, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'Participant', x: 108, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'ID', x: 158, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: '98-7654321', x: 108, y: 116, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        ],
+      };
+      expect(classifyPageTokens(pGap10, { redactEin: false }).find((c) => c.text === '98-7654321')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(pGap10, { redactEin: false }).findings.some((f) => f.token.str === '98-7654321')).toBe(true);
+
+      // 3. Codex P1-1: "Participant ID" above "2025 Active" (multi-token row) -> 2025 MUST still be ambiguous!
+      const pYearActive: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Participant', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 90, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '2025', x: 40, y: 116, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'Active', x: 78, y: 116, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        ],
+      };
+      expect(classifyPageTokens(pYearActive, { redactEin: false }).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
+      expect(scanOutputPageIndependently(pYearActive, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
     } finally {
       await managed.dispose();
     }
-  }, 150_000);
+  }, 180_000);
 
   it('F6 positive control: official IRS 1099-DIV Copy B phrasing + (Rev. January 2024) verifies cleanly with NO blanket hold', async () => {
     const managed = await createNodeAdapters({

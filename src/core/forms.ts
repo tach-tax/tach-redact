@@ -9,9 +9,7 @@ import type {
 } from './types.ts';
 
 /**
- * Form type detection, per-instance 2D partitioning, and strict 1-to-1 identifier floor accounting.
- * Each physical form instance owns exactly one FormType and satisfies its floor exclusively from
- * its own assigned masks (zero cross-form mask borrowing).
+ * Form type detection, 2D partitioning, and 1-to-1 identifier floor accounting (zero cross-form borrowing).
  */
 
 export type FormType =
@@ -249,9 +247,11 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
         }
         const occs = findHeaderOccurrencesOnLine(line, sig);
         for (const occ of occs) {
-          // Codex P1-1: Segment-scoped boxCaptionRe skip — NEVER skip an explicit form code in another column!
+          // Codex P1-1 & P1-4: Span-contained segment boxCaptionRe skip — NEVER pick a neighboring segment or skip explicit codes!
           if (!occ.explicitCode && sig.boxCaptionRe !== undefined && rawHits.some((h) => h.label === sig.label)) {
-            const occSeg = splitLineIntoSegments(line).find((s) => Math.abs(s[0]!.x - occ.x) < 120);
+            const occSeg = splitLineIntoSegments(line).find(
+              (s) => occ.x >= s[0]!.x - 2 && occ.x <= s[s.length - 1]!.x + s[s.length - 1]!.w + 2,
+            );
             if (occSeg !== undefined && sig.boxCaptionRe.test(occSeg.map((t) => t.str).join(' '))) continue;
           }
           const sameColHits = rawHits.filter((h) => h.label === occ.label && Math.abs(h.x - occ.x) < 120);
@@ -271,17 +271,23 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
               segInCol(nl, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)),
             );
             if (trailingBodyLines.length === 0) {
-              // Opus P0-3 & P1-5: General bottom-titled detection (ANY >=2 content lines or form/SSN/$ cue above first title!).
+              // Opus P0-3, P1-5 & Codex P0-6: Keep bottom-titled panels (body above first title) AND mixed
+              // top+bottom panels (>=2 distinct SSN/TIN/Wage body starts separated by >=80pt between titles!).
               const aboveFirst = lines.filter((ml) =>
                 ml.y < firstInCol.y - 16 && segInCol(ml, firstInCol.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t) && !sig.re.test(t)),
               );
               const bottomTitledCol = aboveFirst.length >= 2 || aboveFirst.some((ml) =>
                 segInCol(ml, firstInCol.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t)),
               );
+              const betweenStarts = lines.filter((ml) =>
+                ml.y > lastSameCol.y + 12 && ml.y < occ.y - 8 &&
+                segInCol(ml, occ.x).some((t) => /\b(?:ssn|social\s+security|recipient['’]?s?\s+tin|borrower['’]?s?\s+tin)\b/i.test(t)),
+              );
+              const hasSecondBodyBetween = betweenStarts.length >= 2 && betweenStarts[betweenStarts.length - 1]!.y - betweenStarts[0]!.y >= 80;
               const hasPanelContentBetween = lines.some((ml) =>
                 ml.y > lastSameCol.y + 12 && ml.y < occ.y - 8 && segInCol(ml, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)),
               );
-              if (!bottomTitledCol || !hasPanelContentBetween) continue;
+              if ((!bottomTitledCol || !hasPanelContentBetween) && !hasSecondBodyBetween) continue;
             }
           }
           rawHits.push(occ);
@@ -313,9 +319,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       continue;
     }
 
-    // Partition page into 2D per-instance regions:
-    // Group hits into vertical bands ONLY when they sit at distinct horizontal columns (dx >= 120pt)
-    // and roughly similar top Y (within 55pt), OR separate vertical bands when stacked in the same column!
+    // Partition page into 2D per-instance regions (distinct columns dx >= 120pt & dy < 55pt share a band).
     hits.sort((a, b) => a.y - b.y || a.x - b.x);
     const bands: { yMin: number; hits: HeaderOccurrence[] }[] = [];
     for (const hit of hits) {
@@ -392,10 +396,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
   return instances;
 }
 
-/**
- * Evaluates per-instance form identifier minimums with STRICT 1-to-1 mask ownership:
- * each redaction box on a page counts toward AT MOST ONE form instance (kills P1-01).
- */
+/** Evaluates per-instance form identifier minimums with 1-to-1 mask ownership (kills P1-01). */
 export function evaluateFormMinimums(
   formsByPage: readonly PageFormInstance[] | undefined,
   boxes: readonly PublicRedactionBox[] | undefined,

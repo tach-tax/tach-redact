@@ -480,5 +480,43 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       { text: '2025', x: 40, y: 68, size: 10 },
     ]);
     expect(resolveDocumentCalendarYear([revSharesCalRow])).toBe('2025');
+
+    // Round-4 strict regressions (Opus P0-2 x4, Codex P0-3, Codex P1-5):
+    // 7. Opus P0-2 (a) & (b): Left-aligned "Net pay" (x=40) / "Total" (x=40) with amount at x=300/360 below blank Box 2 at x=300 -> 'blank'!
+    for (const [lbl, amtX] of [['Net pay', 300], ['Total', 360]] as const) {
+      const pg = buildLayoutPage([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+        { text: '2 Federal income tax withheld', x: 300, y: 180, size: 8 },
+        { text: lbl, x: 40, y: 204, size: 10 },
+        { text: '$1,250.00', x: amtX, y: 204, size: 10 },
+      ]);
+      expect(extractFormBoxReads(pg).boxReads.find((r) => r.box === '2')?.kind, `${lbl} stole blank Box 2!`).toBe('blank');
+    }
+
+    // 8. Opus P0-2 (c): "401(k) $1,250.00" below blank Box 2 -> 'blank'!
+    const plan401kPg = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '2 Federal income tax withheld', x: 300, y: 180, size: 8 },
+      { text: '401(k) $1,250.00', x: 300, y: 204, size: 10 },
+    ]);
+    expect(extractFormBoxReads(plan401kPg).boxReads.find((r) => r.box === '2')?.kind).toBe('blank');
+
+    // 9. Opus P0-2 (d) & Codex P0-3: lowercase "net pay" tightly below complete Box 2 -> 'blank'!
+    const lowerNetPayPg = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '2 Federal income tax withheld', x: 40, y: 180, size: 10 },
+      { text: 'net pay', x: 40, y: 194, size: 10 },
+      { text: '$1,250.00', x: 40, y: 208, size: 10 },
+    ]);
+    expect(extractFormBoxReads(lowerNetPayPg).boxReads.find((r) => r.box === '2')?.kind).toBe('blank');
+
+    // 10. Codex P1-5: Split "2024" + ")" tokens on "For calendar year" row -> '2025' (NEVER 2024)!
+    const splitRevClosePg = buildLayoutPage([
+      { text: 'Form 1099-DIV (Rev. January', x: 40, y: 40, size: 10 },
+      { text: 'For calendar year', x: 40, y: 54, size: 10 },
+      { text: '2024 )', x: 140, y: 54, size: 10 },
+      { text: '2025', x: 40, y: 68, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([splitRevClosePg])).toBe('2025');
   });
 });

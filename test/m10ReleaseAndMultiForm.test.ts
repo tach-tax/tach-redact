@@ -257,6 +257,39 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       ],
     };
     expect(detectPageFormInstances([sameRow1099Int])).toHaveLength(2);
+
+    // Round-4 Codex P1-4: "Name" at x=40 beside "1 Interest income" at x=130 -> 1 instance (NEVER spurious 2nd instance)!
+    const nameBesideBox1: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 50, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form', x: 40, y: 40, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1099-INT', x: 68, y: 40, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '2025', x: 118, y: 40, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: 'Name', x: 40, y: 150, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        { str: '1', x: 130, y: 150, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        { str: 'Interest', x: 140, y: 150, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        { str: 'income', x: 180, y: 150, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 6 },
+        { str: '$912.40', x: 130, y: 170, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 7 },
+      ],
+    };
+    expect(detectPageFormInstances([nameBesideBox1])).toHaveLength(1);
+
+    // Round-4 Codex P0-6: Mixed top-titled Panel 1 (y=25) + bottom-titled Panel 2 (y=460) -> 2 instances!
+    const mixed2Up: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 80, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form', x: 40, y: 25, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: 'W-2', x: 68, y: 25, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: 'SSN:', x: 40, y: 50, w: 22, h: 9, fontSize: 9, page: 0, tokenIndex: 2 },
+        { str: '900-00-1234', x: 66, y: 50, w: 54, h: 9, fontSize: 9, page: 0, tokenIndex: 3 },
+        { str: 'SSN:', x: 40, y: 280, w: 22, h: 9, fontSize: 9, page: 0, tokenIndex: 4 },
+        { str: 'WEI', x: 40, y: 310, w: 20, h: 9, fontSize: 9, page: 0, tokenIndex: 5 },
+        { str: 'LI', x: 64, y: 310, w: 12, h: 9, fontSize: 9, page: 0, tokenIndex: 6 },
+        { str: 'Form', x: 40, y: 460, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 7 },
+        { str: 'W-2', x: 68, y: 460, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 8 },
+      ],
+    };
+    expect(detectPageFormInstances([mixed2Up])).toHaveLength(2);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {
@@ -354,6 +387,8 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     if (relVer.verdict === 'verified') expect(PrivacyClear.is(relVer.privacy)).toBe(true);
     // Opus P2: PrivacyClear bound to one PDF payload CANNOT authorize different bytes!
     expect(() => sealRelease({ ...ver, pdf: new Uint8Array([1, 2, 3, 4]) })).toThrow(TypeError);
+    // Round-4 Codex P1-6: sealRelease MUST reject substituted auditedText!
+    expect(() => sealRelease({ ...ver, auditedText: 'UNRELATED TEXT' })).toThrow(TypeError);
     // Round-3 Codex P1-4: PrivacyClear minted for a fidelity-review preview CANNOT authorize a 'verified' release!
     const fidRev = await redactPdf(bytes, { pdf, canvas, ocr: mockOcr, ner }, {
       ocrMode: 'never',

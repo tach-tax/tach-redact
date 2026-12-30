@@ -1035,10 +1035,13 @@ export interface SpatialOptions {
  *    person-shaped or street-shaped brand phrases (`ALEX BROWN`, `EDWARD JONES`, `SIXTH STREET`) issuer-owned.
  */
 const ISSUER_HEADER_WRAP_RE = /\b(?:street\s+address|city\s+or\s+town|state\s+or\s+province|zip\s+code|postal\s+code|telephone\s+no)\b/i;
+const PURE_ISSUER_CITY_STATE_ZIP_RE = /^[A-Za-z][A-Za-z .'-]{1,28},?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$/;
+const NON_ISSUER_LABEL_WORD_RE = /\b(?:address|residence|home|mailing|insured|customer|owner|beneficiary|taxpayer|employee|recipient|borrower|spouse|dependent|payee|member|participant|student)\b/i;
+const ANCHORED_ISSUER_STREET_START_RE = /^(?:\d{1,6}[A-Za-z]?\s+\S+|p\.?\s*o\.?\s*box\s+\d+|(?:suite|ste\.?|unit|apt\.?|bldg\.?|building|floor|fl\.?|room|rm\.?|one|two|three)\b)/i;
 
 /**
- * Positive issuer-block grammar: issuer header -> corporate/institution name -> optional street/unit line(s)
- * -> optional City/State/ZIP line (terminates immediately on ANY label, colon, possessive, or non-address line).
+ * Positive issuer-block grammar: issuer header -> corporate/institution name -> optional anchored street/unit line(s)
+ * -> optional pure full-line City/State/ZIP (terminates immediately on ANY label, person prefix, or single-line street+ZIP).
  */
 function collectPositiveIssuerBlockSegments(
   anchor: LineSegment,
@@ -1055,19 +1058,22 @@ function collectPositiveIssuerBlockSegments(
         headerSkips = 1;
         continue;
       }
-      if (/:|\b(?:address|residence|ssn|tin|taxpayer|employee|recipient|borrower|customer|owner|insured|beneficiary|payee|member|participant|student)\b/i.test(t)) {
+      if (/:|\b(?:ssn|tin)\b/i.test(t) || NON_ISSUER_LABEL_WORD_RE.test(t)) {
         break;
       }
       kept.push(child);
       stage = 'corp';
       continue;
     }
-    if (CITY_STATE_ZIP_RE.test(t)) {
+    if (PURE_ISSUER_CITY_STATE_ZIP_RE.test(t) && !NON_ISSUER_LABEL_WORD_RE.test(t)) {
       kept.push(child);
       break;
     }
     if (
-      !/\b(?:address|residence|property|mortgage|wages|interest|dividends)\b/i.test(t) &&
+      !NON_ISSUER_LABEL_WORD_RE.test(t) &&
+      !/\b(?:property|mortgage|wages|interest|dividends)\b/i.test(t) &&
+      !CITY_STATE_ZIP_RE.test(t) &&
+      ANCHORED_ISSUER_STREET_START_RE.test(t) &&
       (looksLikeStreetLine(t) || SECONDARY_ADDR_LINE_RE.test(t) || /^p\.?\s*o\.?\s*box\s+\d/i.test(t))
     ) {
       kept.push(child);

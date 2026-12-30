@@ -421,5 +421,64 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
     const moveRecon = reconcileDisplayedAmounts(extractPageAmountReads(moveMinusIn), extractPageAmountReads(moveMinusOut), new Set());
     expect(moveRecon.preserved).toBe(0);
     expect(moveRecon.mismatches.filter((m) => m.reason === 'sign_mismatch')).toHaveLength(2);
+
+    // Round-4 strict regressions (Codex P0-4, P0-5, P1-2, P1-3):
+    // 10. Codex P0-4: "$100.00 - $ [19pt] 20.00" -> [+10000, -2000] (NEVER steal '-' onto $100.00)!
+    const wideDollarLine: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$100.00', x: 100, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 150, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$', x: 156, y: 100, w: 5, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: '20.00', x: 180, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    const wdReads = extractPageAmountReads(wideDollarLine);
+    expect(wdReads[0]?.kind === 'amount' ? wdReads[0].amount.cents : null).toBe(10000);
+    expect(wdReads[1]?.kind === 'amount' ? wdReads[1].amount.cents : null).toBe(-2000);
+
+    // 11. Codex P0-5: "Adjusted ( 1,250.00" with distant ')' (21pt) OR no ')' -> unresolvedSign!
+    const adjDistantClose: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Adjusted', x: 40, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '(', x: 82, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '1,250.00', x: 120, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: ')', x: 181, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    expect(extractPageAmountReads(adjDistantClose)[0]?.kind).toBe('unresolvedSign');
+    const adjNoClose: PageData = { ...adjDistantClose, tokens: adjDistantClose.tokens.slice(0, 3) };
+    expect(extractPageAmountReads(adjNoClose)[0]?.kind).toBe('unresolvedSign');
+
+    // 12. Codex P1-2: Wide-gap '$' at x=50, black minus at x=60..67, '1,250.00' at x=100 -> unresolvedSign!
+    const wideInkData = new Uint8Array(w * h).fill(255);
+    for (let y = 35; y <= 36; y += 1) for (let x = 60; x <= 67; x += 1) wideInkData[y * w + x] = 0;
+    const wideInkCtx = buildSignZoneLumaContext({ data: wideInkData, width: w, height: h }, 1, 1, w, h, 0);
+    const wideGapDollarPg: PageData = {
+      pageIndex: 0, width: w, height: h, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$', x: 50, y: 30, w: 5, h: 12, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1,250.00', x: 100, y: 30, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 1 },
+      ],
+    };
+    expect(extractPageAmountReads(wideGapDollarPg, wideInkCtx)[0]?.kind).toBe('unresolvedSign');
+
+    // 13. Codex P1-3: Output unresolvedSign at (192,100) blocks borrowing adjacent row $100.00 at (200,112)!
+    const blkIn: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+      tokens: [{ str: '$100.00', x: 200, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
+    };
+    const blkOut: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '(', x: 192, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '$100.00', x: 200, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$100.00', x: 200, y: 112, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    const blkRecon = reconcileDisplayedAmounts(extractPageAmountReads(blkIn), extractPageAmountReads(blkOut), new Set());
+    expect(blkRecon.preserved).toBe(0);
+    expect(blkRecon.mismatches).toHaveLength(1);
   });
 });
