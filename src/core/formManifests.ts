@@ -183,10 +183,10 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
   const out: PageYearToken[] = [];
   const consumedTokenIds = new Set<number>();
 
-  // Pass 1: Identify ALL RevisionDate spans (both single-line AND cross-line wrapped "(Rev. January" / "2024)")
+  // Pass 1: Identify ALL RevisionDate spans (single-line AND cross-line wrapped "(Rev. January" / "2024)")
   // and reserve their token IDs so they can NEVER mint a CalendarYear!
-  const OPEN_REV_TAIL_RE =
-    /\(?\b(?:rev\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s*)?$/i;
+  const OPEN_REV_RE =
+    /\(?\b(?:rev\.?|revised|revision)\s*(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?)?(?=\s|$)/gi;
   const MONTH_WORD_RE =
     /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?$/i;
 
@@ -220,20 +220,24 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       });
     }
 
-    // Wrapped cross-line revision date: e.g. "(Rev. January" on row ri and "2024)" on row ri+1 (or ri+2).
-    // Require horizontal alignment with headRect AND break both loops once matched (kills Opus P1-4 & Codex P1-9!).
-    const openMatch = OPEN_REV_TAIL_RE.exec(line.text);
-    if (openMatch !== null) {
-      const mStart = openMatch.index;
-      const headToks = ranges.filter((r) => r.end > mStart).map((r) => r.token);
-      const headRect = headToks.length > 0 ? lineBounds(headToks) : line.bounds;
+    // Wrapped cross-line revision date: e.g. "(Rev. January" (even with other text on the same row,
+    // Opus P1-2!) and "2024)" on row ri+1 (even sharing a row with "For calendar year", Codex P1-3!).
+    for (const openMatch of line.text.matchAll(OPEN_REV_RE)) {
+      const mStart = openMatch.index ?? 0;
+      const mEnd = mStart + openMatch[0].length;
+      const headToks = ranges.filter((r) => r.end > mStart && r.start < mEnd).map((r) => r.token);
+      if (headToks.length === 0 || headToks.every((t) => consumedTokenIds.has(t.id))) continue;
+      const headRect = lineBounds(headToks);
       revWrap: for (let k = ri + 1; k < Math.min(rows.length, ri + 3); k += 1) {
         const nextRow = rows[k]!;
-        if (EXPLICIT_CALENDAR_LABEL_RE.test(nextRow.line.text)) break;
+        const rowHasCalLabel = EXPLICIT_CALENDAR_LABEL_RE.test(nextRow.line.text);
         for (const nt of nextRow.tokens) {
           if (consumedTokenIds.has(nt.id)) continue;
           const dy = nt.rect.y - (headRect.y + headRect.h);
           if (dy < -4 || dy > Math.max(headRect.h * 3, 28)) continue;
+          const hasClosingParen = nt.text.trim().endsWith(')');
+          // On a row with "For calendar year", only match an explicit closing-paren revision year like "2024)".
+          if (rowHasCalLabel && !hasClosingParen) continue;
           const horizAligned =
             nt.rect.x + nt.rect.w >= Math.min(headRect.x, line.bounds.x) - 16 &&
             nt.rect.x <= headRect.x + headRect.w + 40;
@@ -273,6 +277,8 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       let foundInline = false;
       for (const t of tokens) {
         if (consumedTokenIds.has(t.id)) continue;
+        // Never treat a stray closing revision paren like "2024)" as an inline calendar year!
+        if (/\)$/.test(t.text.trim()) && !/^\(/.test(t.text.trim())) continue;
         const clean = t.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
         if (!YEAR_TOKEN_RE.test(clean)) continue;
         if (t.rect.x >= labelRect.x - 4 && t.rect.x <= labelRect.x + labelRect.w + 80) {

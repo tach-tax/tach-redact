@@ -428,5 +428,57 @@ describe('M10 Fuzzer 3 (REDACT-S3 & REDACT-S6): Cell-bound BoxRead, 1,080-layout
       { text: 'For calendar year 2025', x: 40, y: 68, size: 10 },
     ]);
     expect(resolveDocumentCalendarYear([wrappedRevThenCal])).toBe('2025');
+
+    // Round-3 strict regressions (Opus P0-2, Codex P0-8, Opus P1-2, Codex P1-3):
+    // 1. Opus P0-2: Blank W-2 Box 2 with "Net pay $1,250.00" on next row -> Box 2 MUST be 'blank'!
+    const netPayBelow = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '2 Federal income tax withheld', x: 40, y: 180, size: 8 },
+      { text: 'Net pay $1,250.00', x: 40, y: 204, size: 10 },
+    ]);
+    expect(extractFormBoxReads(netPayBelow).boxReads.find((r) => r.box === '2')?.kind).toBe('blank');
+
+    // 2. Opus P0-2 variant: Separate unnumbered "Net pay" column beside blank Box 2 -> Box 2 MUST be 'blank'!
+    const netPayCol = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '2 Federal income tax withheld', x: 40, y: 180, size: 8 },
+      { text: 'Net pay', x: 300, y: 180, size: 8 },
+      { text: '$1,250.00', x: 300, y: 196, size: 10 },
+    ]);
+    expect(extractFormBoxReads(netPayCol).boxReads.find((r) => r.box === '2')?.kind).toBe('blank');
+
+    // 3. Opus P0-2 variant: Blank 1099-DIV Box 1b with "Total $4,820.50" below -> Box 1b MUST be 'blank'!
+    const divTotalBelow = buildLayoutPage([
+      { text: 'Form 1099-DIV Dividends and Distributions 2025', x: 40, y: 40, size: 11 },
+      { text: '1b Qualified dividends', x: 40, y: 220, size: 8 },
+      { text: 'Total $4,820.50', x: 40, y: 244, size: 10 },
+    ]);
+    expect(extractFormBoxReads(divTotalBelow).boxReads.find((r) => r.box === '1b')?.kind).toBe('blank');
+
+    // 4. Codex P0-8: Blank Box 2 at (40,180), "Total" at (420,164) above "$1,250.00" at (420,180) -> Box 2 MUST be 'blank'!
+    const totalAboveBaseline = buildLayoutPage([
+      { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+      { text: '2 Federal income tax withheld', x: 40, y: 180, size: 8 },
+      { text: 'Total', x: 420, y: 164, size: 8 },
+      { text: '$1,250.00', x: 420, y: 180, size: 10 },
+    ]);
+    expect(extractFormBoxReads(totalAboveBaseline).boxReads.find((r) => r.box === '2')?.kind).toBe('blank');
+
+    // 5. Opus P1-2: "(Rev. January" with other text on the same row, then "2024) Form 1099-DIV" -> undefined (NEVER 2024)!
+    const revWithSiblingText = buildLayoutPage([
+      { text: '(Rev. January', x: 40, y: 40, size: 10 },
+      { text: 'Copy B For Recipient', x: 240, y: 40, size: 10 },
+      { text: '2024) Form 1099-DIV', x: 40, y: 54, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([revWithSiblingText])).toBeUndefined();
+
+    // 6. Codex P1-3: "Form 1099-DIV (Rev. January" at (40,40), "For calendar year" at (40,54), "2024)" at (140,54), "2025" at (40,68) -> '2025'!
+    const revSharesCalRow = buildLayoutPage([
+      { text: 'Form 1099-DIV (Rev. January', x: 40, y: 40, size: 10 },
+      { text: 'For calendar year', x: 40, y: 54, size: 10 },
+      { text: '2024)', x: 140, y: 54, size: 10 },
+      { text: '2025', x: 40, y: 68, size: 10 },
+    ]);
+    expect(resolveDocumentCalendarYear([revSharesCalRow])).toBe('2025');
   });
 });

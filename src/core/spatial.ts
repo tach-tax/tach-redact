@@ -1034,6 +1034,55 @@ export interface SpatialOptions {
  *  - Requires corroboration (issuer anchor, legal suffix, EIN, or form header) before marking
  *    person-shaped or street-shaped brand phrases (`ALEX BROWN`, `EDWARD JONES`, `SIXTH STREET`) issuer-owned.
  */
+const ISSUER_HEADER_WRAP_RE = /\b(?:street\s+address|city\s+or\s+town|state\s+or\s+province|zip\s+code|postal\s+code|telephone\s+no)\b/i;
+
+/**
+ * Positive issuer-block grammar: issuer header -> corporate/institution name -> optional street/unit line(s)
+ * -> optional City/State/ZIP line (terminates immediately on ANY label, colon, possessive, or non-address line).
+ */
+function collectPositiveIssuerBlockSegments(
+  anchor: LineSegment,
+  allSegments: readonly LineSegment[],
+  alreadyHasCorp: boolean,
+): LineSegment[] {
+  const kept: LineSegment[] = [];
+  let stage: 'header' | 'corp' | 'addr' = alreadyHasCorp ? 'corp' : 'header';
+  let headerSkips = 0;
+  for (const child of findSegmentsBelow(anchor, allSegments, 5, false, true)) {
+    const t = child.text.trim();
+    if (stage === 'header') {
+      if (headerSkips === 0 && ISSUER_HEADER_WRAP_RE.test(t) && !/\d/.test(t)) {
+        headerSkips = 1;
+        continue;
+      }
+      if (/:|\b(?:address|residence|ssn|tin|taxpayer|employee|recipient|borrower|customer|owner|insured|beneficiary|payee|member|participant|student)\b/i.test(t)) {
+        break;
+      }
+      kept.push(child);
+      stage = 'corp';
+      continue;
+    }
+    if (CITY_STATE_ZIP_RE.test(t)) {
+      kept.push(child);
+      break;
+    }
+    if (
+      !/\b(?:address|residence|property|mortgage|wages|interest|dividends)\b/i.test(t) &&
+      (looksLikeStreetLine(t) || SECONDARY_ADDR_LINE_RE.test(t) || /^p\.?\s*o\.?\s*box\s+\d/i.test(t))
+    ) {
+      kept.push(child);
+      stage = 'addr';
+      continue;
+    }
+    if (stage === 'corp' && (isCorporateEntityText(t) || /^\(?[2-9]\d{2}\)?[-.\s]\d{3}[-.\s]\d{4}$/.test(t))) {
+      kept.push(child);
+      continue;
+    }
+    break;
+  }
+  return kept;
+}
+
 export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolean): Set<number> {
   const owned = new Set<number>();
   if (redactEin) return owned;
@@ -1045,10 +1094,8 @@ export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolea
     const matched = matchAnchorRule(seg.text);
     if (matched !== null && matched.rule.isIssuerSide) {
       for (const t of seg.tokens) owned.add(t.tokenIndex);
-      // Only `issuer_name` owns a multi-line address block below; `issuer_ein` owns at most 1 EIN line
-      // and NEVER swallows a recipient mailing block sitting beneath an inline `PAYER'S TIN: XX-XXXXXXX`!
       if (matched.rule.allowAddressBelow) {
-        for (const child of findSegmentsBelow(seg, segments, 4, false, true)) {
+        for (const child of collectPositiveIssuerBlockSegments(seg, segments, false)) {
           for (const t of child.tokens) owned.add(t.tokenIndex);
         }
       } else if (!/\b\d{2}-\d{7}\b/.test(seg.text)) {
@@ -1071,10 +1118,8 @@ export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolea
 
     if (isCorp || isUnambiguousBrand) {
       for (const t of seg.tokens) owned.add(t.tokenIndex);
-      for (const child of findSegmentsBelow(seg, segments, 3, true, true)) {
-        if (looksLikeStreetLine(child.text) || CITY_STATE_ZIP_RE.test(child.text.trim())) {
-          for (const t of child.tokens) owned.add(t.tokenIndex);
-        }
+      for (const child of collectPositiveIssuerBlockSegments(seg, segments, true)) {
+        for (const t of child.tokens) owned.add(t.tokenIndex);
       }
     }
   }
@@ -1215,7 +1260,7 @@ export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
         issuerOwnedSegments.add(matched.subSegment);
         // Stop issuer block at first City/State/ZIP line; NEVER let `issuer_ein` swallow recipient lines below!
         if (matched.rule.allowAddressBelow) {
-          for (const child of findSegmentsBelow(matched.subSegment, segments, 4, false, true)) {
+          for (const child of collectPositiveIssuerBlockSegments(matched.subSegment, segments, false)) {
             issuerOwnedSegments.add(child);
           }
         } else if (!/\b\d{2}-\d{7}\b/.test(matched.subSegment.text)) {

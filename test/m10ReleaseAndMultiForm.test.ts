@@ -156,10 +156,40 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
       ]);
       const footerRes = await redactPdf(topTitledWithFooter, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
       expect(footerRes.verdict, `Top-titled W-2 with footer MUST verify: ${JSON.stringify(footerRes.report.assurance)}`).toBe('verified');
+
+      // Round-3 strict regressions (Opus P0-3, Opus P1-3, Codex P0-4):
+      // 1. Opus P0-3: Bottom-titled 2-up W-2 using minimal "SSN:" and "Employee:" labels -> MUST NOT verify!
+      const minimalBottom2Up = await buildLinesPdf([
+        { text: 'SSN: 900-00-1234', x: 40, y: 50, size: 9 },
+        { text: 'Employee: ALEXANDER J VANCE', x: 40, y: 70, size: 9 },
+        { text: '742 EVERGREEN TERRACE, SAN FRANCISCO, CA 94105', x: 40, y: 86, size: 9 },
+        { text: '1 Wages $120,000.00', x: 40, y: 110, size: 9 },
+        { text: 'Form W-2 2025', x: 40, y: 220, size: 10 },
+        { text: 'SSN:', x: 40, y: 280, size: 9 },
+        { text: 'WEI LI', x: 40, y: 310, size: 9 },
+        { text: '1 Wages $95,000.00', x: 40, y: 340, size: 9 },
+        { text: 'Form W-2 2025', x: 40, y: 460, size: 10 },
+      ]);
+      const minBtRes = await redactPdf(minimalBottom2Up, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(minBtRes.verdict, 'Minimal-label bottom-titled 2-up W-2 MUST NOT verify!').not.toBe('verified');
+      expect(minBtRes.withheld).toBe(true);
+
+      // 2. Opus P1-3: Top-titled W-2 with footer "Form W-2 (2025)" + "Keep for your records" MUST verify (1 instance)!
+      const footerKeepRecords = await buildLinesPdf([
+        { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 42, size: 11 },
+        { text: "a Employee's social security number: 900-00-1234", x: 40, y: 80, size: 10 },
+        { text: "e Employee's name: ALEXANDER J VANCE", x: 40, y: 100, size: 10 },
+        { text: '742 EVERGREEN TERRACE, SAN FRANCISCO, CA 94105', x: 40, y: 116, size: 10 },
+        { text: '1 Wages, tips, other comp. $120,000.00', x: 40, y: 150, size: 10 },
+        { text: 'Form W-2 (2025)', x: 40, y: 700, size: 9 },
+        { text: 'Keep for your records', x: 40, y: 714, size: 8 },
+      ]);
+      const keepRecRes = await redactPdf(footerKeepRecords, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+      expect(keepRecRes.verdict, `Footer + Keep for your records MUST verify: ${JSON.stringify(keepRecRes.report.assurance)}`).toBe('verified');
     } finally {
       await managed.dispose();
     }
-  }, 120_000);
+  }, 150_000);
 
   it('P1-02 sentinel & exhaustive FORM_FLOORS: moving Box 1 caption keeps 1 form instance and every form type has a floor', () => {
     const tokens: PageToken[] = [
@@ -178,20 +208,55 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     expect(instances).toHaveLength(1);
     expect(FORM_FLOORS['BROKERAGE_STATEMENT']).toBeDefined();
 
-    // Codex P1-10: Form 1098-T and Form 1098-E MUST each emit 1 instance (NEVER a duplicate generic '1098')!
-    for (const [code, label] of [['1098-T', '1098-T'], ['1098-E', '1098-E']] as const) {
+    // Codex P1-10 & Round-3 Codex P1-2: Form 1098-T, 1098-E, 1098 T, 1098 E each emit 1 instance (NEVER generic '1098')!
+    for (const [tokensText, label] of [
+      [['Form', '1098-T', '2025'], '1098-T'],
+      [['Form', '1098-E', '2025'], '1098-E'],
+      [['Form', '1098', 'T', '2025'], '1098-T'],
+      [['Form', '1098', 'E', '2025'], '1098-E'],
+    ] as const) {
       const p: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
-        tokens: [
-          { str: 'Form', x: 40, y: 40, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
-          { str: code, x: 70, y: 40, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
-          { str: '2025', x: 114, y: 40, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
-        ],
+        tokens: tokensText.map((str, idx) => ({ str, x: 40 + idx * 32, y: 40, w: 26, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
       };
       const insts = detectPageFormInstances([p]);
       expect(insts).toHaveLength(1);
       expect(insts[0]?.formTypes).toEqual([label]);
     }
+
+    // Round-3 Codex P0-4 (curly apostrophe U+2019 in bottom-titled 2-up W-2): MUST detect 2 instances!
+    const curlyPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 60, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'a', x: 40, y: 50, w: 6, h: 9, fontSize: 9, page: 0, tokenIndex: 0 },
+        { str: 'Employee\u2019s', x: 50, y: 50, w: 46, h: 9, fontSize: 9, page: 0, tokenIndex: 1 },
+        { str: 'SSN', x: 100, y: 50, w: 20, h: 9, fontSize: 9, page: 0, tokenIndex: 2 },
+        { str: 'Form', x: 40, y: 220, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        { str: 'W-2', x: 68, y: 220, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        { str: 'WEI', x: 40, y: 310, w: 20, h: 9, fontSize: 9, page: 0, tokenIndex: 5 },
+        { str: 'LI', x: 64, y: 310, w: 12, h: 9, fontSize: 9, page: 0, tokenIndex: 6 },
+        { str: 'Form', x: 40, y: 460, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 7 },
+        { str: 'W-2', x: 68, y: 460, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 8 },
+      ],
+    };
+    expect(detectPageFormInstances([curlyPg])).toHaveLength(2);
+
+    // Round-3 Codex P1-1: "1 Interest income" at x=40 MUST NOT skip explicit "Form 1099-INT" at x=320 on same row!
+    const sameRow1099Int: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 60, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Form', x: 40, y: 40, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1099-INT', x: 68, y: 40, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '1', x: 40, y: 150, w: 6, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: 'Interest', x: 50, y: 150, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        { str: 'income', x: 90, y: 150, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        { str: 'Form', x: 320, y: 150, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
+        { str: '1099-INT', x: 348, y: 150, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 6 },
+        { str: 'WEI', x: 320, y: 190, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 7 },
+        { str: 'LI', x: 344, y: 190, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 8 },
+      ],
+    };
+    expect(detectPageFormInstances([sameRow1099Int])).toHaveLength(2);
   });
 
   it('P1-06: disabled ink check alongside a fidelity drop MUST STILL withhold with ZERO bytes (no preview leak!)', async () => {
@@ -289,6 +354,15 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     if (relVer.verdict === 'verified') expect(PrivacyClear.is(relVer.privacy)).toBe(true);
     // Opus P2: PrivacyClear bound to one PDF payload CANNOT authorize different bytes!
     expect(() => sealRelease({ ...ver, pdf: new Uint8Array([1, 2, 3, 4]) })).toThrow(TypeError);
+    // Round-3 Codex P1-4: PrivacyClear minted for a fidelity-review preview CANNOT authorize a 'verified' release!
+    const fidRev = await redactPdf(bytes, { pdf, canvas, ocr: mockOcr, ner }, {
+      ocrMode: 'never',
+      manualBoxes: [{ id: 'occ_fid', page: 0, category: 'NAME', bbox: { x: 80, y: 162, w: 70, h: 16 }, confidence: 1, source: 'manual', tokenIndices: [] }],
+    });
+    expect(fidRev.verdict).toBe('review');
+    if (fidRev.verdict === 'review' && !fidRev.privacyUncertain) {
+      expect(() => sealRelease({ ...ver, pdf: fidRev.previewPdf, privacy: fidRev.privacy })).toThrow(TypeError);
+    }
 
     const rev = await redactPdf(bytes, { pdf, canvas, ocr: mockOcr, ner }, { ocrMode: 'never', enableNer: false });
     expect(rev.verdict).toBe('review');

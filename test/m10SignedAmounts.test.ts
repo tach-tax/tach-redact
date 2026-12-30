@@ -341,5 +341,85 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
       expect(r[0]?.kind).toBe('unresolvedSign');
       if (r[0]?.kind === 'unresolvedSign') expect(r[0].reason).toBe('ambiguous_sign_mark');
     }
+
+    // Round-3 strict regressions (Opus P0-1, Opus P1-1, Codex P0-5, Codex P0-6, Codex P0-7):
+    // 5. Opus P0-1: '(' [66pt gap] '1,250.00' ')' AND 'Adjusted' '(' '1,250.00' ')' -> unresolvedSign (NEVER +125000)!
+    const wideParenPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '(', x: 100, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1,250.00', x: 170, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: ')', x: 212, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    expect(extractPageAmountReads(wideParenPg)[0]?.kind).toBe('unresolvedSign');
+
+    const adjustedParenPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: 'Adjusted', x: 40, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '(', x: 82, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '1,250.00', x: 120, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: ')', x: 162, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    expect(extractPageAmountReads(adjustedParenPg)[0]?.kind).toBe('unresolvedSign');
+
+    // 6. Opus P1-1: split "( 1,250.00)" where ')' is attached to digits -> valid -125000 (NEVER silently dropped)!
+    const splitCloseParenPg: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 15, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '(', x: 100, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1,250.00)', x: 108, y: 100, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+      ],
+    };
+    const splitCloseReads = extractPageAmountReads(splitCloseParenPg);
+    expect(splitCloseReads).toHaveLength(1);
+    expect(splitCloseReads[0]?.kind === 'amount' ? splitCloseReads[0].amount.cents : null).toBe(-125000);
+
+    // 7. Codex P0-5: "$100.00" (10pt) "-" (2pt) "$" (2pt) "20.00" -> [+10000, -2000]!
+    const detachedDollarLine: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$100.00', x: 100, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 150, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$', x: 156, y: 100, w: 5, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        { str: '20.00', x: 163, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+      ],
+    };
+    const ddReads = extractPageAmountReads(detachedDollarLine);
+    expect(ddReads[0]?.kind === 'amount' ? ddReads[0].amount.cents : null).toBe(10000);
+    expect(ddReads[1]?.kind === 'amount' ? ddReads[1].amount.cents : null).toBe(-2000);
+
+    // 8. Codex P0-6: black minus ink BETWEEN detached '$' (x84..89) and '1,250.00' (x100..150) -> unresolvedSign!
+    const innerGapPage: PageData = {
+      pageIndex: 0, width: w, height: h, rawCharCount: 10, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$', x: 84, y: 30, w: 5, h: 12, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '1,250.00', x: 100, y: 30, w: 50, h: 12, fontSize: 10, page: 0, tokenIndex: 1 },
+      ],
+    };
+    expect(extractPageAmountReads(innerGapPage, lumaCtx)[0]?.kind).toBe('unresolvedSign');
+
+    // 9. Codex P0-7: detached '-' at x=170 moves between two $100.00 rows 12pt apart (y=100, y=112) -> 0 preserved, 2 sign_mismatches!
+    const moveMinusIn: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '-', x: 170, y: 100, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '$100.00', x: 200, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$100.00', x: 200, y: 112, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    const moveMinusOut: PageData = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      tokens: [
+        { str: '$100.00', x: 200, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: '-', x: 170, y: 112, w: 4, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        { str: '$100.00', x: 200, y: 112, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+      ],
+    };
+    const moveRecon = reconcileDisplayedAmounts(extractPageAmountReads(moveMinusIn), extractPageAmountReads(moveMinusOut), new Set());
+    expect(moveRecon.preserved).toBe(0);
+    expect(moveRecon.mismatches.filter((m) => m.reason === 'sign_mismatch')).toHaveLength(2);
   });
 });

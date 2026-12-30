@@ -66,11 +66,21 @@ function fingerprintBytes(bytes: Uint8Array): string {
 export class PrivacyClear {
   readonly #checks: PrivacyClearChecks;
   readonly #bytesFingerprint: string;
+  readonly #verdict: 'verified' | 'review';
+  readonly #audited?: AuditedDocument;
 
-  constructor(key: typeof privacyIssuer, checks: PrivacyClearChecks, pdfBytes: Uint8Array) {
+  constructor(
+    key: typeof privacyIssuer,
+    checks: PrivacyClearChecks,
+    pdfBytes: Uint8Array,
+    verdict: 'verified' | 'review',
+    audited?: AuditedDocument,
+  ) {
     if (key !== privacyIssuer) throw new TypeError('Only finalization can mint PrivacyClear.');
     this.#checks = Object.freeze({ ...checks });
     this.#bytesFingerprint = fingerprintBytes(pdfBytes);
+    this.#verdict = verdict;
+    if (audited !== undefined) this.#audited = audited;
     Object.freeze(this);
   }
 
@@ -84,6 +94,18 @@ export class PrivacyClear {
 
   static matchesBytes(value: unknown, pdfBytes: Uint8Array): value is PrivacyClear {
     return PrivacyClear.is(value) && value.#bytesFingerprint === fingerprintBytes(pdfBytes);
+  }
+
+  static matchesRelease(
+    value: unknown,
+    pdfBytes: Uint8Array,
+    verdict: 'verified' | 'review',
+    audited?: AuditedDocument,
+  ): value is PrivacyClear {
+    if (!PrivacyClear.matchesBytes(value, pdfBytes)) return false;
+    if (value.#verdict !== verdict) return false;
+    if (verdict === 'verified') return audited !== undefined && value.#audited === audited;
+    return true;
   }
 }
 
@@ -130,8 +152,8 @@ function canMintPrivacyClear(
 /** Projects a sealed `RedactResult` into the strict `Release` union where `withheld` has zero byte/preview fields. */
 export function sealRelease(result: RedactResult): Release {
   if (result.verdict === 'verified') {
-    if (!PrivacyClear.matchesBytes(result.privacy, result.pdf)) {
-      throw new TypeError('Verified release requires a PrivacyClear bound to these exact PDF bytes.');
+    if (!PrivacyClear.matchesRelease(result.privacy, result.pdf, 'verified', result.audited)) {
+      throw new TypeError('Verified release requires a PrivacyClear bound to these exact verified PDF bytes and audited document.');
     }
     return {
       verdict: 'verified',
@@ -142,8 +164,8 @@ export function sealRelease(result: RedactResult): Release {
     };
   }
   if (result.verdict === 'review' && !result.privacyUncertain) {
-    if (!PrivacyClear.matchesBytes(result.privacy, result.previewPdf)) {
-      throw new TypeError('Fidelity preview release requires a PrivacyClear bound to these exact preview bytes.');
+    if (!PrivacyClear.matchesRelease(result.privacy, result.previewPdf, 'review')) {
+      throw new TypeError('Fidelity preview release requires a PrivacyClear bound to these exact review preview bytes.');
     }
     return {
       verdict: 'review',
@@ -226,12 +248,11 @@ export function finalizeRedaction(
     };
   }
 
-  const privacyClear = canMintPrivacyClear(evidence, conditions)
-    ? new PrivacyClear(privacyIssuer, { inkChecked: true, pixelsVerified: true, nerRan: true, formsCovered: true }, burned.pdfBytes)
-    : null;
+  const privacyEligible = canMintPrivacyClear(evidence, conditions);
+  const clearChecks: PrivacyClearChecks = { inkChecked: true, pixelsVerified: true, nerRan: true, formsCovered: true };
 
   if (effectiveAssurance.level === 'review') {
-    if (effectiveAssurance.privacyUncertain !== false || privacyClear === null) {
+    if (effectiveAssurance.privacyUncertain !== false || !privacyEligible) {
       return {
         verdict: 'review',
         privacyUncertain: true,
@@ -246,10 +267,11 @@ export function finalizeRedaction(
         withheld: true,
       };
     }
+    const reviewPrivacy = new PrivacyClear(privacyIssuer, clearChecks, burned.pdfBytes, 'review');
     return {
       verdict: 'review',
       privacyUncertain: false,
-      privacy: privacyClear,
+      privacy: reviewPrivacy,
       reasons: effectiveAssurance.reasons,
       previewPdf: burned.pdfBytes,
       pdfBytes: burned.pdfBytes,
@@ -260,7 +282,7 @@ export function finalizeRedaction(
     };
   }
 
-  if (privacyClear === null) {
+  if (!privacyEligible) {
     const fallbackReasons: readonly AssuranceReason[] = effectiveAssurance.reasons.length > 0
       ? effectiveAssurance.reasons
       : [{
@@ -283,9 +305,10 @@ export function finalizeRedaction(
 
   const audited = new AuditedDocument(issuer, burned.survivingPages);
   const auditedText = formatAuditedText(audited);
+  const verifiedPrivacy = new PrivacyClear(privacyIssuer, clearChecks, burned.pdfBytes, 'verified', audited);
   return {
     verdict: 'verified',
-    privacy: privacyClear,
+    privacy: verifiedPrivacy,
     pdf: burned.pdfBytes,
     auditedText,
     audited,

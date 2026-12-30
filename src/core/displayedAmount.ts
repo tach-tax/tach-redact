@@ -24,6 +24,8 @@ export interface DisplayedAmount {
   readonly sign: AmountSignEvidence;
   readonly glyphs: readonly [string, ...string[]];
   readonly bbox: BBox;
+  /** BBox of the numeric token itself (excluding detached sign/currency tokens) for sign-invariant positional matching. */
+  readonly coreBBox: BBox;
   readonly text: string;
   readonly source: 'native' | 'widget' | 'ocr';
 }
@@ -307,9 +309,24 @@ function buildCanonicalSignedText(
     if (trimmed.startsWith('-') || trimmed.startsWith('−') || trimmed.startsWith('(') || trimmed.startsWith('$-')) {
       return trimmed;
     }
-    return style === 'paren' ? `(${trimmed})` : `-${trimmed}`;
+    const core = trimmed.endsWith(')') && !trimmed.startsWith('(') ? trimmed.slice(0, -1).trim() : trimmed;
+    return style === 'paren' ? `(${core})` : `-${core}`;
   }
   return trimmed;
+}
+
+function followingAmountLead(tokens: readonly PageToken[], startIdx: number, ocrUsed: boolean): PageToken | undefined {
+  const t1 = tokens[startIdx];
+  if (t1 === undefined) return undefined;
+  if (parseMoneyToken(t1.str, ocrUsed) !== null) return t1;
+  // Codex P0-5: handle detached currency token before digits (e.g. "$100.00 - $ 20.00")!
+  if (t1.str.trim() === '$') {
+    const t2 = tokens[startIdx + 1];
+    if (t2 !== undefined && parseMoneyToken(t2.str, ocrUsed) !== null && t2.x - (t1.x + t1.w) <= Math.max(t2.fontSize * 1.8, 16)) {
+      return t1;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -346,6 +363,7 @@ export function extractPageAmountReads(
       const tok = line.tokens[i]!;
       let parsed = parseMoneyToken(tok.str, page.ocrUsed);
       let unclosedInlineParen = false;
+      let trailingInlineCloseParen = false;
       if (parsed === null) {
         const tNorm = normalizeTextDashesAndMasks(tok.str.trim());
         const mOpen = /^(?:\(\$?|\$\()(.+)$/.exec(tNorm);
@@ -354,6 +372,13 @@ export function extractPageAmountReads(
           if (inner !== null && inner.inlineSign === 'none') {
             parsed = inner;
             unclosedInlineParen = true;
+          }
+        } else if (tNorm.endsWith(')') && !tNorm.startsWith('(') && !tNorm.startsWith('$(')) {
+          // Opus P1-1: split "( 1,250.00)" where ')' is glued onto the numeric token!
+          const inner = parseMoneyToken(tNorm.slice(0, -1), page.ocrUsed);
+          if (inner !== null && inner.inlineSign === 'none') {
+            parsed = inner;
+            trailingInlineCloseParen = true;
           }
         }
       }
@@ -392,10 +417,35 @@ export function extractPageAmountReads(
         }
       }
 
+      if (trailingInlineCloseParen) {
+        const leadTok = glyphTokens[0]!;
+        const prev = leadIdx > 0 ? line.tokens[leadIdx - 1] : undefined;
+        const prev2 = leadIdx > 1 ? line.tokens[leadIdx - 2] : undefined;
+        const maxSignGap = Math.max(tok.fontSize * 2.6, 26);
+        const gap = prev !== undefined ? leadTok.x - (prev.x + prev.w) : Infinity;
+        const boundToEarlierWord =
+          prev !== undefined &&
+          prev2 !== undefined &&
+          /\p{L}$/u.test(prev2.str.trim()) &&
+          gap > 10 &&
+          prev.x - (prev2.x + prev2.w) < gap * 0.4;
+        if (prev !== undefined && !consumedSignTokens.has(prev.tokenIndex) && DETACHED_OPEN_PAREN_RE.test(prev.str.trim()) && gap >= -2 && gap <= maxSignGap && !boundToEarlierWord) {
+          signKind = 'negative';
+          signStyle = 'paren';
+          glyphTokens.unshift(prev);
+          consumedSignTokens.add(prev.tokenIndex);
+          signMarkKeys.push(tokKey(page.pageIndex, prev.tokenIndex), tokKey(page.pageIndex, tok.tokenIndex));
+        } else {
+          // Unmatched trailing ')' (wide gap > 26pt, Adjusted (, or missing '(') -> NEVER drop or read positive!
+          ambiguousSignMark = true;
+          ambiguousZone = bboxFromToken(tok);
+        }
+      }
+
       if (signKind !== 'none') {
         if (signMarkKeys.length === 0) signMarkKeys.push(tokKey(page.pageIndex, tok.tokenIndex));
       } else if (!ambiguousSignMark) {
-        // Check detached sign token immediately to the left (up to 26pt normal; 26..55pt or unpaired '(' -> unresolvedSign!).
+        // Check detached sign token immediately to the left (up to 26pt normal; wide gap or unpaired '(' -> unresolvedSign!).
         const leadTok = glyphTokens[0]!;
         const prev = leadIdx > 0 ? line.tokens[leadIdx - 1] : undefined;
         const prev2 = leadIdx > 1 ? line.tokens[leadIdx - 2] : undefined;
@@ -440,24 +490,37 @@ export function extractPageAmountReads(
               consumedSignTokens.add(prev.tokenIndex);
               signMarkKeys.push(tokKey(page.pageIndex, prev.tokenIndex));
             }
-          } else if (gap > maxSignGap && gap <= maxAmbiguousGap && !boundToEarlierWord && (DETACHED_MINUS_RE.test(prevTrim) || DETACHED_OPEN_PAREN_RE.test(prevTrim))) {
-            // Opus P1-3: Wide-gap detached '-' / '-$' / '(' left of amount -> unresolvedSign (ambiguous_sign_mark)!
+          } else if (
+            gap > maxSignGap &&
+            ((DETACHED_MINUS_RE.test(prevTrim) && gap <= maxAmbiguousGap && !boundToEarlierWord) ||
+              (DETACHED_OPEN_PAREN_RE.test(prevTrim) && gap <= Math.max(tok.fontSize * 8, 80) && !boundToEarlierWord))
+          ) {
             glyphTokens.unshift(prev);
             consumedSignTokens.add(prev.tokenIndex);
             ambiguousSignMark = true;
             ambiguousZone = bboxFromToken(prev);
           }
         }
-        // Check trailing detached minus (accounting style: "$1,250.00 -") with exclusive ownership (kills Codex P0-4!):
-        // never steal a minus that sits closer to (or equidistant with) an adjacent following monetary amount!
+        // Opus P0-1: ANY unconsumed detached ')' right after an unsigned amount (e.g. "( [66pt] 1,250.00 )" or
+        // "Adjusted ( 1,250.00 )") -> ALWAYS unresolvedSign (ambiguous_sign_mark), NEVER silently positive!
+        if (signKind === 'none' && !ambiguousSignMark && i + 1 < line.tokens.length) {
+          const next = line.tokens[i + 1]!;
+          const nextGap = next.x - (tok.x + tok.w);
+          if (!consumedSignTokens.has(next.tokenIndex) && DETACHED_CLOSE_PAREN_RE.test(next.str.trim()) && nextGap >= -2 && nextGap <= Math.max(tok.fontSize * 1.8, 20)) {
+            glyphTokens.push(next);
+            consumedSignTokens.add(next.tokenIndex);
+            ambiguousSignMark = true;
+            ambiguousZone = bboxFromToken(next);
+          }
+        }
+        // Check trailing detached minus (accounting style: "$1,250.00 -") with exclusive ownership (kills Codex P0-4 & P0-5!):
         if (signKind === 'none' && !ambiguousSignMark && i + 1 < line.tokens.length) {
           const next = line.tokens[i + 1]!;
           const nextGap = next.x - (tok.x + tok.w);
           if (!consumedSignTokens.has(next.tokenIndex) && nextGap >= -2 && nextGap <= Math.max(tok.fontSize * 1.4, 14) && /^[-−–—]$/.test(next.str.trim())) {
-            const afterNext = i + 2 < line.tokens.length ? line.tokens[i + 2] : undefined;
-            const afterIsMoney = afterNext !== undefined && parseMoneyToken(afterNext.str, page.ocrUsed) !== null;
-            const gapToAfter = afterNext !== undefined ? afterNext.x - (next.x + next.w) : Infinity;
-            if (!afterIsMoney || nextGap + 2 < gapToAfter) {
+            const afterLead = followingAmountLead(line.tokens, i + 2, page.ocrUsed);
+            const gapToAfter = afterLead !== undefined ? afterLead.x - (next.x + next.w) : Infinity;
+            if (afterLead === undefined || nextGap + 2 < gapToAfter) {
               signKind = 'negative';
               signStyle = 'minus';
               glyphTokens.push(next);
@@ -483,9 +546,15 @@ export function extractPageAmountReads(
         w: Math.max(0, leftmost.x - minX),
         h: leftmost.h,
       };
+      // Codex P0-6: When a detached '$' sits to the left of the numeric token with a gap, inspect the gap BETWEEN '$' and digits too!
+      const innerDollarZone: BBox | undefined =
+        leftmost !== tok && tok.x - (leftmost.x + leftmost.w) >= 3
+          ? { x: leftmost.x + leftmost.w + 0.5, y: tok.y, w: Math.max(0, tok.x - (leftmost.x + leftmost.w) - 0.5), h: tok.h }
+          : undefined;
 
       const glyphKeys = glyphTokens.map((t) => tokKey(page.pageIndex, t.tokenIndex)) as [string, ...string[]];
-      const fullBBox = glyphTokens.length === 1 ? bboxFromToken(tok) : bboxUnion(glyphTokens.map(bboxFromToken));
+      const coreBBox = bboxFromToken(tok);
+      const fullBBox = glyphTokens.length === 1 ? coreBBox : bboxUnion(glyphTokens.map(bboxFromToken));
 
       if (ambiguousSignMark) {
         reads.push({
@@ -500,12 +569,17 @@ export function extractPageAmountReads(
         continue;
       }
 
-      if (signKind === 'none' && lumaCtx !== undefined && hasUnexplainedSignInk(signZone, lumaCtx)) {
+      if (
+        signKind === 'none' &&
+        lumaCtx !== undefined &&
+        (hasUnexplainedSignInk(signZone, lumaCtx) ||
+          (innerDollarZone !== undefined && hasUnexplainedSignInk(innerDollarZone, lumaCtx)))
+      ) {
         reads.push({
           kind: 'unresolvedSign',
           page: page.pageIndex,
           magnitudeCents: parsed.magnitudeCents,
-          zone: signZone,
+          zone: innerDollarZone !== undefined && hasUnexplainedSignInk(innerDollarZone, lumaCtx) ? innerDollarZone : signZone,
           bbox: fullBBox,
           glyphKeys,
           reason: 'unexplained_sign_ink',
@@ -528,6 +602,7 @@ export function extractPageAmountReads(
         sign: Object.freeze(sign),
         glyphs: Object.freeze(glyphKeys) as readonly [string, ...string[]],
         bbox: Object.freeze(fullBBox),
+        coreBBox: Object.freeze(coreBBox),
         text: buildCanonicalSignedText(tok.str, signedVal, signStyle),
         source: tokenSource(tok),
       });
@@ -608,19 +683,20 @@ export function reconcileDisplayedAmounts(
     activeInputs.push(amt);
   }
 
-  // Build all positionally valid (inputIdx, outputIdx) candidate pairs and assign globally by shortest distance FIRST!
+  // Build all positionally valid (inputIdx, outputIdx) candidate pairs using NUMBER-CORE BBOX (sign-invariant!)
+  // so moving a detached '-' between rows can NEVER shift bbox origin and cross-match rows (kills Codex P0-7!).
   const pairs: { readonly i: number; readonly j: number; readonly dist: number }[] = [];
   for (let i = 0; i < activeInputs.length; i += 1) {
     const amt = activeInputs[i]!;
-    const maxDy = Math.min(Math.max(amt.bbox.h * 1.4, 12), 16);
-    const maxDx = Math.max(amt.bbox.w * 1.5, 95);
+    const maxDy = Math.min(Math.max(amt.coreBBox.h * 1.4, 12), 16);
+    const maxDx = Math.max(amt.coreBBox.w * 1.5, 95);
     for (let j = 0; j < outAmounts.length; j += 1) {
       const cand = outAmounts[j]!;
       if (cand.page !== amt.page) continue;
-      const dx = Math.abs(cand.bbox.x - amt.bbox.x);
-      const dy = Math.abs(cand.bbox.y - amt.bbox.y);
+      const dx = Math.abs(cand.coreBBox.x - amt.coreBBox.x);
+      const dy = Math.abs(cand.coreBBox.y - amt.coreBBox.y);
       if (dy > maxDy || dx > maxDx) continue;
-      pairs.push({ i, j, dist: dx + dy * 2 });
+      pairs.push({ i, j, dist: dx + dy * 4 });
     }
   }
   pairs.sort((a, b) => a.dist - b.dist || a.i - b.i || a.j - b.j);

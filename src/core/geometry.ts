@@ -623,17 +623,17 @@ export function splitLineIntoSegments(line: TextLine): readonly (readonly PageTo
 export function columnCaptionAbove(lines: readonly TextLine[], lineIdx: number, tok: PageToken): string {
   const maxDy = Math.max(tok.h * 3.0, 28);
   const tokCx = tok.x + tok.w * 0.5;
-  for (let k = lineIdx - 1; k >= Math.max(0, lineIdx - 2); k -= 1) {
+  for (let k = lineIdx - 1; k >= Math.max(0, lineIdx - 3); k -= 1) {
     const prev = lines[k]!;
     const dy = tok.y - (prev.y + prev.h);
     if (dy < -4) continue;
-    if (dy > maxDy) break;
-    // Split on tighter header-column gap so 14pt-separated column captions remain distinct.
+    if (dy > maxDy * (lineIdx - k > 1 ? 1.5 : 1)) break;
+    // Split on tight header-column gap (>= 1.05x font / 9pt) so adjacent 14pt-separated headers NEVER merge (Codex P0-1).
     const hdrSegs: PageToken[][] = prev.tokens.length > 0 ? [[prev.tokens[0]!]] : [];
     for (let i = 1; i < prev.tokens.length; i += 1) {
       const a = prev.tokens[i - 1]!;
       const b = prev.tokens[i]!;
-      if (readingGapBetweenTokens(a, b) > Math.max(a.fontSize * 1.4, 11)) hdrSegs.push([b]);
+      if (readingGapBetweenTokens(a, b) >= Math.max(a.fontSize * 1.05, 9)) hdrSegs.push([b]);
       else hdrSegs[hdrSegs.length - 1]!.push(b);
     }
     let bestSeg: PageToken[] | undefined;
@@ -648,8 +648,13 @@ export function columnCaptionAbove(lines: readonly TextLine[], lineIdx: number, 
     }
     if (bestSeg === undefined) continue;
     const text = bestSeg.map((t) => t.str).join(' ');
-    // If the segment directly above already contains a value/ID (e.g. "Employer's EIN 12-3456789"), stop — it is NOT a caption!
-    if (/\d{2}-\d{7}|\d{3}-\d{2}-\d{4}|\$\d|\d{4,}/.test(text)) return '';
+    // If segment above has EIN/SSN/currency OR mixes letters+value (e.g. "Employer's EIN 12-3456789"), stop!
+    if (/\d{2}-\d{7}|\d{3}-\d{2}-\d{4}|\$\d/.test(text)) return '';
+    if (/\d{4,}|\d+\.\d+/.test(text)) {
+      if (/\p{L}{2}/u.test(text)) return '';
+      // Pure value row in a multi-row column (e.g. row 1 under "Participant ID") -> keep scanning up for column header!
+      continue;
+    }
     return text;
   }
   return '';

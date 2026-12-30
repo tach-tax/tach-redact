@@ -60,8 +60,8 @@ const FORM_SIGNATURES: readonly FormSignature[] = [
   { label: '1099-G', re: /\b1099-?g\b|certain\s+government\s+payments/i, explicitCodeRe: /\b1099-?g\b/i },
   { label: '1099-K', re: /\b1099-?k\b|payment\s+card\s+and\s+third\s+party/i, explicitCodeRe: /\b1099-?k\b/i },
   { label: '1099-DA', re: /\b1099-?da\b|digital\s+asset\s+proceeds/i, explicitCodeRe: /\b1099-?da\b/i },
-  { label: '1098-T', re: /\b1098-?t\b|tuition\s+statement/i, explicitCodeRe: /\b1098-?t\b/i },
-  { label: '1098-E', re: /\b1098-?e\b|student\s+loan\s+interest/i, explicitCodeRe: /\b1098-?e\b/i },
+  { label: '1098-T', re: /\b1098[-\s]?t\b|tuition\s+statement/i, explicitCodeRe: /\b1098[-\s]?t\b/i },
+  { label: '1098-E', re: /\b1098[-\s]?e\b|student\s+loan\s+interest/i, explicitCodeRe: /\b1098[-\s]?e\b/i },
   { label: '1098', re: /\bform\s+1098(?![-\s]?[te]\b)\b|mortgage\s+interest\s+statement/i, explicitCodeRe: /\bform\s+1098(?![-\s]?[te]\b)\b/i },
   { label: '1095-A', re: /\b1095-?a\b|health\s+insurance\s+marketplace\s+statement/i, explicitCodeRe: /\b1095-?a\b/i },
   { label: 'K-1', re: /\bschedule\s+k-?1\b/i, explicitCodeRe: /\bschedule\s+k-?1\b/i },
@@ -73,9 +73,9 @@ const FORM_SIGNATURES: readonly FormSignature[] = [
 const EXPLICIT_CONTINUATION_RE =
   /\b(?:form\s+[a-z0-9-]+\s*\(?\s*continued\s*\)?|continuation\s+(?:sheet|page|statement)|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
 const FULL_FORM_START_HEADER_RE =
-  /\b(?:wage\s+and\s+tax\s+statement|(?:a\s+)?employee(?:'s|s)?\s+(?:social\s+security(?:\s+(?:number|no\.?))?|ssn)|(?:e\s+)?employee(?:'s|s)?\s+(?:first\s+)?name|1\s+wages,\s*tips|recipient(?:'s|s)?\s+(?:tin|ssn|name)|borrower(?:'s|s)?\s+(?:tin|ssn|name)|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
+  /\b(?:wage\s+and\s+tax\s+statement|(?:a\s+)?employee(?:['’]s|s)?\s+(?:social\s+security(?:\s+(?:number|no\.?))?|ssn)|(?:e\s+)?employee(?:['’]s|s)?\s+(?:first\s+)?name|1\s+wages,\s*tips|recipient(?:['’]s|s)?\s+(?:tin|ssn|name)|borrower(?:['’]s|s)?\s+(?:tin|ssn|name)|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
 const FOOTER_BOILERPLATE_RE =
-  /^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act)/i;
+  /^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.\s*no\.|omb\s+no\.|for\s+privacy\s+act|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|do\s+not\s+file|see\s+instructions|important\s+tax\s+return\s+document|notice\s+to\s+(?:employee|recipient))/i;
 
 function isKnownFormType(label: string): label is FormType {
   return Object.prototype.hasOwnProperty.call(FORM_FLOORS, label);
@@ -247,16 +247,13 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
         ) {
           continue;
         }
-        // P1-02 sentinel: a numbered box caption ("1 Interest income", "1 Nonemployee compensation")
-        // is NOT a second form header when that form already has a title header on the page.
-        if (sig.boxCaptionRe !== undefined && sig.boxCaptionRe.test(line.text) && rawHits.some((h) => h.label === sig.label)) {
-          continue;
-        }
-
         const occs = findHeaderOccurrencesOnLine(line, sig);
         for (const occ of occs) {
-          // Astra P1-11: Check against ANY nearby same-column header (not just the first one!),
-          // so stacked 2-line titles on 3-up W-2s deduplicate each panel's subtitle cleanly!
+          // Codex P1-1: Segment-scoped boxCaptionRe skip — NEVER skip an explicit form code in another column!
+          if (!occ.explicitCode && sig.boxCaptionRe !== undefined && rawHits.some((h) => h.label === sig.label)) {
+            const occSeg = splitLineIntoSegments(line).find((s) => Math.abs(s[0]!.x - occ.x) < 120);
+            if (occSeg !== undefined && sig.boxCaptionRe.test(occSeg.map((t) => t.str).join(' '))) continue;
+          }
           const sameColHits = rawHits.filter((h) => h.label === occ.label && Math.abs(h.x - occ.x) < 120);
           if (sameColHits.some((h) => Math.abs(occ.y - h.y) < 16 || (!occ.explicitCode && Math.abs(occ.y - h.y) < 48))) {
             continue;
@@ -274,15 +271,15 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
               segInCol(nl, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)),
             );
             if (trailingBodyLines.length === 0) {
-              // Separate top-titled form + footer (drop footer) from bottom-titled multi-up panels (keep panel!).
-              const bottomTitledCol = lines.some(
-                (ml) => ml.y < firstInCol.y - 16 && segInCol(ml, firstInCol.x).some((t) => FULL_FORM_START_HEADER_RE.test(t)),
+              // Opus P0-3 & P1-5: General bottom-titled detection (ANY >=2 content lines or form/SSN/$ cue above first title!).
+              const aboveFirst = lines.filter((ml) =>
+                ml.y < firstInCol.y - 16 && segInCol(ml, firstInCol.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t) && !sig.re.test(t)),
               );
-              const hasPanelContentBetween = lines.some(
-                (ml) =>
-                  ml.y > lastSameCol.y + 12 &&
-                  ml.y < occ.y - 8 &&
-                  segInCol(ml, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)),
+              const bottomTitledCol = aboveFirst.length >= 2 || aboveFirst.some((ml) =>
+                segInCol(ml, firstInCol.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t)),
+              );
+              const hasPanelContentBetween = lines.some((ml) =>
+                ml.y > lastSameCol.y + 12 && ml.y < occ.y - 8 && segInCol(ml, occ.x).some((t) => !FOOTER_BOILERPLATE_RE.test(t)),
               );
               if (!bottomTitledCol || !hasPanelContentBetween) continue;
             }
@@ -343,10 +340,10 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       EXPLICIT_CONTINUATION_RE.test(pageText) &&
       !FULL_FORM_START_HEADER_RE.test(pageText);
 
-    // Bottom-titled multi-up forms (e.g. official IRS W-2) print the form title at the BOTTOM of each panel.
+    const aboveBand0 = lines.filter((l) => l.y < bands[0]!.yMin - 16 && !FOOTER_BOILERPLATE_RE.test(l.text));
     const bottomTitled =
       bands.length > 1 &&
-      lines.some((l) => l.y < bands[0]!.yMin - 16 && FULL_FORM_START_HEADER_RE.test(l.text));
+      (aboveBand0.length >= 2 || aboveBand0.some((l) => FULL_FORM_START_HEADER_RE.test(l.text) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(l.text)));
 
     for (let bi = 0; bi < bands.length; bi += 1) {
       const band = bands[bi]!;

@@ -7,6 +7,9 @@ import { decide, type KeepProof, type Signal } from '../src/core/disclosurePolic
 import { splitBurnedNameParts } from '../src/core/ledger.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { prepareAuditedDocument } from '../src/core/prepare.ts';
+import { classifyPageTokens } from '../src/core/tokenClass.ts';
+import type { PageData } from '../src/core/types.ts';
+import { scanOutputPageIndependently } from '../src/core/witnessChecks.ts';
 import { createSyntheticW2Pdf } from './helpers/syntheticPdfs.ts';
 
 async function buildLinesPdf(
@@ -373,10 +376,76 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       ]);
       const r9 = await redactPdf(benAddr, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
       if (r9.verdict === 'verified') expect(r9.auditedText).not.toContain('2100 N Lamar Blvd');
+
+      // Round-3 strict non-conditional regressions (Opus P0-4, Codex P0-1/P0-2/P0-3, Opus P2):
+      // 1. Positive issuer-block grammar rejects ANY non-address label ("Customer's address", "Owner's address",
+      //    "Insured address", "Residence") — NEVER leaks 2100 N Lamar Blvd in verified output!
+      for (const label of ["Customer's address", "Owner's address", 'Insured address', 'Residence'] as const) {
+        const docBytes = await buildLinesPdf([
+          { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 42, size: 12 },
+          { text: "LENDER'S name", x: 40, y: 80, size: 8 },
+          { text: 'Fidelity', x: 40, y: 94, size: 10 },
+          { text: label, x: 40, y: 112, size: 8 },
+          { text: '2100 N Lamar Blvd', x: 40, y: 126, size: 10 },
+          { text: "BORROWER'S name", x: 40, y: 160, size: 8 },
+          { text: 'MARIA ELENA VASQUEZ', x: 40, y: 176, size: 10 },
+          { text: '418 CEDAR CREEK ROAD', x: 40, y: 192, size: 10 },
+          { text: 'AUSTIN, TX 78701', x: 40, y: 208, size: 10 },
+          { text: "BORROWER'S TIN: 666-12-3456", x: 300, y: 160, size: 10 },
+          { text: '1 Mortgage interest received $18,450.00', x: 40, y: 240, size: 10 },
+        ]);
+        const rr = await redactPdf(docBytes, managed.adapters, { enableNer: true, ocrMode: 'auto', verifyOutputPixels: true });
+        if (rr.verdict === 'verified') {
+          expect(rr.auditedText, `${label} leaked 2100 N Lamar Blvd!`).not.toContain('2100 N Lamar Blvd');
+        } else {
+          expect(rr.withheld, `${label} must either scrub address or withhold`).toBe(true);
+        }
+      }
+
+      // 2. Codex P0-1 (14pt gap at 10pt font: "Employer EIN" x40..98 vs "Participant ID" x112 above "98-7654321"):
+      //    BOTH input classifier AND independent output witness MUST flag 98-7654321 as identifier!
+      const pGap14: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Employer', x: 40, y: 100, w: 40, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'EIN', x: 82, y: 100, w: 16, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: 'Participant', x: 112, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: 'ID', x: 162, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+          { str: '98-7654321', x: 112, y: 116, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
+        ],
+      };
+      expect(classifyPageTokens(pGap14, { redactEin: false }).find((c) => c.text === '98-7654321')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(pGap14, { redactEin: false }).findings.some((f) => f.token.str === '98-7654321')).toBe(true);
+
+      // 3. Codex P0-2 ("Participant ID" directly above standalone "2025"): MUST be ambiguous (NEVER structural tax_year)!
+      const pYearId: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Participant', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 90, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '2025', x: 40, y: 116, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+        ],
+      };
+      expect(classifyPageTokens(pYearId, { redactEin: false }).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
+      expect(scanOutputPageIndependently(pYearId, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+
+      // 4. Opus P2 (2nd row of Participant ID decimal column): BOTH row 1 and row 2 MUST classify as identifier!
+      const pTwoRowId: PageData = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: 'Participant', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: 'ID', x: 90, y: 100, w: 10, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+          { str: '1234.5678', x: 40, y: 114, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
+          { str: '8421.9034', x: 40, y: 128, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
+        ],
+      };
+      const twoRowCls = classifyPageTokens(pTwoRowId, { redactEin: false });
+      expect(twoRowCls.find((c) => c.text === '1234.5678')?.tokenClass).toBe('identifier');
+      expect(twoRowCls.find((c) => c.text === '8421.9034')?.tokenClass).toBe('identifier');
     } finally {
       await managed.dispose();
     }
-  }, 120_000);
+  }, 150_000);
 
   it('F6 positive control: official IRS 1099-DIV Copy B phrasing + (Rev. January 2024) verifies cleanly with NO blanket hold', async () => {
     const managed = await createNodeAdapters({

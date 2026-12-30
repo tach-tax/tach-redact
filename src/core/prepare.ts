@@ -144,12 +144,10 @@ const BOX_CODE_TOKEN_RE = /^(?:box|[a-f]|\d{1,2}[a-g]?)[.:]?$/i;
 const NON_BOX_PREFIX_RE = /^(?:page|copy|form|part|line|year|for|omb|cat|rev|section|sec)\.?$/i;
 
 /**
- * Discovers ALL box anchors on the page from the form's COMPLETE manifest:
- *  - Target (`extract: true`) boxes require exact manifest pattern match (or explicit `Box <n>`).
- *  - Competing (`extract: false`) boxes — INCLUDING abbreviated or multi-line wrapped captions like
- *    `4 Social security tax`, `4 Social security` / `tax withheld`, `2a Capital gain distributions`,
- *    or `2 Early withdrawal penalties` — ALWAYS register as competing cell boundaries so a blank
- *    adjacent/above target cell can NEVER expand over them (kills Opus P1-1 & Astra P0-6)!
+ * Discovers ALL box anchors on the page from the form's COMPLETE manifest AND registers every
+ * unnumbered alphabetic caption (e.g. `Net pay`, `Total`, `Subtotal`) as a non-extractable
+ * cell-closing boundary so a blank box can NEVER absorb unrelated amounts below or beside it
+ * (kills P0-02, F4, Opus P0-2, Codex P0-8)!
  */
 function discoverManifestAnchors(
   rows: readonly (readonly SurvivingToken[])[],
@@ -157,9 +155,12 @@ function discoverManifestAnchors(
 ): ManifestAnchor[] {
   const byBox = new Map(manifestSpecs.map((s) => [s.box.toLowerCase(), s]));
   const anchors: ManifestAnchor[] = [];
+  const NON_CELL_BANNER_RE =
+    /^(?:form\s+(?:w-?2|1099|1098|1040)|copy\s+[a-z0-9]|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|omb\s+no|cat\.?\s*no|for\s+(?:calendar|tax)\s+year|\[?redacted)/i;
 
   for (const row of rows) {
     for (const seg of splitRowSegments(row)) {
+      const covered = new Set<number>();
       for (let start = 0; start < seg.length; start += 1) {
         const tok = seg[start]!;
         const prevWord = seg[start - 1]?.text.trim() ?? '';
@@ -184,8 +185,6 @@ function discoverManifestAnchors(
         const labelText = labelToks.map((t) => t.text).join(' ').replace(/\s*[:.]$/, '').trim();
         const exactMatch = (explicit && labelText.length === 0) || spec.pattern.test(labelText);
 
-        // Competing / wrapped / abbreviated box caption: e.g. "4 Social security tax", "4 Social security",
-        // "2a Capital gain distributions", "2 Early withdrawal penalties" -> ALWAYS creates a cell boundary!
         const hasAlphaCaption = labelToks.length > 0 && /\p{L}{2}/u.test(labelText) && !/^(?:of|to|for|and|or)$/i.test(labelText);
         const isCompetingBoundary =
           !exactMatch &&
@@ -194,6 +193,7 @@ function discoverManifestAnchors(
         if (!exactMatch && !isCompetingBoundary) continue;
 
         const allLabelToks = seg.slice(anchorStart, end);
+        for (const lt of allLabelToks) covered.add(lt.id);
         const rect = allLabelToks.length === 1 ? allLabelToks[0]!.rect : bboxUnion(allLabelToks.map((t) => t.rect));
         anchors.push({
           spec,
@@ -206,6 +206,45 @@ function discoverManifestAnchors(
           labelTokenIds: new Set(allLabelToks.map((t) => t.id)),
         });
         start = Math.max(start, end - 1);
+      }
+
+      // Register any uncovered leading alphabetic caption in this segment (e.g. "Total", "Net pay $1,250.00")
+      // as a boundary-only cell anchor, UNLESS it is a tightly-wrapped lowercase continuation of a manifest label above!
+      let capEnd = 0;
+      while (capEnd < seg.length && !covered.has(seg[capEnd]!.id) && !isMoneyOrSignToken(seg[capEnd]!.text)) capEnd += 1;
+      if (capEnd > 0) {
+        const capToks = seg.slice(0, capEnd);
+        const capText = capToks.map((t) => t.text).join(' ').trim();
+        const hasMoneyAfter = capEnd < seg.length && isMoneyOrSignToken(seg[capEnd]!.text);
+        if (
+          /\p{L}{2}/u.test(capText) &&
+          !NON_CELL_BANNER_RE.test(capText) &&
+          !/^(?:usd|dollars?)$/i.test(capText)
+        ) {
+          const rect = capToks.length === 1 ? capToks[0]!.rect : bboxUnion(capToks.map((t) => t.rect));
+          const isWrappedLabelContinuation =
+            !hasMoneyAfter &&
+            /^[a-z(]/.test(capText) &&
+            anchors.some(
+              (a) =>
+                a.spec.box !== '__caption__' &&
+                Math.abs(rect.x - a.x) <= 18 &&
+                rect.y >= a.labelBottom - 2 &&
+                rect.y - a.labelBottom <= Math.max(a.h * 0.9, 6),
+            );
+          if (!isWrappedLabelContinuation) {
+            anchors.push({
+              spec: { box: '__caption__', label: capText, pattern: /(?!)/, extract: false },
+              extractableMatch: false,
+              x: rect.x,
+              y: rect.y,
+              h: Math.max(rect.h, 6),
+              labelRight: rect.x + rect.w,
+              labelBottom: rect.y + rect.h,
+              labelTokenIds: new Set(capToks.map((t) => t.id)),
+            });
+          }
+        }
       }
     }
   }
