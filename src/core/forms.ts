@@ -350,18 +350,14 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       EXPLICIT_CONTINUATION_RE.test(eligiblePageText) &&
       !FULL_FORM_START_HEADER_RE.test(eligiblePageText);
 
-    const bandBounds = computeVerticalBandBounds(
-      bands.map((b) => ({ yMin: b.yMin, ...(b.hits[0]?.bodyStartY !== undefined ? { bodyStartY: b.hits[0]!.bodyStartY } : {}) })),
-      lines,
-      page.height,
-    );
+    const bandBounds = computeVerticalBandBounds(bands.map((b) => ({ yMin: b.yMin, ...(b.hits[0]?.bodyStartY !== undefined ? { bodyStartY: b.hits[0]!.bodyStartY } : {}) })), lines, page.height, page.width, page.ruleSegments);
 
     for (let bi = 0; bi < bands.length; bi += 1) {
       const band = bands[bi]!;
       const { yMin, yMax } = bandBounds[bi]!;
       band.hits.sort((a, b) => a.x - b.x);
       const bandTokens = page.tokens.filter((t) => t.y + t.h >= yMin && t.y <= yMax);
-      const colSplits = computeHorizontalPanelSplits(band.hits, bandTokens, page.width);
+      const colSplits = computeHorizontalPanelSplits(band.hits, bandTokens, page.width, page.ruleSegments);
 
       for (let ci = 0; ci < band.hits.length; ci += 1) {
         const hit = band.hits[ci]!;

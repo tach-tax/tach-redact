@@ -6,7 +6,7 @@ import {
   type MoneyComponents,
 } from './moneySyntax.ts';
 import { SIGN_GEOMETRY } from './signInk.ts';
-import type { BBox } from './types.ts';
+import type { BBox, RuleSegment } from './types.ts';
 
 /**
  * REDACT-S2 unified bounded accounting-expression ownership grammar over lexed line fragments.
@@ -28,6 +28,41 @@ export interface ResolvedExpression {
 }
 
 const DETACHED_CLOSE_PAREN_RE = /^\)$/;
+const LEADING_ACCT_WORD_RE = /^(?:(?:[([<]\s*)?(?:c\.?r\.?|d\.?r\.?|d\.?b\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+balance)?|deficit|neg(?:ative)?|minus)(?:\s*[)\]>])?\.?)$/i;
+const TRAILING_PAREN_CUE_RE = /^[([<]\s*(?:[-−]|c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)\.?\s*[)\]>]\.?$/i;
+const TRAILING_ABBR_CUE_RE = /^(?:c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?)$/i;
+const TRAILING_WORD_CUE_RE = /^(?:(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)\.?$/i;
+
+export interface CellXBounds {
+  readonly left: number | undefined;
+  readonly right: number | undefined;
+  readonly enclosed: boolean;
+}
+
+/** Finds nearest enclosing vertical rule walls spanning box vertically (within 260pt). */
+export function enclosingCellX(box: BBox, rules?: readonly RuleSegment[]): CellXBounds {
+  if (!rules || rules.length === 0) return { left: undefined, right: undefined, enclosed: false };
+  const midY = box.y + box.h * 0.5;
+  let left: number | undefined;
+  let right: number | undefined;
+  for (const r of rules) {
+    if (r.orientation !== 'v') continue;
+    if (r.start > midY + 4 || r.end < midY - 4) continue;
+    if (r.pos <= box.x + 2 && box.x - r.pos <= 260 && (left === undefined || r.pos > left)) left = r.pos;
+    if (r.pos >= box.x + box.w - 2 && r.pos - (box.x + box.w) <= 260 && (right === undefined || r.pos < right)) right = r.pos;
+  }
+  return { left, right, enclosed: left !== undefined && right !== undefined && right - left <= 320 };
+}
+
+/** Checks if any vertical rule crosses horizontally between two boxes on the same row. */
+export function hasVerticalRuleBetween(a: BBox, b: BBox, rules?: readonly RuleSegment[]): boolean {
+  if (!rules || rules.length === 0) return false;
+  const x0 = Math.min(a.x + a.w, b.x + b.w);
+  const x1 = Math.max(a.x, b.x);
+  if (x1 <= x0) return false;
+  const midY = (a.y + a.h * 0.5 + b.y + b.h * 0.5) * 0.5;
+  return rules.some((r) => r.orientation === 'v' && r.pos > x0 + 0.5 && r.pos < x1 - 0.5 && r.start <= midY + 4 && r.end >= midY - 4);
+}
 
 export function fragSize(f: LexedLineFragment): number {
   return Math.max(f.bbox.h, 6);
@@ -111,12 +146,15 @@ export function resolveAccountingExpression(
   i: number,
   consumed: ReadonlySet<number>,
   ocrUsed: boolean,
+  rules?: readonly RuleSegment[],
 ): ResolvedExpression | null {
   const frag = frags[i]!;
   const tSize = fragSize(frag);
   const maxSignGap = SIGN_GEOMETRY.leftSignGap(tSize);
   const maxDollarGap = SIGN_GEOMETRY.leftDollarGap(tSize);
   const maxCloseParenGap = SIGN_GEOMETRY.closeParenGap(tSize);
+  const cellX = enclosingCellX(frag.bbox, rules);
+  const maxWideDollarGap = cellX.enclosed ? Math.max(maxDollarGap, frag.bbox.x - (cellX.left ?? 0)) : Math.max(maxDollarGap, 180);
 
   let parsed: MoneyComponents | null = parseMoneyComponents(frag.text, ocrUsed);
   let unclosedInlineParen = false;
@@ -166,8 +204,10 @@ export function resolveAccountingExpression(
 
   const p1Idx = i - 1;
   const p2Idx = i - 2;
-  const p1 = p1Idx >= 0 && !isFragConsumed(frags[p1Idx]!, consumed) ? frags[p1Idx] : undefined;
-  const p2 = p2Idx >= 0 && !isFragConsumed(frags[p2Idx]!, consumed) ? frags[p2Idx] : undefined;
+  const rawP1 = p1Idx >= 0 && !isFragConsumed(frags[p1Idx]!, consumed) ? frags[p1Idx] : undefined;
+  const p1 = rawP1 !== undefined && !hasVerticalRuleBetween(rawP1.bbox, frag.bbox, rules) ? rawP1 : undefined;
+  const rawP2 = p1 !== undefined && p2Idx >= 0 && !isFragConsumed(frags[p2Idx]!, consumed) ? frags[p2Idx] : undefined;
+  const p2 = p1 !== undefined && rawP2 !== undefined && !hasVerticalRuleBetween(rawP2.bbox, p1.bbox, rules) ? rawP2 : undefined;
   const pk1 = p1 !== undefined ? classifyPrefix(p1.norm) : null;
   const pk2 = p2 !== undefined ? classifyPrefix(p2.norm) : null;
   const gap1 = p1 !== undefined ? frag.bbox.x - (p1.bbox.x + p1.bbox.w) : Infinity;
@@ -182,15 +222,19 @@ export function resolveAccountingExpression(
   let ambiguousZone: BBox | undefined;
 
   if (p1 !== undefined && pk1 !== null && gap1 >= -2) {
-    if (pk1 === 'dollar' && !parsed.hasDollar && gap1 <= maxDollarGap) {
+    if (pk1 === 'dollar' && !parsed.hasDollar && gap1 <= maxWideDollarGap) {
       prefixFrags.push(p1);
       hasDetachedDollar = true;
       if (parsed.inlineSign === 'none' && !unclosedInlineParen && p2 !== undefined && pk2 !== null && gap2 >= -2) {
         const bound2 = isBoundToEarlierWord(frags, p2Idx, gap2, pk2);
-        if (gap2 <= maxSignGap && !bound2) {
+        if (gap1 <= maxSignGap && gap2 <= maxSignGap && !bound2) {
           if (pk2 === 'minus') { prefixFrags.unshift(p2); prefixSign = 'negative'; prefixStyle = 'minus'; }
           else if (pk2 === 'plus') { prefixFrags.unshift(p2); prefixSign = 'positive'; }
           else if (pk2 === 'openParen') { prefixFrags.unshift(p2); prefixOpenParen = true; }
+        } else if (gap1 > maxSignGap && gap2 <= maxSignGap && (pk2 === 'minus' || pk2 === 'openParen')) {
+          prefixFrags.unshift(p2);
+          ambiguousSignMark = true;
+          ambiguousZone = p2.bbox;
         } else if (
           (pk2 === 'minus' && gap2 <= SIGN_GEOMETRY.leftAmbiguousMinusGap(tSize)) ||
           (pk2 === 'openParen' && gap2 <= SIGN_GEOMETRY.leftOpenParenAmbiguousGap(tSize))
@@ -232,7 +276,7 @@ export function resolveAccountingExpression(
       } else {
         const isCurrSign = pk1 === 'minusDollar' || pk1 === 'openParenDollar';
         const isRowLeadMinus = pk1 === 'minus' && p1Idx === 0;
-        const minusLimit = isRowLeadMinus ? SIGN_GEOMETRY.leftRowLeadMinusGap(tSize) : SIGN_GEOMETRY.leftAmbiguousMinusGap(tSize);
+        const minusLimit = cellX.enclosed ? Math.max(SIGN_GEOMETRY.leftRowLeadMinusGap(tSize), frag.bbox.x - (cellX.left ?? 0)) : isRowLeadMinus ? SIGN_GEOMETRY.leftRowLeadMinusGap(tSize) : SIGN_GEOMETRY.leftAmbiguousMinusGap(tSize);
         if (
           (isCurrSign && gap1 <= SIGN_GEOMETRY.leftWideCurrencySignGap(tSize)) ||
           (pk1 === 'minus' && gap1 <= minusLimit) ||
@@ -303,6 +347,33 @@ export function resolveAccountingExpression(
     ambiguousZone = frag.bbox;
   }
 
+  // Leading accounting-word / paren cues (CR $1,250.00, (CR) $1,250.00, (loss) $1,250.00, minus $1,250.00) -> unresolvedSign
+  if (signKind === 'none' && !ambiguousSignMark) {
+    const leadIdx = prefixFrags.length > 0 ? frags.indexOf(prefixFrags[0]!) : i;
+    const leadBox = prefixFrags.length > 0 ? prefixFrags[0]!.bbox : frag.bbox;
+    const maxLeadGap = cellX.enclosed ? Math.max(maxSignGap, leadBox.x - (cellX.left ?? 0)) : Math.max(maxSignGap, 40);
+    for (let len = 3; len >= 1 && !ambiguousSignMark; len -= 1) {
+      const sIdx = leadIdx - len;
+      if (sIdx < 0) continue;
+      const slice = frags.slice(sIdx, leadIdx);
+      if (slice.some((f) => isFragConsumed(f, consumed))) continue;
+      if (hasVerticalRuleBetween(slice[0]!.bbox, leadBox, rules)) continue;
+      let contiguous = true;
+      for (let k = 1; k < slice.length; k += 1) {
+        if (slice[k]!.bbox.x - (slice[k - 1]!.bbox.x + slice[k - 1]!.bbox.w) > Math.max(tSize * 2.0, 20)) { contiguous = false; break; }
+      }
+      if (!contiguous) continue;
+      const gapToLead = leadBox.x - (slice[slice.length - 1]!.bbox.x + slice[slice.length - 1]!.bbox.w);
+      if (gapToLead < -2 || gapToLead > maxLeadGap) continue;
+      const joined = slice.map((f) => f.text.trim()).join(' ');
+      if (LEADING_ACCT_WORD_RE.test(joined) && (slice.length > 1 || !/^(?:credit|debit|loss)$/i.test(joined) || gapToLead <= Math.max(tSize * 2.5, 24) || cellX.enclosed)) {
+        glyphFrags.unshift(...slice);
+        ambiguousSignMark = true;
+        ambiguousZone = slice[0]!.bbox;
+      }
+    }
+  }
+
   // Ambiguous non-standard leading sign cues (~, _, < ... >, [ ... ]) -> unresolvedSign (never silently positive)
   if (signKind === 'none' && !ambiguousSignMark && p1 !== undefined && gap1 >= -2 && gap1 <= maxSignGap) {
     const p1Trim = p1.text.trim();
@@ -325,69 +396,71 @@ export function resolveAccountingExpression(
 
   if (signKind === 'none' && !ambiguousSignMark && i + 1 < frags.length) {
     const next = frags[i + 1]!;
-    const nextGap = next.bbox.x - (frag.bbox.x + frag.bbox.w);
-    const nextTrim = next.text.trim();
-    const next2 = i + 2 < frags.length ? frags[i + 2] : undefined;
-    const next3 = i + 3 < frags.length ? frags[i + 3] : undefined;
-    const maxCueGap = SIGN_GEOMETRY.trailingAccountingCueGap(tSize);
-    const isShortOrParenCue = /^(?:\(\s*(?:cr|dr|db|loss|credit|debit|deficit|neg(?:ative)?|minus)\.?\s*\)|(?:cr|dr|db)\.?)$/i.test(nextTrim);
-    const isWordAccountingCue = /^(?:credit|debit|loss|deficit|neg(?:ative)?|minus)\.?$/i.test(nextTrim);
-    const next2ContinuesProse =
-      next2 !== undefined &&
-      /^\p{L}/u.test(next2.text) &&
-      next2.bbox.x - (next.bbox.x + next.bbox.w) <= Math.max(tSize * 1.8, 18);
-    const isSplitParenCue =
-      nextTrim === '(' &&
-      next2 !== undefined &&
-      next3 !== undefined &&
-      !isFragConsumed(next2, consumed) &&
-      !isFragConsumed(next3, consumed) &&
-      /^(?:cr|dr|db|loss|credit|debit|deficit|neg(?:ative)?|minus)\.?$/i.test(next2.text.trim()) &&
-      next3.text.trim() === ')' &&
-      next2.bbox.x - (next.bbox.x + next.bbox.w) <= Math.max(tSize * 2.0, 20) &&
-      next3.bbox.x - (next2.bbox.x + next2.bbox.w) <= Math.max(tSize * 2.0, 20);
-    if (!isFragConsumed(next, consumed) && isSplitParenCue && nextGap >= -2 && nextGap <= maxCueGap) {
-      glyphFrags.push(next, next2!, next3!);
-      ambiguousSignMark = true;
-      ambiguousZone = next.bbox;
-    } else if (
-      !isFragConsumed(next, consumed) &&
-      nextGap >= -2 &&
-      nextGap <= maxCueGap &&
-      (isShortOrParenCue || (isWordAccountingCue && (nextGap <= Math.max(tSize * 2.5, 24) || !next2ContinuesProse)))
-    ) {
-      glyphFrags.push(next);
-      ambiguousSignMark = true;
-      ambiguousZone = next.bbox;
-    } else if (!isFragConsumed(next, consumed) && DETACHED_CLOSE_PAREN_RE.test(next.norm) && nextGap >= -2 && nextGap <= SIGN_GEOMETRY.trailingAmbiguousGap(tSize)) {
-      glyphFrags.push(next);
-      ambiguousSignMark = true;
-      ambiguousZone = next.bbox;
-    } else if (!isFragConsumed(next, consumed) && nextGap >= -2 && nextGap <= SIGN_GEOMETRY.trailingAmbiguousGap(tSize) && next.norm === '-') {
-      const afterClass = classifyFollowingAmount(frags, i + 2, ocrUsed);
-      const afterLead = afterClass.kind === 'unsigned' ? afterClass.lead : undefined;
-      const gapToAfter = afterLead !== undefined ? afterLead.bbox.x - (next.bbox.x + next.bbox.w) : Infinity;
-      const afterLeadInSignRange = afterLead !== undefined && gapToAfter <= Math.max(fragSize(afterLead) * 4.0, 40);
-      const nextAny = frags[i + 2];
-      const gapToNextAny = afterClass.kind !== 'none' ? afterClass.lead.bbox.x - (next.bbox.x + next.bbox.w) : Infinity;
-      const gapToNextWord = nextAny !== undefined ? nextAny.bbox.x - (next.bbox.x + next.bbox.w) : Infinity;
-      const nextIsSameSegProse =
-        afterClass.kind === 'none' && nextAny !== undefined && /^\p{L}/u.test(nextAny.text) &&
-        gapToNextWord <= Math.max(Math.min(fragSize(next), tSize) * 1.8, 18);
-      const hugsAmountBeforeProse =
-        nextGap <= Math.max(tSize * 0.38, 2.5) && gapToNextWord >= Math.max(nextGap * 2.5, tSize * 0.5);
-      const afterSignedNear = afterClass.kind === 'signedOrPartial' && gapToNextAny <= Math.max(tSize * 4.0, 40);
-      const tightlyBoundTrailing = nextGap <= Math.max(tSize * 0.4, 4) && gapToNextAny >= Math.max(nextGap * 3, 8);
-      if (!afterLeadInSignRange || tightlyBoundTrailing) {
-        if (nextGap <= SIGN_GEOMETRY.trailingSignGap(tSize) && (!afterSignedNear || tightlyBoundTrailing) && (!nextIsSameSegProse || hugsAmountBeforeProse)) {
-          signKind = 'negative';
-          signStyle = 'minus';
-          glyphFrags.push(next);
-          signMarkTokenIndices.push(next.tokens[0]!.tokenIndex);
-        } else {
-          glyphFrags.push(next);
-          ambiguousSignMark = true;
-          ambiguousZone = next.bbox;
+    if (!isFragConsumed(next, consumed) && !hasVerticalRuleBetween(frag.bbox, next.bbox, rules)) {
+      const nextGap = next.bbox.x - (frag.bbox.x + frag.bbox.w);
+      const cellRightRoom = cellX.enclosed && cellX.right !== undefined ? Math.max(0, cellX.right - (frag.bbox.x + frag.bbox.w)) : 0;
+      const maxShortCueGap = cellX.enclosed ? Math.max(SIGN_GEOMETRY.trailingAccountingCueGap(tSize), cellRightRoom) : Math.max(SIGN_GEOMETRY.trailingAccountingCueGap(tSize), 140);
+      const maxWordCueGap = cellX.enclosed ? Math.max(40, cellRightRoom) : Math.max(tSize * 3.5, 38);
+      const maxTrailDashGap = cellX.enclosed ? Math.max(SIGN_GEOMETRY.trailingAmbiguousGap(tSize), cellRightRoom) : SIGN_GEOMETRY.trailingAmbiguousGap(tSize);
+
+      // Unified 1..4-fragment trailing accounting phrase check
+      let matchedCue: LexedLineFragment[] | undefined;
+      for (let len = Math.min(4, frags.length - (i + 1)); len >= 1; len -= 1) {
+        const slice = frags.slice(i + 1, i + 1 + len);
+        if (slice.some((f) => isFragConsumed(f, consumed))) continue;
+        if (hasVerticalRuleBetween(frag.bbox, slice[slice.length - 1]!.bbox, rules)) continue;
+        let tight = true;
+        for (let k = 1; k < slice.length; k += 1) {
+          if (slice[k]!.bbox.x - (slice[k - 1]!.bbox.x + slice[k - 1]!.bbox.w) > Math.max(tSize * 2.0, 20)) { tight = false; break; }
+        }
+        if (!tight) continue;
+        const joined = slice.map((f) => f.text.trim()).join(' ');
+        const afterTok = frags[i + 1 + len];
+        const continuesProse =
+          afterTok !== undefined &&
+          /^\p{L}/u.test(afterTok.text) &&
+          afterTok.bbox.x - (slice[slice.length - 1]!.bbox.x + slice[slice.length - 1]!.bbox.w) <= Math.max(tSize * 1.8, 18);
+        if (TRAILING_PAREN_CUE_RE.test(joined) || TRAILING_ABBR_CUE_RE.test(joined)) {
+          if (nextGap >= -2 && nextGap <= maxShortCueGap) { matchedCue = slice; break; }
+        } else if (TRAILING_WORD_CUE_RE.test(joined) && nextGap >= -2 && nextGap <= maxWordCueGap && (nextGap <= Math.max(tSize * 2.5, 24) || !continuesProse)) {
+          matchedCue = slice; break;
+        }
+      }
+
+      if (matchedCue !== undefined) {
+        glyphFrags.push(...matchedCue);
+        ambiguousSignMark = true;
+        ambiguousZone = matchedCue[0]!.bbox;
+      } else if (DETACHED_CLOSE_PAREN_RE.test(next.norm) && nextGap >= -2 && nextGap <= maxTrailDashGap) {
+        glyphFrags.push(next);
+        ambiguousSignMark = true;
+        ambiguousZone = next.bbox;
+      } else if (nextGap >= -2 && nextGap <= maxTrailDashGap && next.norm === '-') {
+        const afterClass = classifyFollowingAmount(frags, i + 2, ocrUsed);
+        const afterLead = afterClass.kind === 'unsigned' ? afterClass.lead : undefined;
+        const gapToAfter = afterLead !== undefined ? afterLead.bbox.x - (next.bbox.x + next.bbox.w) : Infinity;
+        const afterLeadInSignRange = afterLead !== undefined && gapToAfter <= Math.max(fragSize(afterLead) * 4.0, 40);
+        const nextAny = frags[i + 2];
+        const gapToNextAny = afterClass.kind !== 'none' ? afterClass.lead.bbox.x - (next.bbox.x + next.bbox.w) : Infinity;
+        const gapToNextWord = nextAny !== undefined ? nextAny.bbox.x - (next.bbox.x + next.bbox.w) : Infinity;
+        const nextIsSameSegProse =
+          afterClass.kind === 'none' && nextAny !== undefined && /^\p{L}/u.test(nextAny.text) &&
+          gapToNextWord <= Math.max(Math.min(fragSize(next), tSize) * 1.8, 18);
+        const hugsAmountBeforeProse =
+          nextGap <= Math.max(tSize * 0.38, 2.5) && gapToNextWord >= Math.max(nextGap * 2.5, tSize * 0.5);
+        const afterSignedNear = afterClass.kind === 'signedOrPartial' && gapToNextAny <= Math.max(tSize * 4.0, 40);
+        const tightlyBoundTrailing = nextGap <= Math.max(tSize * 0.4, 4) && gapToNextAny >= Math.max(nextGap * 3, 8);
+        if (!afterLeadInSignRange || tightlyBoundTrailing) {
+          if (nextGap <= SIGN_GEOMETRY.trailingSignGap(tSize) && (!afterSignedNear || tightlyBoundTrailing) && (!nextIsSameSegProse || hugsAmountBeforeProse)) {
+            signKind = 'negative';
+            signStyle = 'minus';
+            glyphFrags.push(next);
+            signMarkTokenIndices.push(next.tokens[0]!.tokenIndex);
+          } else {
+            glyphFrags.push(next);
+            ambiguousSignMark = true;
+            ambiguousZone = next.bbox;
+          }
         }
       }
     }

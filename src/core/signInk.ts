@@ -21,7 +21,7 @@ export interface SignZoneLumaContext {
 export const SIGN_GEOMETRY = {
   leftSignGap: (tSize: number): number => Math.max(tSize * 2.6, 26),
   leftAmbiguousMinusGap: (tSize: number): number => Math.max(tSize * 5.5, 55),
-  leftRowLeadMinusGap: (tSize: number): number => Math.max(tSize * 8.0, 80),
+  leftRowLeadMinusGap: (tSize: number): number => Math.max(tSize * 10.0, 100),
   leftWideCurrencySignGap: (tSize: number): number => Math.max(tSize * 18, 220),
   leftOpenParenAmbiguousGap: (tSize: number): number => Math.max(tSize * 12, 120),
   leftDollarGap: (tSize: number): number => Math.max(tSize * 3.0, 32),
@@ -97,6 +97,60 @@ function makeFrame(
     : { u0: x0, u1: x1, v0: y0, v1: y1, uMax: width, vMax: height, scaleU: scaleX, scaleV: scaleY, idx: (u, v) => v * width + u };
 }
 
+/** Returns true if pixel (u, v) lies on the perimeter of a hollow square/checkbox (5..18pt wide x 5..18pt tall with white interior). */
+function isHollowCheckboxPixel(data: Uint8Array, f: OrientedFrame, u: number, v: number, thresh: number): boolean {
+  const dark = (uu: number, vv: number): boolean => uu >= 0 && uu < f.uMax && vv >= 0 && vv < f.vMax && (data[f.idx(uu, vv)] ?? 255) <= thresh;
+  if (!dark(u, v)) return false;
+  const maxBoxU = Math.round(18 * f.scaleU), minBoxU = Math.max(5, Math.round(4.5 * f.scaleU));
+  const maxBoxV = Math.round(18 * f.scaleV), minBoxV = Math.max(5, Math.round(4.5 * f.scaleV));
+  // Flood-fill connected dark component bounded by 20pt x 20pt around (u, v)
+  let loU = u, hiU = u, loV = v, hiV = v, count = 0;
+  const padU = maxBoxU + 3, padV = maxBoxV + 3;
+  const bU0 = Math.max(0, u - padU), bU1 = Math.min(f.uMax - 1, u + padU);
+  const bV0 = Math.max(0, v - padV), bV1 = Math.min(f.vMax - 1, v + padV);
+  const wU = bU1 - bU0 + 1, wV = bV1 - bV0 + 1;
+  const seen = new Uint8Array(wU * wV);
+  const qU: number[] = [u], qV: number[] = [v];
+  seen[(v - bV0) * wU + (u - bU0)] = 1;
+  for (let qi = 0; qi < qU.length && qi < 4000; qi += 1) {
+    const cu = qU[qi]!, cv = qV[qi]!;
+    count += 1;
+    if (cu < loU) loU = cu; if (cu > hiU) hiU = cu;
+    if (cv < loV) loV = cv; if (cv > hiV) hiV = cv;
+    if (hiU - loU > maxBoxU || hiV - loV > maxBoxV) return false;
+    for (let dv = -1; dv <= 1; dv += 1) {
+      for (let du = -1; du <= 1; du += 1) {
+        if (du === 0 && dv === 0) continue;
+        const nu = cu + du, nv = cv + dv;
+        if (nu < bU0 || nu > bU1 || nv < bV0 || nv > bV1) continue;
+        const si = (nv - bV0) * wU + (nu - bU0);
+        if (seen[si] === 1 || !dark(nu, nv)) continue;
+        seen[si] = 1; qU.push(nu); qV.push(nv);
+      }
+    }
+  }
+  const bw = hiU - loU + 1, bh = hiV - loV + 1;
+  if (bw < minBoxU || bh < minBoxV || bw > maxBoxU || bh > maxBoxV) return false;
+  const aspect = Math.max(bw / bh, bh / bw);
+  if (aspect > 1.65) return false;
+  // Verify hollow interior + dark pixels on all 4 edges (top, bottom, left, right)
+  let top = 0, bot = 0, left = 0, right = 0, midLight = 0, midTot = 0;
+  for (let uu = loU; uu <= hiU; uu += 1) {
+    if (dark(uu, loV) || dark(uu, loV + 1)) top += 1;
+    if (dark(uu, hiV) || dark(uu, hiV - 1)) bot += 1;
+  }
+  for (let vv = loV; vv <= hiV; vv += 1) {
+    if (dark(loU, vv) || dark(loU + 1, vv)) left += 1;
+    if (dark(hiU, vv) || dark(hiU - 1, vv)) right += 1;
+  }
+  const inU0 = loU + Math.max(2, Math.floor(bw * 0.28)), inU1 = hiU - Math.max(2, Math.floor(bw * 0.28));
+  const inV0 = loV + Math.max(2, Math.floor(bh * 0.28)), inV1 = hiV - Math.max(2, Math.floor(bh * 0.28));
+  for (let vv = inV0; vv <= inV1; vv += 1) {
+    for (let uu = inU0; uu <= inU1; uu += 1) { midTot += 1; if (!dark(uu, vv)) midLight += 1; }
+  }
+  return count > 0 && top >= bw * 0.65 && bot >= bw * 0.65 && left >= bh * 0.65 && right >= bh * 0.65 && midTot > 0 && midLight >= midTot * 0.5;
+}
+
 function hasSolidDarkSignStroke(data: Uint8Array, f: OrientedFrame): boolean {
   const ru = f.u1 - f.u0;
   const rv = f.v1 - f.v0;
@@ -140,7 +194,7 @@ function hasSolidDarkSignStroke(data: Uint8Array, f: OrientedFrame): boolean {
     for (let u = f.u0; u < f.u1; u += 1) {
       const hasL = (u > f.u0 && darkAt(u - 1, v) && !isLongV(u - 1, v)) || (u > f.u0 + 1 && darkAt(u - 2, v) && !isLongV(u - 2, v));
       const hasR = (u + 1 < f.u1 && darkAt(u + 1, v) && !isLongV(u + 1, v)) || (u + 2 < f.u1 && darkAt(u + 2, v) && !isLongV(u + 2, v));
-      if (darkAt(u, v) && !isLongU(u, v) && (!isLongV(u, v) || (hasL && hasR))) {
+      if (darkAt(u, v) && !isLongU(u, v) && (!isLongV(u, v) || (hasL && hasR)) && !isHollowCheckboxPixel(data, f, u, v, SIGN_CHECK_LUMA_THRESHOLD)) {
         total += 1;
         uHit[u - f.u0] = 1;
         grid[bv + (u - f.u0)] = 1;
@@ -337,7 +391,7 @@ export function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boo
       const isInk = uShaded[du] === 1
         ? val <= uLocalCut[du]! && !isShadedRuleV(v, uLocalCut[du]!)
         : val <= contrastCutoff && ctx.ruleFreeMask[idx] === 1;
-      if (isInk) bandGrid[bv + du] = 1;
+      if (isInk && !isHollowCheckboxPixel(data, f, u, v, Math.max(contrastCutoff, SIGN_CHECK_LUMA_THRESHOLD))) bandGrid[bv + du] = 1;
     }
   }
   for (let v = midV0; v < midV1; v += 1) {

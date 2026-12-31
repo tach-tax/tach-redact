@@ -1,6 +1,7 @@
 import { bboxFromToken, bboxUnion, groupTokensIntoLines } from './geometry.ts';
 import type { SurvivingToken } from './document.ts';
 import {
+  enclosingCellX,
   fragSize,
   isFragConsumed,
   resolveAccountingExpression,
@@ -25,7 +26,7 @@ import {
   type OutputPageTransform,
   type ReconcileDisplayedAmountsOptions,
 } from './amountReconciliation.ts';
-import type { BBox, PageData, PageToken } from './types.ts';
+import type { BBox, PageData, PageToken, RuleSegment } from './types.ts';
 
 export {
   buildSignZoneLumaContext,
@@ -167,7 +168,7 @@ export function extractPageAmountReads(
       const frag = frags[i]!;
       if (isFragConsumed(frag, consumed)) continue;
 
-      const resolved = resolveAccountingExpression(frags, i, consumed, page.ocrUsed);
+      const resolved = resolveAccountingExpression(frags, i, consumed, page.ocrUsed, page.ruleSegments);
       if (resolved === null) continue;
 
       for (const gf of resolved.glyphFrags) {
@@ -203,26 +204,33 @@ export function extractPageAmountReads(
           anyRightOverlapLeft = Math.min(anyRightOverlapLeft, vt.x - 1.5);
         }
       }
-      const maxZoneW = SIGN_GEOMETRY.leftRasterZoneWidth(tSize);
+      const cellX = enclosingCellX(frag.bbox, page.ruleSegments);
+      const ruleLeftFloor = cellX.left !== undefined ? cellX.left + 1.5 : 0;
+      const ruleRightCeil = cellX.right !== undefined ? cellX.right - 1.5 : page.width;
+      const maxZoneW = cellX.enclosed ? Math.max(SIGN_GEOMETRY.leftRasterZoneWidth(tSize), leftmost.bbox.x - ruleLeftFloor) : SIGN_GEOMETRY.leftRasterZoneWidth(tSize);
       const minX = wideDollarLeft
-        ? Math.max(0, leftNeighbor.bbox.x + leftNeighbor.bbox.w + 1.0, anyLeftOverlapRight)
-        : Math.max(0, leftmost.bbox.x - maxZoneW, anyLeftOverlapRight);
+        ? Math.max(ruleLeftFloor, leftNeighbor.bbox.x + leftNeighbor.bbox.w + 1.0, anyLeftOverlapRight)
+        : Math.max(ruleLeftFloor, leftmost.bbox.x - maxZoneW, anyLeftOverlapRight);
       const signZone: BBox = {
         x: minX,
         y: leftmost.bbox.y,
         w: Math.max(0, leftmost.bbox.x - minX),
         h: leftmost.bbox.h,
       };
+      const preDollarMinX = wideDollarLeft
+        ? Math.max(ruleLeftFloor, leftNeighbor.bbox.x - SIGN_GEOMETRY.leftAmbiguousMinusGap(tSize))
+        : 0;
+      const preDollarZone: BBox | undefined =
+        wideDollarLeft && leftNeighbor.bbox.x - preDollarMinX >= 3
+          ? { x: preDollarMinX, y: leftNeighbor.bbox.y, w: leftNeighbor.bbox.x - preDollarMinX, h: leftNeighbor.bbox.h }
+          : undefined;
       const innerDollarZone: BBox | undefined =
         leftmost !== frag && frag.bbox.x - (leftmost.bbox.x + leftmost.bbox.w) >= 3
           ? { x: leftmost.bbox.x + leftmost.bbox.w + 0.5, y: frag.bbox.y, w: Math.max(0, frag.bbox.x - (leftmost.bbox.x + leftmost.bbox.w) - 0.5), h: frag.bbox.h }
           : undefined;
       const trailX = rightmost.bbox.x + rightmost.bbox.w + 1.5;
-      const maxTrailRight = Math.min(
-        page.width,
-        trailX + SIGN_GEOMETRY.trailingRasterZoneWidth(tSize),
-        anyRightOverlapLeft,
-      );
+      const maxTrailW = cellX.enclosed ? Math.max(SIGN_GEOMETRY.trailingRasterZoneWidth(tSize), ruleRightCeil - trailX) : SIGN_GEOMETRY.trailingRasterZoneWidth(tSize);
+      const maxTrailRight = Math.min(page.width, ruleRightCeil, trailX + maxTrailW, anyRightOverlapLeft);
       const trailingSignZone: BBox | undefined =
         maxTrailRight - trailX >= 3 ? { x: trailX, y: rightmost.bbox.y, w: maxTrailRight - trailX, h: rightmost.bbox.h } : undefined;
 
@@ -248,7 +256,9 @@ export function extractPageAmountReads(
         resolved.signKind === 'none' && lumaCtx !== undefined
           ? hasUnexplainedSignInk(signZone, lumaCtx)
             ? signZone
-            : innerDollarZone !== undefined && hasUnexplainedSignInk(innerDollarZone, lumaCtx)
+            : preDollarZone !== undefined && hasUnexplainedSignInk(preDollarZone, lumaCtx)
+              ? preDollarZone
+              : innerDollarZone !== undefined && hasUnexplainedSignInk(innerDollarZone, lumaCtx)
               ? innerDollarZone
               : trailingSignZone !== undefined && hasUnexplainedSignInk(trailingSignZone, lumaCtx)
                 ? trailingSignZone
@@ -303,11 +313,13 @@ export function extractSurvivingAmountReads(
   width: number,
   height: number,
   ocrUsedOverride?: boolean,
+  ruleSegments?: readonly RuleSegment[],
 ): readonly SurvivingAmountEntry[] {
   const byId = new Map(tokens.map((t) => [t.id, t]));
   const pageData: PageData = {
     pageIndex, width, height, rawCharCount: 0, isImageOnly: false,
     ocrUsed: ocrUsedOverride ?? tokens.some((t) => t.source === 'ocr'),
+    ...(ruleSegments && ruleSegments.length > 0 ? { ruleSegments } : {}),
     tokens: tokens.map((t) => ({
       str: t.text, x: t.rect.x, y: t.rect.y, w: t.rect.w, h: t.rect.h,
       fontSize: Math.max(t.rect.h, 6), page: pageIndex, tokenIndex: t.id,

@@ -1,5 +1,5 @@
 import { extractSurvivingAmountReads } from './displayedAmount.ts';
-import { FORM_REFERENCE_CLAUSE_RE } from './formFooters.ts';
+import { FORM_REFERENCE_CLAUSE_RE, LEADING_FORM_REF_TARGET_RE, WRAPPED_REF_LEADIN_RE } from './formFooters.ts';
 import { splitRowSegments } from './manifestAnchors.ts';
 import { bboxUnion } from './geometry.ts';
 import type { AuditedLayoutPage } from './layout.ts';
@@ -66,13 +66,16 @@ const NON_CALENDAR_META_SPAN_RE = new RegExp(
 );
 
 const NON_CALENDAR_CTX_RE =
-  /©|\(c\)|\b(?:rev\s*[.:]?|revised|revision|omb\s+no\.?|cat\.?\s*no\.?|copyright|printed|effective|expires?|updated|version|dept\.?|department|box|line|control|code|account|acct|id|no\.?|#)\b/i;
+  /©|\(c\)|\b(?:rev\s*[.:]?|revised|revision|omb\s+no\.?|cat\.?\s*no\.?|copyright|printed|effective|expires?|updated|version|dept\.?|department|suite|ste\.?|batch|unit|bldg\.?|building|room|floor|ext\.?|store|loc\.?|ref\.?|box|line|control|code|account|acct|id|no\.?|#)\b/i;
+const HISTORICAL_OR_EXPLANATORY_YEAR_PREFIX_RE =
+  /\b(?:prior|previous|last|preceding|next|following|carryover|carryforward|carryback|from|submit|file|new|box\s+\d|line\s+\d|amount\s+is\s+for|refund\s+for|attributable\s+to|w-?4)\b/i;
 const STACKED_META_LABEL_RE =
-  /©|\(c\)|\b(?:copyright|omb\s+no\.?|cat\.?\s*no\.?|printed|effective|expires?|updated|version)\b/i;
+  /©|\(c\)|\b(?:copyright|omb\s+no\.?|cat\.?\s*no\.?|printed|effective|expires?|updated|version|dept\.?|department|suite|ste\.?|batch|unit|bldg\.?|building|room|floor|ext\.?|store|loc\.?|ref\.?|code|box|line|control|no\.?)\b/i;
 const CURRENCY_PREFIX_TOK_RE = /^(?:\$|usd|us\$|[-+]\$|\$-|\(\$)$/i;
 
 const EXPLICIT_CALENDAR_LABEL_RE = /\b(?:for\s+calendar\s+year|calendar\s+year|tax\s+year)\b/i;
-const FORM_TITLE_RE = /\b(?:form\s+)?(?:w\s*[-–]?\s*2|1099\s*[-–]?\s*[a-z]+)\b/i;
+const FORM_TITLE_RE = /\b(?:form\s+)?(?:w\s*[-–]?\s*2|1099\s*[-–]?\s*[a-z]+)\b|\bwage\s+and\s+tax\s+statement\b/i;
+const POSITIVE_CAL_PREFIX_RE = /^(?:(?:form\s+)?(?:w-?2[cg]?|1099(?:-[a-z]{1,4})?|1098(?:-[a-z])?|1095-[a-c]|1040(?:-[a-z]+)?)|wage|wages|and|tax|statement|interest|income|dividends|distributions|copy|[a-d12]|for|the|current|reporting|substitute|corrected|reissued|[-–—|:(),\s])*$/i;
 const YEAR_TOKEN_RE = /^(20\d{2})$/;
 const MONTH_WORD_RE = new RegExp(`^${MONTH_PAT}\\.?$`, 'i');
 
@@ -178,7 +181,27 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
   for (const entry of extractSurvivingAmountReads(page.tokens, page.pageIndex, page.width, page.height, ocrUsed)) {
     for (const t of entry.tokens) consumedTokenIds.add(t.id);
   }
-  for (const { line, tokens } of rows) {
+  for (let ri = 0; ri < rows.length; ri += 1) {
+    const { line, tokens } = rows[ri]!;
+    // Reserve wrapped cross-line references (`See instructions for` / `Form 1099-INT (2024)`, Astra P0-12)
+    if (ri > 0 && tokens.length > 0 && rows[ri - 1]!.tokens.length > 0) {
+      const prevRow = rows[ri - 1]!;
+      const curTop = Math.min(...tokens.map((t) => t.rect.y));
+      const prevBot = Math.max(...prevRow.tokens.map((t) => t.rect.y + t.rect.h));
+      const curH = Math.max(...tokens.map((t) => t.rect.h), 8);
+      if (curTop - prevBot <= Math.max(curH * 2.5, 24)) {
+        const prevSegs = splitRowSegments(prevRow.tokens);
+        for (const seg of splitRowSegments(tokens)) {
+          const segTxt = seg.map((t) => t.text).join(' ');
+          if (
+            LEADING_FORM_REF_TARGET_RE.test(segTxt) &&
+            prevSegs.some((ps) => Math.abs(ps[0]!.rect.x - seg[0]!.rect.x) <= 28 && WRAPPED_REF_LEADIN_RE.test(ps.map((t) => t.text).join(' ')))
+          ) {
+            for (const st of seg) consumedTokenIds.add(st.id);
+          }
+        }
+      }
+    }
     // Reserve ALL tokens inside cross-form reference clauses ("See Form W-2 (2024) for prior year details", Astra P0-14)
     const refRanges = buildCharRanges(line.text, tokens);
     for (const m of line.text.matchAll(FORM_REFERENCE_CLAUSE_RE)) {
@@ -210,13 +233,7 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
       const spanTokens = ranges.filter((r) => r.end > mStart && r.start < mEnd).map((r) => r.token);
       if (spanTokens.length === 0 || spanHasColumnGap(spanTokens, true)) continue;
       for (const t of spanTokens) consumedTokenIds.add(t.id);
-      out.push({
-        kind: 'revisionDate',
-        revision: mintRevisionDate(m[0].trim()),
-        page: page.pageIndex + 1,
-        tokenIds: spanTokens.map((t) => t.id),
-        bounds: lineBounds(spanTokens),
-      });
+      out.push({ kind: 'revisionDate', revision: mintRevisionDate(m[0].trim()), page: page.pageIndex + 1, tokenIds: spanTokens.map((t) => t.id), bounds: lineBounds(spanTokens), });
     }
 
     for (const m of line.text.matchAll(NON_CALENDAR_META_SPAN_RE)) {
@@ -295,13 +312,7 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
             if (YEAR_TOKEN_RE.test(clean) || /^(?:\d{1,2}[-/\u2010-\u2015\u2212\uFE58\uFE63\uFF0D])?(?:19|20)\d{2}$/.test(clean)) {
               const combined = hasSplitClose && nextCloseTok !== undefined ? [...headToks, nt, nextCloseTok] : [...headToks, nt];
               for (const t of combined) consumedTokenIds.add(t.id);
-              out.push({
-                kind: 'revisionDate',
-                revision: mintRevisionDate(`${openMatch[0].trim()} ${nt.text.trim()}${hasSplitClose ? ')' : ''}`),
-                page: page.pageIndex + 1,
-                tokenIds: combined.map((t) => t.id),
-                bounds: lineBounds(combined),
-              });
+              out.push({ kind: 'revisionDate', revision: mintRevisionDate(`${openMatch[0].trim()} ${nt.text.trim()}${hasSplitClose ? ')' : ''}`), page: page.pageIndex + 1, tokenIds: combined.map((t) => t.id), bounds: lineBounds(combined), });
               break revWrap;
             }
           }
@@ -311,7 +322,7 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
   }
 
   const FORM_SUBTITLE_WORD_RE =
-    /^(?:form|w-?2[cg]?|1099(?:-[a-z]{1,4})?|1098(?:-[a-z])?|1095-[a-c]|1040(?:-[a-z]+)?|wage|wages|and|tax|statement|interest|income|dividends|distributions|nonemployee|compensation|miscellaneous|information|mortgage|tuition|proceeds|from|broker|barter|consolidated|composite|copy|a|b|c|d|1|2|for|calendar|year|ended|ending|december|dec|31|returns?|federal|state|u\.?s\.?|individual|schedule|k-?1)$/i;
+    /^(?:form|w-?2[cg]?|1099(?:-[a-z]{1,4})?|1098(?:-[a-z])?|1095-[a-c]|1040(?:-[a-z]+)?|wage|wages|and|tax|statement|interest|income|dividends|distributions|nonemployee|compensation|miscellaneous|information|mortgage|tuition|proceeds|from|broker|barter|consolidated|composite|copy|a|b|c|d|1|2|for|the|calendar|year|ended|ending|december|dec|31|returns?|federal|state|u\.?s\.?|individual|schedule|k-?1)$/i;
 
   // Pass 2: Positive CalendarYear grammar — mint ONLY from explicit calendar-year labels OR tightly bound form-title positions!
   for (let ri = 0; ri < rows.length; ri += 1) {
@@ -319,8 +330,12 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
     if (tokens.length === 0) continue;
     const rowSegs = splitRowSegments(tokens);
 
-    // 2a. Explicit "For calendar year" / "Calendar year" / "Tax year" header (inline or standalone stacked cell directly below).
-    if (EXPLICIT_CALENDAR_LABEL_RE.test(line.text)) {
+    // 2a. Positive-proof "For calendar year" / "Calendar year" / "Tax year" header (checked per horizontal segment!).
+    const calSeg = rowSegs.find((sg) => EXPLICIT_CALENDAR_LABEL_RE.test(sg.map((st) => st.text).join(' ')));
+    const calSegText = calSeg ? calSeg.map((st) => st.text).join(' ') : '';
+    const calSegM = calSeg ? EXPLICIT_CALENDAR_LABEL_RE.exec(calSegText) : null;
+    const calPrefix = calSegM !== null ? calSegText.slice(0, calSegM.index) : '';
+    if (calSegM !== null && !HISTORICAL_OR_EXPLANATORY_YEAR_PREFIX_RE.test(calPrefix) && POSITIVE_CAL_PREFIX_RE.test(calPrefix)) {
       const labelToks = tokens.filter((t) => !consumedTokenIds.has(t.id) && /^(?:for|calendar|tax|year)$/i.test(t.text.replace(/[:.,()]/g, '')));
       const labelRect = labelToks.length > 0 ? lineBounds(labelToks) : line.bounds;
 
@@ -333,17 +348,17 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
         if (!YEAR_TOKEN_RE.test(clean)) continue;
         const seg = rowSegs.find((sg) => sg.some((st) => st.id === t.id)) ?? [t];
         const segIdx = seg.findIndex((st) => st.id === t.id);
+        const segTextBefore = seg.slice(0, segIdx).map((st) => st.text).join(' ');
+        if (HISTORICAL_OR_EXPLANATORY_YEAR_PREFIX_RE.test(segTextBefore)) continue;
+        const hasInterveningWord = tokens.some((mid) => !consumedTokenIds.has(mid.id) && mid.rect.x >= labelRect.x + labelRect.w - 1 && mid.rect.x + mid.rect.w <= t.rect.x + 1 && /[A-Za-z0-9]/.test(mid.text) && !/^(?:for|calendar|tax|year|is)$/i.test(mid.text.replace(/[:.,()]/g, '')));
+        if (hasInterveningWord) continue;
         const segUnconsumedAfter = seg.slice(segIdx + 1).filter((st) => !consumedTokenIds.has(st.id) && /[A-Za-z0-9]/.test(st.text));
-        if (segUnconsumedAfter.length > 0 && !segUnconsumedAfter.every((st) => FORM_SUBTITLE_WORD_RE.test(st.text.replace(/[():.,]/g, '')))) continue;
+        const afterTxt = segUnconsumedAfter.map((st) => st.text).join(' ');
+        const isFiscalClause = /^(?:or\s+fiscal\s+year|fiscal\s+year|or\s+other\s+tax\s+year)/i.test(afterTxt);
+        if (segUnconsumedAfter.length > 0 && !isFiscalClause && !segUnconsumedAfter.every((st) => FORM_SUBTITLE_WORD_RE.test(st.text.replace(/[():.,]/g, '')))) continue;
         if (t.rect.x >= labelRect.x - 4 && t.rect.x <= labelRect.x + labelRect.w + 80) {
           consumedTokenIds.add(t.id);
-          out.push({
-            kind: 'calendarYear',
-            year: mintCalendarYear(clean),
-            page: page.pageIndex + 1,
-            tokenIds: [t.id],
-            bounds: t.rect,
-          });
+          out.push({ kind: 'calendarYear', year: mintCalendarYear(clean), page: page.pageIndex + 1, tokenIds: [t.id], bounds: t.rect });
           foundInline = true;
         }
       }
@@ -393,51 +408,54 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
           const c = candidates[0]!;
           const clean = c.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
           consumedTokenIds.add(c.id);
-          out.push({
-            kind: 'calendarYear',
-            year: mintCalendarYear(clean),
-            page: page.pageIndex + 1,
-            tokenIds: [c.id],
-            bounds: c.rect,
-          });
+          out.push({ kind: 'calendarYear', year: mintCalendarYear(clean), page: page.pageIndex + 1, tokenIds: [c.id], bounds: c.rect });
         }
       }
     }
 
-    // 2b. Positive form-title year grammar (e.g. "Form W-2 2025", "2025 Form W-2", "Form 1099-INT (Rev. Jan 2024) 2025").
-    // Never scrapes unrelated street numbers ("2019 MARKET STREET"), "Suite 2034", "Dept ... 2034", or currency "USD ... 2024"!
+    // 2b. Positive form-title year grammar: checks ONLY the span between Form token and Year token.
+    const hasStackedMetaAbove = (t: SurvivingToken): boolean => {
+      if (ri <= 0) return false;
+      for (let pri = ri - 1; pri >= Math.max(0, ri - 2); pri -= 1) {
+        const pr = rows[pri]!;
+        if (pr.tokens.length === 0) continue;
+        const pBot = Math.max(...pr.tokens.map((x) => x.rect.y + x.rect.h));
+        const dy = t.rect.y - pBot;
+        if (dy < -4) continue;
+        if (dy > Math.max(t.rect.h * 2.8, 28)) break;
+        for (const pseg of splitRowSegments(pr.tokens)) {
+          const pL = pseg[0]!.rect.x, pR = pseg[pseg.length - 1]!.rect.x + pseg[pseg.length - 1]!.rect.w;
+          if (pL <= t.rect.x + t.rect.w + 12 && pR >= t.rect.x - 12 && STACKED_META_LABEL_RE.test(pseg.map((x) => x.text).join(' '))) return true;
+        }
+      }
+      return false;
+    };
+
     for (let si = 0; si < rowSegs.length; si += 1) {
       const seg = rowSegs[si]!;
       const unconsumedSeg = seg.filter((st) => !consumedTokenIds.has(st.id));
       if (unconsumedSeg.length === 0) continue;
       const segText = unconsumedSeg.map((st) => st.text).join(' ');
-      if (!FORM_TITLE_RE.test(segText)) continue;
+      if (!FORM_TITLE_RE.test(segText) || /^(?:prior|previous|last|preceding|corrects)\b/i.test(segText.trim())) continue;
+      const formIdx = unconsumedSeg.findIndex((st) => /^(?:w[-–]?2[cg]?|1099[-–]?[a-z]{1,4}|1098[-–]?[a-z]?|1095[-–]?[a-c]|1040(?:-[a-z]+)?)$/i.test(st.text.replace(/[():.,]/g, '')));
 
-      // 2b-i. Year tightly bound inside the form-title segment itself (all sibling unconsumed words are valid title/subtitle words).
-      for (const t of unconsumedSeg) {
+      for (let ui = 0; ui < unconsumedSeg.length; ui += 1) {
+        const t = unconsumedSeg[ui]!;
         const ti = tokens.indexOf(t);
         if (ti < 0 || hasUnmatchedCloseParen(tokens, ti)) continue;
         const clean = t.text.replace(/^[(\s]+|[)\s:.,]+$/g, '');
         if (!YEAR_TOKEN_RE.test(clean)) continue;
-        if (hasUnconsumedNonCalendarContext(tokens, ti, consumedTokenIds)) continue;
-        const otherWords = unconsumedSeg
-          .filter((st) => st.id !== t.id)
-          .map((st) => st.text.replace(/[():.,]/g, '').trim())
-          .filter((w) => w.length > 0 && !/^[–—-]+$/.test(w));
-        if (otherWords.length === 0 || !otherWords.every((w) => FORM_SUBTITLE_WORD_RE.test(w))) continue;
+        if (hasUnconsumedNonCalendarContext(tokens, ti, consumedTokenIds) || hasStackedMetaAbove(t)) continue;
+        const between = formIdx >= 0 ? unconsumedSeg.slice(Math.min(formIdx, ui) + 1, Math.max(formIdx, ui)) : unconsumedSeg.filter((st) => st.id !== t.id);
+        const betweenWords = between.map((st) => st.text.replace(/[():.,|]/g, '').trim()).filter((w) => w.length > 0 && !/^[–—|/-]+$/.test(w));
+        if (!betweenWords.every((w) => FORM_SUBTITLE_WORD_RE.test(w))) continue;
         consumedTokenIds.add(t.id);
-        out.push({
-          kind: 'calendarYear',
-          year: mintCalendarYear(clean),
-          page: page.pageIndex + 1,
-          tokenIds: [t.id],
-          bounds: t.rect,
-        });
+        out.push({ kind: 'calendarYear', year: mintCalendarYear(clean), page: page.pageIndex + 1, tokenIds: [t.id], bounds: t.rect });
       }
 
-      // 2b-ii. Standalone dedicated banner year in the immediately following segment (e.g. IRS W-2 bold "2025" beside "Form W-2").
       const nextSeg = rowSegs[si + 1];
-      if (nextSeg !== undefined) {
+      const segTailText = unconsumedSeg.slice(Math.max(0, unconsumedSeg.length - 2)).map((st) => st.text).join(' ');
+      if (nextSeg !== undefined && !NON_CALENDAR_CTX_RE.test(segTailText)) {
         const nextUnconsumed = nextSeg.filter((st) => !consumedTokenIds.has(st.id) && /[A-Za-z0-9]/.test(st.text));
         if (nextUnconsumed.length === 1) {
           const t = nextUnconsumed[0]!;
@@ -446,22 +464,10 @@ export function extractPageYearTokens(page: AuditedLayoutPage): readonly PageYea
           const segRight = seg[seg.length - 1]!.rect.x + seg[seg.length - 1]!.rect.w;
           const segH = Math.max(...seg.map((st) => st.rect.h), 8);
           const gap = t.rect.x - segRight;
-          const isDedicatedBanner = t.rect.h >= segH * 1.15 || (gap >= -2 && gap <= 120);
-          if (
-            ti >= 0 &&
-            YEAR_TOKEN_RE.test(clean) &&
-            isDedicatedBanner &&
-            !hasUnmatchedCloseParen(tokens, ti) &&
-            !hasUnconsumedNonCalendarContext(tokens, ti, consumedTokenIds)
-          ) {
+          const isDedicatedBanner = t.rect.h >= segH * 1.15 || (gap >= -2 && gap <= Math.max(segH * 2.4, 28));
+          if (ti >= 0 && YEAR_TOKEN_RE.test(clean) && isDedicatedBanner && !hasUnmatchedCloseParen(tokens, ti) && !hasUnconsumedNonCalendarContext(tokens, ti, consumedTokenIds) && !hasStackedMetaAbove(t)) {
             consumedTokenIds.add(t.id);
-            out.push({
-              kind: 'calendarYear',
-              year: mintCalendarYear(clean),
-              page: page.pageIndex + 1,
-              tokenIds: [t.id],
-              bounds: t.rect,
-            });
+            out.push({ kind: 'calendarYear', year: mintCalendarYear(clean), page: page.pageIndex + 1, tokenIds: [t.id], bounds: t.rect });
           }
         }
       }

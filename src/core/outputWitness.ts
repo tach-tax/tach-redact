@@ -374,7 +374,7 @@ export async function auditOutputPixels(
     let verifyLuma: LumaImage | undefined;
     for (const w of recognized.runs) {
       const angleDeg = w.angleDeg ?? -validOrientation(recognized.orientation);
-      const runText = /^[9S58]$/.test(w.text.trim()) && w.confidence < 85 && ((verifyLuma ??= verifySurface.readLuma?.()) !== undefined && isDollarGlyphInPixels(verifyLuma, w.x0, w.y0, w.x1, w.y1)) ? '$' : w.text;
+      const runText = /^(?:[0-9S$]|6[49]|5[49]|8[49])$/.test(w.text.trim()) && (w.x1 - w.x0) <= (w.y1 - w.y0) * 1.18 && ((verifyLuma ??= verifySurface.readLuma?.()) !== undefined && isDollarGlyphInPixels(verifyLuma, w.x0, w.y0, w.x1, w.y1)) ? '$' : w.text;
       const token = ocrWordToToken({ ...w, text: runText, angleDeg }, bp.pageIndex, tokens.length, scaleToPtX, scaleToPtY);
       if (!token) continue;
       if (pageBars && !/[0-9:@/-]/.test(token.str) && maskCoverage(token, pageBars) >= 1 - 1e-9) continue;

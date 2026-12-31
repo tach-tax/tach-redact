@@ -132,7 +132,15 @@ export function toUprightSurvivingPage(page: SurvivingPage): SurvivingPage {
     const up = rotateBBoxToUpright(asRasterBBox(t.rect), page.width, page.height, rot);
     return { ...t, rect: { x: up.x, y: up.y, w: up.w, h: up.h } };
   });
-  return { ...page, width, height, tokens };
+  const ruleSegments = page.ruleSegments?.map((r) => {
+    const rb = r.orientation === 'h' ? { x: r.start, y: r.pos, w: r.end - r.start, h: 1 } : { x: r.pos, y: r.start, w: 1, h: r.end - r.start };
+    const up = rotateBBoxToUpright(asRasterBBox(rb), page.width, page.height, rot);
+    const orient: 'h' | 'v' = swapped ? (r.orientation === 'h' ? 'v' : 'h') : r.orientation;
+    return orient === 'h'
+      ? { orientation: 'h' as const, pos: up.y + up.h * 0.5, start: up.x, end: up.x + up.w }
+      : { orientation: 'v' as const, pos: up.x + up.w * 0.5, start: up.y, end: up.y + up.h };
+  });
+  return { ...page, width, height, tokens, ...(ruleSegments ? { ruleSegments } : {}) };
 }
 
 export function formatAuditedText(doc: AuditedDocument): string {

@@ -1,6 +1,6 @@
 import type { FormType } from './forms.ts';
 import { splitLineIntoSegments, type TextLine } from './geometry.ts';
-import type { PageToken } from './types.ts';
+import type { PageToken, RuleSegment } from './types.ts';
 
 /**
  * Unified form signature, segment-level reference filtering, footer classification,
@@ -37,32 +37,40 @@ export const FORM_SIGNATURES: readonly FormSignature[] = [
   { label: 'BROKERAGE_STATEMENT', re: /\b(?:consolidated|composite)\s+(?:tax\s+)?statement\b|\bbrokerage\s+statement\b/i, explicitCodeRe: /\bbrokerage\s+statement\b/i },
 ];
 
+const REF_FORM_CODE =
+  '(?:form(?:\\(s\\))?\\s+(?:1040(?:-[a-z]+)?|w-?2[cg]?|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|8949|5498(?:-sa)?|1042-s|w-?4|w-?9)|schedule\\s+[a-z0-9-]+(?:\\s*\\(\\s*form\\s+1040(?:-[a-z]+)?\\s*\\))?)';
 const REF_FORM_TARGET =
-  '(?:form(?:\\(s\\))?\\s+(?:1040(?:-[a-z]+)?|w-?2[cg]?|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|8949|5498(?:-sa)?|1042-s|w-?4|w-?9)|schedule\\s+[a-z0-9-]+)(?:\\s*\\(?(?:19|20)\\d{2}\\)?)?(?:\\s*,?\\s*line\\s+[0-9a-z-]+)?';
+  `${REF_FORM_CODE}(?:\\s+(?:or|and)\\s+${REF_FORM_CODE})?(?:\\s*\\(?(?:19|20)\\d{2}\\)?)?(?:\\s*,?\\s*line\\s+[0-9a-z-]+)?`;
 
 /** Matches ONLY the cross-form instruction/reference clause span (NEVER dropping adjacent real titles on the same segment). */
 export const FORM_REFERENCE_CLAUSE_RE = new RegExp(
   `(?:\\(\\s*)?\\b(?:` +
-  `attach(?:\\s+(?:copy\\s+[a-z0-9](?:\\s+of)?|${REF_FORM_TARGET}|this\\s+copy|your\\s+copy|all))?\\s+(?:(?:copy\\s+[a-z0-9]|${REF_FORM_TARGET})\\s+)?to\\s+(?:your\\s+)?(?:(?:federal|state|local|income)\\s+)*(?:tax\\s+return|return|${REF_FORM_TARGET})` +
+  `attach(?:\\s+[a-z0-9'’-]+){0,6}\\s+to\\s+(?:your\\s+)?(?:(?:federal|state|local|income)\\s+)*(?:tax\\s+return|return|${REF_FORM_TARGET})` +
   `|attach\\s+(?:copy\\s+[a-z0-9](?:\\s+of\\s+${REF_FORM_TARGET})?|${REF_FORM_TARGET})` +
   `|retain\\s+copy\\s+[a-z0-9](?:\\s+of\\s+${REF_FORM_TARGET})?` +
   `|form\\(s\\)\\s*w-?2` +
   `|total\\s+amount\\s+from\\s+${REF_FORM_TARGET}` +
   `|(?:see\\s+(?:the\\s+)?)?instructions\\s+for\\s+${REF_FORM_TARGET}` +
-  `|see\\s+${REF_FORM_TARGET}(?:\\s+for\\s+[^.;]+)?` +
-  `|(?:(?:also\\s+)?report(?:ed)?|enter|include)(?:\\s+(?:this|these|the|that|your|amount|amounts|total|totals|income|wages|dividends|interest|figure|figures|copy)){0,4}\\s+on\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
-  `|(?:transfer|carry|refer)(?:\\s+(?:this|these|the|that|your|amount|amounts|total|totals)){0,3}\\s+to\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
-  `|file(?:\\s+(?:this|these|the|that|your|copy)){0,3}\\s+with\\s+(?:your\\s+)?(?:(?:federal|state)\\s+)?${REF_FORM_TARGET}` +
+  `|see\\s+(?:your\\s+)?${REF_FORM_TARGET}(?:\\s+for\\s+[^.;]+)?` +
+  `|(?:(?:also\\s+)?report(?:ed)?|enter|include)(?:\\s+[a-z0-9,'’"-]+){0,10}\\s+(?:on|with|of|to)\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
+  `|(?:transfer|carry|refer)(?:\\s+[a-z0-9,'’"-]+){0,6}\\s+to\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
+  `|(?:for\\s+use|send)\\s+with\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
+  `|use(?:\\s+[a-z0-9,'’"-]+){0,6}\\s+(?:on|with)\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
+  `|(?:you\\s+must\\s+|must\\s+|please\\s+)?file(?:\\s+(?:this|your|a)\\s+(?:copy|return|form))?(?:\\s+with(?:\\s+your)?)?\\s+${REF_FORM_TARGET}` +
+  `|use\\s+${REF_FORM_TARGET}` +
+  `|${REF_FORM_TARGET}\\s*,?\\s*(?:line|box)\\s+[0-9a-z-]+` +
+  `|\\(\\s*${REF_FORM_CODE}\\s*\\)\\s*,?\\s*schedule\\s+[a-z0-9-]+` +
+  `|(?:line|box)\\s+[0-9a-z-]+\\s+of\\s+${REF_FORM_TARGET}` +
   `)(?:\\s*\\))?`,
   'gi',
 );
 
+export const WRAPPED_REF_LEADIN_RE =
+  /\b(?:instructions\s+for|see\s+(?:the\s+)?(?:instructions\s+for)?|attach(?:\s+\w+){0,4}\s+to|report(?:ed)?(?:\s+\w+){0,4}\s+on|enter(?:\s+\w+){0,4}\s+on|include(?:\s+\w+){0,4}\s+with|file(?:\s+\w+){0,4}\s+with|line\s+[0-9a-z-]+\s+of|total\s+amount\s+from|copy\s+[a-z0-9]\s+of)\s*$/i;
+export const LEADING_FORM_REF_TARGET_RE =
+  /^\s*\(?\s*(?:form(?:\(s\))?\s+(?:1040(?:-[a-z]+)?|w-?2[cg]?|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|8949|5498(?:-sa)?|1042-s|w-?4|w-?9)|schedule\s+[a-z0-9-]+)/i;
+
 export const FORM_REFERENCE_SEG_RE = new RegExp(FORM_REFERENCE_CLAUSE_RE.source, 'i');
-
-const WRAPPED_REF_LEADIN_RE =
-  /\b(?:see\s+(?:the\s+)?instructions\s+for|see|instructions\s+for|(?:also\s+)?report(?:ed)?(?:\s+\w+){0,3}\s+on|attach(?:\s+(?:copy\s+[a-z0-9](?:\s+of)?|this\s+copy))?(?:\s+to(?:\s+your)?)?|enter(?:\s+\w+){0,3}\s+on|include(?:\s+\w+){0,3}\s+on|transfer(?:\s+\w+){0,3}\s+to|carry(?:\s+\w+){0,3}\s+to|file(?:\s+\w+){0,3}\s+with(?:\s+your)?|refer\s+to)\s*$/i;
-
-const LEADING_FORM_REF_TARGET_RE = /^\s*(?:form\s+(?:1040|w-?2|1099-[a-z]+|1098(?:-[te])?|1095-[a-c]|8949)|schedule\s+[a-z0-9-]+)\b/i;
 
 export const EXPLICIT_CONTINUATION_RE =
   /\b(?:form\s+[a-z0-9-]+\s*\(?\s*continued\s*\)?|continuation\s+(?:sheet|page|statement)|detail\s+for\s+(?:dividends|interest|proceeds)|supplemental\s+information)\b/i;
@@ -70,7 +78,7 @@ export const EXPLICIT_CONTINUATION_RE =
 export const FULL_FORM_START_HEADER_RE =
   /\b(?:wage\s+and\s+tax\s+statement|(?:a\s+)?employee(?:['’]s|s)?\s+(?:social\s+security(?:\s+(?:number|no\.?))?|ssn)|(?:e\s+)?employee(?:['’]s|s)?\s+(?:first\s+)?name|1\s+wages,\s*tips|recipient(?:['’]s|s)?\s+(?:tin|ssn|name)|borrower(?:['’]s|s)?\s+(?:tin|ssn|name)|proceeds\s+from\s+broker|dividends\s+and\s+distributions|interest\s+income|u\.?s\.?\s+individual\s+income\s+tax\s+return)\b/i;
 
-export const FOOTER_BOILERPLATE_RE =
+const FOOTER_BOILERPLATE_RE =
   /^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|copy\s+[a-z0-9]\b|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|cat\.?\s*no\.?|omb\s+no\.?|www\.irs\.gov\/form[a-z0-9-]*|for\s+(?:privacy\s+act|more\s+information|additional\s+information)|paperwork\s+reduction|keep\s+(?:this\s+copy\s+)?for\s+your\s+records|do\s+not\s+(?:file|cut)|see\s+instructions|important\s+tax\s+return\s+document|notice\s+to\s+(?:employee|recipient))/i;
 
 export const EXPLICIT_FORM_FOOTER_RE =
@@ -220,6 +228,7 @@ export function hasIndependentColumnBodyEvidence(
 export interface PanelTitleSpan {
   readonly x: number;
   readonly xEnd: number;
+  readonly y?: number;
 }
 
 export interface VerticalBandSpec {
@@ -231,24 +240,50 @@ export interface VerticalBandSpec {
  * Computes horizontal panel split x-coordinates between side-by-side form titles using
  * 1D band content-gutter occupancy (so centered titles never cross-attribute boxes).
  */
+const PANEL_IDENTITY_START_RE =
+  /\b(?:recipient['’]?s?\s+(?:tin|ssn|name|identification)|employee['’]?s?\s+(?:social\s+security|ssn|name)|payer['’]?s?\s+(?:name|tin|federal)|employer['’]?s?\s+(?:name|id|ein)|borrower['’]?s?\s+(?:tin|name)|lender['’]?s?\s+(?:name|tin))\b|^\s*(?:ssn|tin|itin|social\s+security(?:\s+number)?)\s*:/i;
+
 export function computeHorizontalPanelSplits(
   hits: readonly PanelTitleSpan[],
   bandTokens: readonly PageToken[],
   pageWidth: number,
+  rules?: readonly RuleSegment[],
 ): readonly number[] {
+  if (hits.length <= 1) return [];
   const splits: number[] = [];
-  if (hits.length < 2) return splits;
-  const localTokens = bandTokens.filter((t) => t.w > 0 && t.w < pageWidth * 0.65);
+  const contentMinX = bandTokens.length > 0 ? Math.min(...bandTokens.map((t) => t.x)) : 0;
+  const contentMaxX = bandTokens.length > 0 ? Math.max(...bandTokens.map((t) => t.x + t.w)) : pageWidth;
+  const bandMinY = bandTokens.length > 0 ? Math.min(...bandTokens.map((t) => t.y)) : 0;
+  const bandMaxY = bandTokens.length > 0 ? Math.max(...bandTokens.map((t) => t.y + t.h)) : 0;
+  const bandH = Math.max(1, bandMaxY - bandMinY);
 
   for (let ci = 0; ci + 1 < hits.length; ci += 1) {
     const left = hits[ci]!;
     const right = hits[ci + 1]!;
-    const titleMid = (left.x + right.x) * 0.5;
-    const prevBound = ci === 0 ? 0 : splits[ci - 1]!;
-    const leftContentToks = localTokens.filter((t) => t.x >= prevBound - 2 && t.x + t.w * 0.5 < titleMid);
-    const leftBandMinX = leftContentToks.length > 0 ? Math.min(left.x, ...leftContentToks.map((t) => t.x)) : left.x;
-    const titleIndent = Math.max(0, left.x - leftBandMinX);
-    const expectedRightStart = Math.max(left.xEnd, right.x - titleIndent);
+    const titleMid = (left.xEnd + right.x) * 0.5;
+    const panelMid = contentMinX + ((ci + 1) / hits.length) * (contentMaxX - contentMinX);
+    const localTokens = bandTokens.filter((t) => (left.y === undefined || Math.abs(t.y - left.y) > 10) && (right.y === undefined || Math.abs(t.y - right.y) > 10));
+
+    // 1. Drawn tall vertical panel divider rule strictly between panels (fixes Astra P0-05, Opus P0-4)
+    if (rules && rules.length > 0) {
+      const ruleLo = Math.max(contentMinX + 20, left.x + 12);
+      const ruleHi = Math.min(contentMaxX - 20, right.xEnd - 12);
+      const tallVerts = rules.filter(
+        (r) =>
+          r.orientation === 'v' &&
+          r.pos > ruleLo &&
+          r.pos < ruleHi &&
+          r.end >= bandMinY &&
+          r.start <= bandMaxY &&
+          Math.min(r.end, bandMaxY) - Math.max(r.start, bandMinY) >= Math.max(36, bandH * 0.3) &&
+          !localTokens.some((t) => t.x + 2 < r.pos && t.x + t.w - 2 > r.pos),
+      );
+      if (tallVerts.length > 0) {
+        tallVerts.sort((a, b) => Math.abs(a.pos - panelMid) - Math.abs(b.pos - panelMid));
+        splits.push(tallVerts[0]!.pos);
+        continue;
+      }
+    }
 
     const sMin = Math.max(0, Math.floor(Math.min(left.xEnd, right.x)));
     const sMax = Math.min(Math.ceil(pageWidth), Math.ceil(Math.max(left.xEnd, right.x)));
@@ -287,15 +322,13 @@ export function computeHorizontalPanelSplits(
       continue;
     }
 
+    // Score zero/min-occupancy gutters by proximity to balanced content midpoint (not arbitrary title indents!)
     let best = candidates[0]!;
     let bestScore = Infinity;
     for (const g of candidates) {
       const gMid = (g.g0 + g.g1) * 0.5;
       const gWidth = g.g1 - g.g0;
-      const score =
-        (titleIndent >= 10 ? Math.abs(g.g1 - expectedRightStart) : Math.abs(g.g1 - right.x) * 0.5) +
-        0.35 * Math.abs(gMid - titleMid) -
-        Math.min(gWidth, 80) * 0.25;
+      const score = Math.abs(gMid - panelMid) + 0.2 * Math.abs(gMid - titleMid) - Math.min(gWidth, 80) * 0.2;
       if (score < bestScore) {
         bestScore = score;
         best = g;
@@ -307,56 +340,114 @@ export function computeHorizontalPanelSplits(
 }
 
 /**
- * Computes per-transition vertical bounds for stacked multi-form bands so a mid/top-titled
- * form NEVER borrows rows across y from a neighboring form (handles top+top, bottom+bottom,
- * bottom+top, top+bottom, and mid-titled mixed pages).
+ * Computes per-transition vertical bounds for stacked multi-form bands using:
+ * 1. Drawn wide horizontal divider rules;
+ * 2. Bottom-titled Form A ending immediately after its title;
+ * 3. Form B identity-header start boundary when Form B is bottom/mid-titled;
+ * 4. Largest inter-block gap including directly below cur.yMin.
  */
 export function computeVerticalBandBounds(
   bands: readonly VerticalBandSpec[],
   lines: readonly TextLine[],
   pageHeight: number,
+  pageWidth = 612,
+  rules?: readonly RuleSegment[],
 ): readonly { readonly yMin: number; readonly yMax: number }[] {
   if (bands.length === 0) return [];
   if (bands.length === 1) return [{ yMin: 0, yMax: pageHeight }];
 
   const isAffirmativeLine = (l: TextLine): boolean =>
     splitLineIntoSegments(l).some((seg) => isAffirmativeFormBodySegment(seg.map((t) => t.str).join(' ')));
+  const isIdentityLine = (l: TextLine): boolean => PANEL_IDENTITY_START_RE.test(l.text);
 
-  const hasBodyBelow = (bi: number): boolean => {
-    const startY = bands[bi]!.yMin + 14;
-    const endY = bi + 1 < bands.length ? bands[bi + 1]!.yMin - 6 : pageHeight;
-    return lines.some((l) => l.y > startY && l.y < endY && isAffirmativeLine(l));
-  };
+  const hasBodyInRange = (yLo: number, yHi: number): boolean =>
+    lines.some((l) => l.y > yLo && l.y < yHi && isAffirmativeLine(l));
 
   const splitYs: number[] = [];
   for (let bi = 0; bi + 1 < bands.length; bi += 1) {
     const cur = bands[bi]!;
     const next = bands[bi + 1]!;
+    const bandTop = bi === 0 ? 0 : splitYs[bi - 1]!;
+    const nextEnd = bi + 2 < bands.length ? bands[bi + 2]!.yMin - 6 : pageHeight;
+
+    // 1. Drawn wide horizontal divider rule strictly between Form bi and Form bi+1 (fixes Astra P0-06, P1-08, Opus P0-3)
+    if (rules && rules.length > 0) {
+      const wideHoriz = rules.filter(
+        (r) =>
+          r.orientation === 'h' &&
+          r.pos > cur.yMin + 8 &&
+          r.pos < next.yMin - 4 &&
+          r.end - r.start >= pageWidth * 0.45,
+      );
+      if (wideHoriz.length > 0) {
+        // Prefer the divider closest to the inter-form boundary (first divider after bottom-titled cur, else closest to midpoint)
+        const curHasAbove = hasBodyInRange(bandTop, cur.yMin - 6);
+        wideHoriz.sort((a, b) =>
+          curHasAbove
+            ? a.pos - b.pos
+            : Math.abs(a.pos - (cur.yMin + next.yMin) * 0.5) - Math.abs(b.pos - (cur.yMin + next.yMin) * 0.5),
+        );
+        splitYs.push(wideHoriz[0]!.pos);
+        continue;
+      }
+    }
+
     if (next.bodyStartY !== undefined) {
-      splitYs.push(Math.max(0, next.bodyStartY - 6));
+      splitYs.push(Math.max(cur.yMin + 12, next.bodyStartY - 6));
       continue;
     }
-    if (hasBodyBelow(bi + 1)) {
+
+    const curHasBodyAbove = hasBodyInRange(bandTop, cur.yMin - 6);
+    const nextHasBodyBelow = hasBodyInRange(next.yMin + 14, nextEnd);
+    const betweenLines = lines
+      .filter((l) => l.y > cur.yMin + 12 && l.y < next.yMin - 6 && isAffirmativeLine(l))
+      .sort((a, b) => a.y - b.y);
+
+    // 2. Bottom-titled Form bi (body sits ABOVE cur.yMin): Form bi ENDS right after cur.yMin!
+    if (curHasBodyAbove) {
+      const firstBelow = betweenLines[0];
+      const splitY = firstBelow !== undefined ? Math.min(firstBelow.y - 4, (cur.yMin + 14 + firstBelow.y) * 0.5) : Math.min(pageHeight, cur.yMin + 14);
+      splitYs.push(Math.max(cur.yMin + 12, splitY));
+      continue;
+    }
+
+    // 3. Top-titled Form bi -> Top-titled/Mid-titled Form bi+1: check if Form bi+1 starts with an identity block above next.yMin!
+    const idLinesBetween = betweenLines.filter((l) => isIdentityLine(l));
+    // Group identity lines into contiguous blocks (separated by >= 55pt -> 2nd identity block belongs to Form bi+1!)
+    const idBlocks: TextLine[][] = [];
+    for (const il of idLinesBetween) {
+      const prevBlock = idBlocks[idBlocks.length - 1];
+      if (prevBlock && il.y - prevBlock[prevBlock.length - 1]!.y <= 55) prevBlock.push(il);
+      else idBlocks.push([il]);
+    }
+    if (idBlocks.length >= 2) {
+      const secondStart = idBlocks[idBlocks.length - 1]![0]!;
+      const prevContent = betweenLines.filter((l) => l.y + l.h < secondStart.y).pop();
+      splitYs.push(prevContent !== undefined ? (prevContent.y + prevContent.h + secondStart.y) * 0.5 : secondStart.y - 6);
+      continue;
+    }
+
+    if (nextHasBodyBelow) {
       splitYs.push(Math.max(cur.yMin + 14, next.yMin - 8));
       continue;
     }
-    if (!hasBodyBelow(bi)) {
+
+    if (betweenLines.length === 0) {
       splitYs.push(Math.min(pageHeight, cur.yMin + 14));
       continue;
     }
-    const between = lines
-      .filter((l) => l.y > cur.yMin + 14 && l.y < next.yMin - 6 && isAffirmativeLine(l))
-      .sort((a, b) => a.y - b.y);
-    let bestSplit = Math.min(pageHeight, cur.yMin + 14);
-    let bestGap = 20;
-    for (let k = 0; k + 1 < between.length; k += 1) {
-      const gap = between[k + 1]!.y - (between[k]!.y + between[k]!.h);
+
+    // 4. Top-titled Form bi over bottom-titled Form bi+1 without 2nd identity block: pick largest gap (including right after cur.yMin)
+    let bestSplit = (cur.yMin + 14 + betweenLines[0]!.y) * 0.5;
+    let bestGap = betweenLines[0]!.y - (cur.yMin + 14);
+    for (let k = 0; k + 1 < betweenLines.length; k += 1) {
+      const gap = betweenLines[k + 1]!.y - (betweenLines[k]!.y + betweenLines[k]!.h);
       if (gap > bestGap) {
         bestGap = gap;
-        bestSplit = (between[k]!.y + between[k]!.h + between[k + 1]!.y) * 0.5;
+        bestSplit = (betweenLines[k]!.y + betweenLines[k]!.h + betweenLines[k + 1]!.y) * 0.5;
       }
     }
-    splitYs.push(bestSplit);
+    splitYs.push(Math.max(cur.yMin + 12, bestSplit));
   }
 
   return bands.map((_, bi) => {

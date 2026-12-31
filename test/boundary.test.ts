@@ -89,11 +89,24 @@ function analyzeModuleAst(filePath: string, sourceOverride?: string): ModuleAstI
   const identifierRefs: string[] = [];
   const memberCalls: string[] = [];
 
+  const TS_VALUE_WRAPPER_TYPES = new Set(['TSAsExpression', 'TSSatisfiesExpression', 'TSNonNullExpression', 'TSTypeAssertion', 'TSInstantiationExpression']);
   const isTypePosition = (parent: AstNode | null, key: string): boolean => {
     if (parent === null) return false;
+    if (parent.type && TS_VALUE_WRAPPER_TYPES.has(parent.type)) return key !== 'expression';
     if (parent.type?.startsWith('TS')) return true;
     if (key === 'typeAnnotation' || key === 'returnType' || key === 'typeParameters' || key === 'typeArguments') return true;
     return false;
+  };
+  const staticKeyName = (n: AstNode | undefined, computed: boolean): string | null => {
+    if (!n) return null;
+    if (!computed && n.type === 'Identifier' && typeof n.name === 'string') return n.name;
+    if (n.type === 'Literal' && typeof n.value === 'string') return n.value;
+    if (n.type === 'TemplateLiteral') {
+      const exprs = n.expressions as readonly unknown[] | undefined;
+      const quasis = n.quasis as readonly { readonly value?: { readonly cooked?: string; readonly raw?: string } }[] | undefined;
+      if ((!exprs || exprs.length === 0) && quasis && quasis.length === 1) return quasis[0]?.value?.cooked ?? quasis[0]?.value?.raw ?? null;
+    }
+    return null;
   };
 
   walkAst(parsed.program, null, '', (node, parent, key) => {
@@ -146,15 +159,22 @@ function analyzeModuleAst(filePath: string, sourceOverride?: string): ModuleAstI
       return;
     }
 
-    if (node.type === 'MemberExpression' && node.computed !== true) {
-      const prop = node.property as { readonly type?: string; readonly name?: unknown } | undefined;
-      const obj = node.object as { readonly type?: string; readonly name?: unknown } | undefined;
-      if (prop?.type === 'Identifier' && typeof prop.name === 'string') {
-        propertyAccesses.push(prop.name);
+    if (node.type === 'MemberExpression') {
+      const propName = staticKeyName(node.property as AstNode | undefined, node.computed === true);
+      let obj = node.object as AstNode | undefined;
+      while (obj && (obj.type === 'ParenthesizedExpression' || (obj.type && TS_VALUE_WRAPPER_TYPES.has(obj.type)))) obj = obj.expression as AstNode | undefined;
+      if (propName !== null) {
+        propertyAccesses.push(propName);
         if (obj?.type === 'Identifier' && typeof obj.name === 'string') {
-          memberCalls.push(`${obj.name}.${prop.name}`);
+          memberCalls.push(`${obj.name}.${propName}`);
         }
       }
+      return;
+    }
+
+    if (node.type === 'Property' && parent?.type === 'ObjectPattern') {
+      const keyName = staticKeyName(node.key as AstNode | undefined, node.computed === true);
+      if (keyName !== null) propertyAccesses.push(keyName);
       return;
     }
 
@@ -189,6 +209,17 @@ function isForbiddenSpecifier(spec: string, forbiddenPkgs: ReadonlySet<string>):
 }
 
 describe('@tach-tax/redact v0.4.1 architectural hard boundaries (real TypeScript AST-enforced)', () => {
+  it('AST network extractor catches computed property access, destructuring, and TSAsExpression casts (Opus P1-9)', () => {
+    const computedFetch = analyzeModuleAst('synthetic.ts', "globalThis['fetch']('https://x');");
+    expect(computedFetch.propertyAccesses).toContain('fetch');
+    const tplFetch = analyzeModuleAst('synthetic.ts', "globalThis[`fetch`]('https://x');");
+    expect(tplFetch.propertyAccesses).toContain('fetch');
+    const destructFetch = analyzeModuleAst('synthetic.ts', 'const { fetch: f } = globalThis; f(u);');
+    expect(destructFetch.propertyAccesses).toContain('fetch');
+    const castWs = analyzeModuleAst('synthetic.ts', 'new (WebSocket as typeof globalThis.WebSocket)(u);');
+    expect(castWs.identifierRefs).toContain('WebSocket');
+  });
+
   it('AST extractor catches minified/whitespace-free runtime imports while ignoring type-only imports (Astra P1-05)', () => {
     const sample = [
       `import {} from'./patterns.ts';`,

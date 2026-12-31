@@ -216,7 +216,7 @@ function containsRedactedValue(haystackLower: string, rawLower: string): boolean
 }
 
 function foldDiacritics(s: string): string {
-  return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  return s.replace(/[øØ]/g, 'o').replace(/[æÆ]/g, 'ae').replace(/[œŒ]/g, 'oe').replace(/[ßẞ]/g, 'ss').replace(/[ðÐđĐ]/g, 'd').replace(/[þÞ]/g, 'th').replace(/[łŁ]/g, 'l').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 }
 /** Splits a burned NAME span on whitespace, hyphens, and apostrophes into diacritic-folded parts >= 2 letters (kills F2/F7/Opus P0-5). */
 export function splitBurnedNameParts(rawValue: string): readonly string[] {

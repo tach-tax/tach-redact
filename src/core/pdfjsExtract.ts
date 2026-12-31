@@ -498,6 +498,7 @@ export async function extractPagesWithPdfjs(
         hasOpaqueAnnotations: annotExtracted.hasOpaqueAnnotations,
         hasVectorOutlinedText: vectorInfo.hasVectorOutlinedText,
         hasUnparseableOps: vectorInfo.hasUnparseableOps,
+        ...(vectorInfo.ruleSegments.length > 0 ? { ruleSegments: vectorInfo.ruleSegments } : {}),
         ...(hasImageDecodeError ? { hasImageDecodeError: true } : {}),
         ...(hasXfa ? { hasXfa: true } : {}),
         ...(hasDocumentInspectError ? { hasDocumentInspectError: true } : {}),

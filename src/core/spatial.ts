@@ -191,8 +191,10 @@ function isValidSingleWordName(text: string, isRecipientAnchored: boolean): bool
   return true;
 }
 
+const ISSUER_ROLE_NAME_EXCL_RE =
+  /\b(?:employer|payer|filer|lender|issuer|broker|company|corporation|bank|firm|plan|fund|institution|trust|estate|partnership|form|state|city|file|user|domain|host|account|street|property)(?:['’]s|s)?\s+name\b/i;
 const STANDALONE_PERSON_ROLE_SEG_RE =
-  /^(?:(?:box\s+)?[a-z0-9]{1,2}[.:]?\s+)?(?:employee|recipient|taxpayer|borrower|participant|payee|student|partner|shareholder|beneficiary|spouse|dependent|patient|subscriber|member|customer|client|contractor|worker|preparer|co-?borrower|co-?applicant)(?:['’]s|s)?(?:\s+name)?(?:\s*[:#])?$/i;
+  /^(?:(?:box\s+)?[a-z0-9]{1,2}[.:]?\s+)?(?:(?:employee|recipient|taxpayer|borrower|participant|payee|student|partner|shareholder|beneficiary|spouse|dependent|patient|subscriber|member|customer|client|contractor|worker|preparer|co-?borrower|co-?applicant|debtor|winner|policyholder|transferor|donor|insured)(?:['’]s|s)?(?:\s+name)?|(?:full\s+|legal\s+|first\s+|last\s+)?name|[A-Za-z][A-Za-z-]{2,20}(?:['’]s)\s+name)(?:\s*[:#])?$/i;
 
 const STANDALONE_PERSON_ROLE_RULE: AnchorRule = {
   id: 'standalone_person_role',
@@ -214,8 +216,9 @@ function findSameRowRightSegment(anchor: LineSegment, allSegments: readonly Line
     if (dx < bestDx) { bestDx = dx; best = seg; }
   }
   if (best === undefined) return undefined;
-  if (matchAnchorRule(best.text) !== null || STANDALONE_PERSON_ROLE_SEG_RE.test(best.text.trim())) return undefined;
-  const hasOwnHeaderAbove = allSegments.some(
+  if (matchAnchorRule(best.text) !== null || ((t: string) => !ISSUER_ROLE_NAME_EXCL_RE.test(t) && STANDALONE_PERSON_ROLE_SEG_RE.test(t))(best.text.trim())) return undefined;
+  // Only let an above header claim best when it is an explicit financial box or issuer header AND best is numeric/money (Opus P0-12)!
+  const hasCompetingFinancialHeaderAbove = /[\d$]/.test(best.text) && allSegments.some(
     (h) =>
       h !== anchor &&
       h !== best &&
@@ -224,9 +227,9 @@ function findSameRowRightSegment(anchor: LineSegment, allSegments: readonly Line
       best!.y - (h.y + h.h) <= 28 &&
       h.x <= best!.x + 16 &&
       h.xEnd >= best!.x - 16 &&
-      !/^\[REDACTED/i.test(h.text),
+      /^(?:box\s+)?\d{1,2}[a-g]?\s+[A-Za-z]|\b(?:employer|payer|lender|filer)(?:['’]s|s)?\s+(?:name|tin|ein)\b/i.test(h.text),
   );
-  return hasOwnHeaderAbove ? undefined : best;
+  return hasCompetingFinancialHeaderAbove ? undefined : best;
 }
 
 function extractInlineAfterColon(seg: LineSegment): readonly PageToken[] {
@@ -1331,7 +1334,7 @@ export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
     if (isNumericOrTabularSegment(seg)) continue;
     const matches = matchAllAnchorRulesInSegment(seg, page.ocrUsed);
     if (matches.length === 0) {
-      if (STANDALONE_PERSON_ROLE_SEG_RE.test(seg.text.trim())) {
+      if (((t: string) => !ISSUER_ROLE_NAME_EXCL_RE.test(t) && STANDALONE_PERSON_ROLE_SEG_RE.test(t))(seg.text.trim())) {
         resolveAnchorValue(STANDALONE_PERSON_ROLE_RULE, seg, segments, page.ocrUsed, out, counter, []);
       }
       continue;

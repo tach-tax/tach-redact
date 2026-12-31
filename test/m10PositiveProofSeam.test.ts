@@ -385,5 +385,91 @@ describe('M10 v0.4.1 positive-proof seam redesign (Opus R2 + Astra R2)', () => {
     expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: 'Dept', x: 340, y: 42 }, { text: '2034', x: 451, y: 42 }])])).toBeUndefined();
     expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: '1 Wages', x: 210, y: 42 }, { text: 'USD', x: 300, y: 42 }, { text: '2024', x: 400, y: 42 }])])).toBeUndefined();
     expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: 'See Form W-2 (2024) for prior year details', x: 40, y: 300 }])])).toBeUndefined();
+
+    // Round-1 regressions: intervening Dept in calendar year, explanatory prose years, bare distant year, and valid titles
+    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: 'For calendar year', x: 140, y: 42 }, { text: 'Dept', x: 235, y: 42 }, { text: '2034', x: 283, y: 42 }])])).toBeUndefined();
+    for (const prose of ['Excess contributions for tax year 2024', 'Refund received for tax year: 2024', 'Estimated tax for tax year 2026', 'Prior year Form W-2 2024']) {
+      expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: prose, x: 40, y: 300 }])]), prose).toBeUndefined();
+    }
+    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: '2034', x: 150, y: 42 }])])).toBeUndefined();
+    for (const title of ['Form W-2 | 2025', '2025 Wage and Tax Statement', 'Form W-2 for the year 2025']) {
+      expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: title, x: 40, y: 42 }])]), title).toBe('2025');
+    }
+
+    // Round-1 Seam 3: single-field headers never hijack blank manifest boxes; comparative prior-year columns excluded
+    for (const hdr of ['Account value', 'Market value', 'State tax withheld', 'YTD deductions']) {
+      const pg = makeLayoutPage([
+        { text: 'Form 1099-DIV 2025', x: 40, y: 42 },
+        { text: hdr, x: 350, y: 164 },
+        { text: '$9,999.99', x: 350, y: 180 },
+        { text: '1a Total ordinary dividends', x: 40, y: 180 },
+        { text: '1b Qualified dividends', x: 40, y: 198 },
+      ]);
+      expect(extractFormBoxReads(pg).boxReads.find((r) => r.box === '1a')?.kind, hdr).toBe('blank');
+    }
+    const compPg = makeLayoutPage([
+      { text: 'Form 1099-DIV 2025', x: 40, y: 42 },
+      { text: '2025', x: 240, y: 164 },
+      { text: '2024', x: 360, y: 164 },
+      { text: '1a Total ordinary dividends', x: 40, y: 180 },
+      { text: '$1,250.00', x: 360, y: 180 },
+    ]);
+    expect(extractFormBoxReads(compPg).boxReads.find((r) => r.box === '1a')?.kind).toBe('blank');
+
+    // Round-1 Seam 3: sentence-case deduction rows (Savings bank, Union dues & fees co, Home state, Tax free commuter) never fill blank Box 2
+    for (const rowCap of ['Savings bank', 'Union dues & fees co', 'Home state', 'Tax free commuter', 'Child care center', 'Uniform supply']) {
+      const pg = makeLayoutPage([
+        { text: 'Form W-2 2025', x: 40, y: 42 },
+        { text: '2 Federal income tax withheld', x: 300, y: 180 },
+        { text: rowCap, x: 40, y: 205 },
+        { text: '$4,200.00', x: 300, y: 205 },
+      ]);
+      const b2 = extractFormBoxReads(pg).boxReads.find((r) => r.box === '2');
+      expect(b2?.kind, rowCap).toBe('unresolved');
+    }
+  });
+
+  it('Round-1 hardening: positive-proof bare numbers, Latin folding, hollow checkbox exclusion, and rule-scoped signs', async () => {
+    const { extractPageAmountReads } = await import('../src/core/displayedAmount.ts');
+    const { classifyPageTokens } = await import('../src/core/tokenClass.ts');
+    const { scanOutputPageIndependently } = await import('../src/core/witnessChecks.ts');
+    const { splitBurnedNameParts } = await import('../src/core/ledger.ts');
+
+    // Non-decomposing Latin folding (Opus P0-13)
+    expect(splitBurnedNameParts('LARS SØRENSEN')).toContain('sorensen');
+    expect(splitBurnedNameParts('HANS STRAUß')).toContain('strauss');
+    expect(splitBurnedNameParts('LENE KJÆR')).toContain('kjaer');
+
+    // Positive-proof bare numbers without financial context fail closed (Opus a1)
+    for (const [a, b] of [['Policy', '48,213'], ['Employee:', '482193.01'], ['Member', '8421.9034'], ['License', '48,213']] as const) {
+      const pg = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+        tokens: [
+          { str: a, x: 40, y: 100, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+          { str: b, x: 88, y: 100, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+        ],
+      };
+      expect(classifyPageTokens(pg, { redactEin: false })[1]?.tokenClass, `${a} ${b}`).toBe('ambiguous');
+      expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount, `${a} ${b} witness`).toBeGreaterThanOrEqual(1);
+    }
+
+    // Leading/trailing accounting cues & cell-rule isolation (Opus d1 & Astra P0-02..04)
+    for (const cue of [['CR', '$1,250.00'], ['(loss)', '$1,250.00'], ['$1,250.00', '(-)'], ['$1,250.00', '(net', 'loss)'], ['$1,250.00', '[CR]']] as const) {
+      const pg = {
+        pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+        tokens: cue.map((str, i) => ({ str, x: 40 + i * 52, y: 100, w: 44, h: 10, fontSize: 10, page: 0, tokenIndex: i })),
+      };
+      expect(extractPageAmountReads(pg)[0]?.kind, cue.join(' ')).toBe('unresolvedSign');
+    }
+    const walledCredit = {
+      pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
+      ruleSegments: [{ orientation: 'v' as const, pos: 130, start: 80, end: 140 }],
+      tokens: [
+        { str: '$1,250.00', x: 40, y: 100, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 0 },
+        { str: 'CR', x: 145, y: 100, w: 16, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
+      ],
+    };
+    const wc = extractPageAmountReads(walledCredit)[0];
+    expect(wc?.kind === 'amount' ? wc.amount.cents : null).toBe(125000);
   });
 });

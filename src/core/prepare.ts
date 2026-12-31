@@ -93,6 +93,7 @@ function detectPreparedFormRegions(page: AuditedLayoutPage): readonly PageFormRe
     rawCharCount: 0,
     isImageOnly: false,
     ocrUsed: page.ocrUsed === true,
+    ...(page.ruleSegments && page.ruleSegments.length > 0 ? { ruleSegments: page.ruleSegments } : {}),
     tokens: page.tokens.map((t) => ({
       str: t.text,
       x: t.rect.x,
@@ -157,7 +158,7 @@ export function extractFormBoxReads(page: AuditedLayoutPage): {
   readonly boxReads: readonly BoxRead[];
 } {
   const boxReads: BoxRead[] = [];
-  const formTypes = extractPage(page, '', [], boxReads, []);
+  const formTypes = extractPage(page, '', [], boxReads, [], resolveDocumentCalendarYear([page]));
   return { formType: formTypes.length === 1 ? formTypes[0] : undefined, formTypes, boxReads };
 }
 
@@ -167,6 +168,7 @@ function extractPage(
   fields: PreparedField[],
   boxReads: BoxRead[],
   figures: FigureLine[],
+  docTaxYear?: string,
 ): readonly PreparedFormType[] {
   const regions = detectPreparedFormRegions(page);
   const byId = new Map(page.tokens.map((t) => [t.id, t]));
@@ -177,7 +179,7 @@ function extractPage(
 
   if (regions.length === 0) {
     for (const row of allRows) {
-      const reads = extractSurvivingAmountReads(row, page.pageIndex, page.width, page.height, ocrUsed);
+      const reads = extractSurvivingAmountReads(row, page.pageIndex, page.width, page.height, ocrUsed, page.ruleSegments);
       const toks = reads.flatMap((r) => r.tokens);
       if (toks.length > 0) figures.push({ ...evidence(page, toks), text: toks.map((t) => t.text).join(' ') });
     }
@@ -191,6 +193,7 @@ function extractPage(
     page.width,
     page.height,
     ocrUsed,
+    page.ruleSegments,
   );
   const pageForms = new Set<PreparedFormType>();
   for (const region of regions) {
@@ -219,6 +222,8 @@ function extractPage(
       bounds,
       ocrUsed,
       pageCanonicalReads,
+      docTaxYear,
+      page.ruleSegments,
     );
 
     const targetSpecs = manifest.boxes.filter((b) => b.extract);
@@ -322,13 +327,23 @@ class Prepared {
     const forms = new Set<PreparedFormType>();
     const yearTokens: PageYearToken[] = [];
 
+    const resolvedYear = resolveDocumentCalendarYear(layout.pages);
+    if (resolvedYear !== undefined) this.taxYear = resolvedYear;
+
     for (const page of layout.pages) {
-      for (const form of extractPage(page, sourceLabel, fields, boxReads, figures)) forms.add(form);
+      for (const form of extractPage(page, sourceLabel, fields, boxReads, figures, resolvedYear)) forms.add(form);
       for (const yt of extractPageYearTokens(page)) yearTokens.push(yt);
     }
 
-    const resolvedYear = resolveDocumentCalendarYear(layout.pages);
-    if (resolvedYear !== undefined) this.taxYear = resolvedYear;
+    const repeatedFormKey = new Set<string>();
+    const seenInst = new Map<string, Set<number>>();
+    for (const f of fields) {
+      const k = `${f.page}:${f.formType}`;
+      let s = seenInst.get(k);
+      if (!s) { s = new Set(); seenInst.set(k, s); }
+      s.add(f.formInstance);
+      if (s.size > 1) repeatedFormKey.add(k);
+    }
 
     this.formTypes = Object.freeze([...forms]);
     this.fields = Object.freeze(fields.map((f) => Object.freeze(f)));
@@ -337,7 +352,10 @@ class Prepared {
     this.yearTokens = Object.freeze(yearTokens.map((y) => Object.freeze(y)));
     this.#summary = [
       [sourceLabel, this.taxYear, ...forms].filter(Boolean).join(' '),
-      ...fields.map((f) => `p. ${f.page} ${f.formType} Box ${f.box} ${f.label}  ${f.value}`),
+      ...fields.map((f) => {
+        const instTag = repeatedFormKey.has(`${f.page}:${f.formType}`) ? ` #${f.formInstance + 1}` : '';
+        return `p. ${f.page} ${f.formType}${instTag} Box ${f.box} ${f.label}  ${f.value}`;
+      }),
       ...figures.map((f) => `p. ${f.page}  ${f.text}`),
     ].join('\n');
     Object.freeze(this);

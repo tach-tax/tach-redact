@@ -195,6 +195,13 @@ export interface PageCoverage {
   readonly unreadHandwritingRegions?: number;
 }
 
+export interface RuleSegment {
+  readonly orientation: 'h' | 'v';
+  readonly pos: number;
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface PageData {
   readonly pageIndex: number;
   readonly width: number;
@@ -222,6 +229,7 @@ export interface PageData {
   readonly coverage?: PageCoverage;
   readonly explainedWidgetTokens?: readonly PageToken[];
   readonly amountReads?: readonly AmountRead[];
+  readonly ruleSegments?: readonly RuleSegment[];
 }
 
 export interface ProtectedSpan {

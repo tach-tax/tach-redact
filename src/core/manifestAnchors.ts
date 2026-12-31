@@ -37,8 +37,7 @@ const NON_CELL_BANNER_RE =
   /^(?:form\s+(?:w-?2|1099|1098|1040)|copy\s+[a-z0-9]|department\s+of\s+the\s+treasury|internal\s+revenue\s+service|omb\s+no|cat\.?\s*no|for\s+(?:calendar|tax)\s+year|\[?redacted)/i;
 const WRAPPED_CONTINUATION_RE =
   /^(?:withheld|withholding|compensation|comp\.?|distributions?|dividends?|interest|tax|wages|tips|paid|income|penalty|gain|code|other|and|or|of|for|from|\(see\b)/i;
-export const GENERIC_VALUE_COL_HEADER_RE =
-  /^(?:amount(?:\s*\(\s*(?:\$|usd)\s*\))?|dollars?|value|usd|box\s+amount|reported\s+amount)$/i;
+export const GENERIC_VALUE_COL_HEADER_RE = /^(?:(?:your\s+|dollar\s+|(?:19|20)\d{2}\s+)?amounts?(?:\s+(?:reported(?:\s+to\s+(?:the\s+)?irs)?|\(?usd\)?|\(\$\)))?|total\s+reported(?:\s+to\s+(?:the\s+)?irs)?|(?:us\s+)?dollars?|usd|us\$|values?(?:\s*\(\$\))?|figures?|reported(?:\s+to\s+(?:the\s+)?irs)?|(?:current|tax)\s+year)$/i;
 
 /** True iff `text` is a pure monetary amount, partial paren amount, or sign/currency token (NOT a glued `Label:$amt`). */
 export function isMoneyOrSignToken(text: string, ocrUsed = false): boolean {
@@ -113,6 +112,7 @@ export function discoverManifestAnchors(
   rows: readonly (readonly SurvivingToken[])[],
   manifestSpecs: readonly FormBoxSpec[],
   ocrUsed = false,
+  canonicalTokenIds: ReadonlySet<number> = new Set(),
 ): ManifestAnchor[] {
   const byBox = new Map(manifestSpecs.map((s) => [s.box.toLowerCase(), s]));
   const anchors: ManifestAnchor[] = [];
@@ -125,6 +125,7 @@ export function discoverManifestAnchors(
       // Pass A: Match manifest box codes in this segment.
       for (let start = 0; start < seg.length; start += 1) {
         const tok = seg[start]!;
+        if (covered.has(tok.id) || canonicalTokenIds.has(tok.id)) continue;
         const prevWord = seg[start - 1]?.text.trim() ?? '';
         const explicit = /^box$/i.test(prevWord);
         if (!explicit && NON_BOX_PREFIX_RE.test(prevWord)) continue;
@@ -198,19 +199,27 @@ export function discoverManifestAnchors(
         }
       }
 
-      // Pass C: Uncovered leading alphabetic caption (reattaches wrapped extractable tails OR closes cell below!).
-      let capEnd = 0;
+      // Pass C: Uncovered leading alphabetic caption (handles leading bullet/dash `- Union dues`, skips canonical amount/sign tokens).
+      const capStart =
+        seg.length >= 2 &&
+        /^[-•*–—·]$/.test(seg[0]!.text.trim()) &&
+        !canonicalTokenIds.has(seg[0]!.id) &&
+        /^[A-Za-z]/.test(seg[1]!.text.trim())
+          ? 1
+          : 0;
+      let capEnd = capStart;
       while (
         capEnd < seg.length &&
         !covered.has(seg[capEnd]!.id) &&
+        !canonicalTokenIds.has(seg[capEnd]!.id) &&
         !isMoneyOrSignToken(seg[capEnd]!.text, ocrUsed) &&
         !isMalformedMoneyCandidate(seg[capEnd]!.text) &&
         splitLabeledMoneyToken(seg[capEnd]!.text, ocrUsed) === null
       ) {
         capEnd += 1;
       }
-      if (capEnd > 0) {
-        const capToks = seg.slice(0, capEnd);
+      if (capEnd > capStart) {
+        const capToks = seg.slice(capStart, capEnd);
         const capText = capToks.map((t) => t.text).join(' ').trim();
         const hasMoneyAfter =
           capEnd < seg.length &&
