@@ -23,7 +23,6 @@ export interface OutputDocumentInspection {
 
 export async function inspectOutputDocument(
   outputPdfBytes: Uint8Array,
-  redactEin: boolean,
   pdfAdapter: PdfExtractorAdapter,
   expectedPageCount?: number,
 ): Promise<OutputDocumentInspection> {
@@ -64,7 +63,7 @@ export async function inspectOutputDocument(
   }
 
   for (const page of outPages) {
-    const scan = scanOutputPageIndependently(page, { redactEin, includeInvisibleText: true });
+    const scan = scanOutputPageIndependently(page, { includeInvisibleText: true });
     for (const f of scan.findings) {
       residualPatternCount += 1;
       issues.push(

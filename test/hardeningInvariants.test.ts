@@ -273,7 +273,7 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
     const aFont = await acctDoc.embedFont(StandardFonts.Helvetica);
     ap.drawText('Account Number: 8421-9034-7712', { x: 40, y: 700, size: 11, font: aFont });
     const acctBytes = new Uint8Array(await acctDoc.save({ useObjectStreams: false }));
-    const acctInspect = await inspectOutputDocument(acctBytes, false, pdf);
+    const acctInspect = await inspectOutputDocument(acctBytes, pdf);
     const audit = reconcileOutputAudit(acctInspect, [], [], {
       visualBarsVerified: true,
       barStraddleClean: true,
@@ -295,7 +295,6 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
     const pxVerify = await auditOutputPixels(
       [{ pageIndex: 0, surface: rendered.surface, pageWidth: rendered.pageWidth, pageHeight: rendered.pageHeight, scaleX: rendered.scale, scaleY: rendered.scale, dpi: 200 }],
       mockAcctOcr,
-      { redactEin: false },
     );
     expect(pxVerify.findings.some((f) => f.category === 'ACCOUNT_NUMBER')).toBe(true);
   });
@@ -356,7 +355,7 @@ describe('Coordinate-space safety, audit closure, detection-only AcroForm /V, an
     expect(outText).not.toContain('ALEXANDER');
     expect(outText).not.toContain('EVERGREEN');
     expect(outText).toContain('$185,400.00');
-    expect(outText).toContain('12-3456789');
+    expect(outText).not.toContain('12-3456789');
 
     // Second-pass re-burn clears block when re-burned output verifies clean on a 3-up W-2
     const reburnDoc = await PDFDocument.load(threeUpBytes);

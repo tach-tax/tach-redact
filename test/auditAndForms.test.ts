@@ -102,7 +102,7 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
       'Masked: ***-**-4321',
       'Contact: 415-555-0192',
     ]);
-    const spans = detectPatternSpans(page, { redactEin: false });
+    const spans = detectPatternSpans(page);
     const vals = spans.map((s) => `${s.category}:${s.value}`);
     expect(vals).toContain('SSN:900001234');
     expect(vals).toContain('SSN:900.00.5678');
@@ -126,7 +126,7 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
       'Box 15 State: CA',
     ]);
     const protectedSpans = detectProtectedSpans(page);
-    const spatialSpans = detectSpatialSpans(page, { redactEin: false });
+    const spatialSpans = detectSpatialSpans(page);
     const { accepted } = enforceZeroCorruption(spatialSpans, protectedSpans, new Map([[0, page.tokens]]));
 
     expect(accepted.some((s) => s.category === 'NAME' && s.value === 'MARIA DE LA CRUZ')).toBe(true);
@@ -245,8 +245,8 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
         { str: "cHK-407-0101", x: 42, y: 310, w: 68, h: 10, fontSize: 10, page: 0, tokenIndex: 10 },
       ],
     };
-    const spa = detectSpatialSpans(page, { redactEin: false });
-    const pat = detectPatternSpans(page, { redactEin: false });
+    const spa = detectSpatialSpans(page);
+    const pat = detectPatternSpans(page);
     expect(spa.some((s) => s.category === 'SSN' && s.value === '00-08-8008')).toBe(true);
     expect(spa.some((s) => s.category === 'NAME' && s.value === 'JordanBlake')).toBe(true);
     expect(pat.some((s) => s.category === 'ACCOUNT_NUMBER' && s.value === 'cHK-407-0101')).toBe(true);
@@ -399,7 +399,7 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
 
     const canvas = await NodeCanvasAdapter.create();
     const pdfAdapter = new NodePdfJsAdapter();
-    const res = await redactPdf(pdfBytes, { pdf: pdfAdapter, canvas }, { enableNer: false, ocrMode: "never", redactEin: false });
+    const res = await redactPdf(pdfBytes, { pdf: pdfAdapter, canvas }, { enableNer: false, ocrMode: "never" });
 
     expect(res.report.countsByCategory.SSN).toBe(0);
     // AcroForm /V is detection-only (never echoed into rebuilt text);
@@ -456,7 +456,7 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     const mergedPage = outcome.pages[0]!;
     expect(mergedPage.tokens.some((t) => t.str === "900-00-1234")).toBe(true);
     expect(mergedPage.tokens.some((t) => t.str.includes("\uE001"))).toBe(false);
-    const pats = detectPatternSpans(mergedPage, { redactEin: false });
+    const pats = detectPatternSpans(mergedPage);
     expect(pats.some((p) => p.category === "SSN" && p.value === "900-00-1234")).toBe(true);
   });
 
@@ -580,7 +580,7 @@ describe('P0/P1 security hardening (AcroForm, patterns, state/trust guards, fail
     expect(protectedSpans.some((p) => p.kind === 'W2_CODE' && p.tokenIndices.includes(20))).toBe(false);
     expect(protectedSpans.some((p) => p.kind === 'W2_CODE' && p.tokenIndices.includes(24))).toBe(true);
 
-    const spatial = detectSpatialSpans(page, { redactEin: false });
+    const spatial = detectSpatialSpans(page);
     expect(spatial.some((s) => s.category === 'SSN' && s.value === 'XXX-XX-1234')).toBe(true);
     const { accepted } = enforceZeroCorruption(spatial, protectedSpans, new Map([[0, tokens]]));
     // "1234 S MAPLE ST" must stay ONE intact STREET_ADDRESS span (not split around S)

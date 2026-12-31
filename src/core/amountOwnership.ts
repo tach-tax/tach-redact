@@ -28,11 +28,10 @@ export interface ResolvedExpression {
 }
 
 const DETACHED_CLOSE_PAREN_RE = /^\)$/;
-const LEADING_ACCT_WORD_RE = /^(?:[([<]\s*[-−]\s*[)\]>]|(?:[([<]\s*)?(?:c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)(?:\s*[)\]>])?\.?)$/i;
-const GLUED_DOLLAR_ACCT_RE = /^\$\s*(?:[([<]\s*(?:[-−]|c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?)[)\]>]|(?:c\s*\.?\s*r\.?|d\s*\.?\s*r\.?))$/i;
-const CAPTION_PRECEDER_RE = /\b(?:tax|income|child|foreign|earned|education|adoption|energy|premium|savers|dependent|business|capital|ordinary|passive|rental|farming|schedule|state|local|federal|gain|gains|profit|profits|or|and)$/i;
-const TRAILING_PAREN_CUE_RE = /^[([<]\s*(?:[-−]|c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)\.?\s*[)\]>]\.?$/i;
-const TRAILING_ABBR_CUE_RE = /^(?:c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?)$/i;
+const LEADING_ACCT_WORD_RE = /^(?:[([<]\s*[-−]\s*[)\]>]|(?:[([<]\s*)?(?:c\s*\.?\s*r\s*\.?|d\s*\.?\s*r\s*\.?|d\s*\.?\s*b\s*\.?|crd\s*\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)(?:\s*[)\]>])?\s*\.?)$/i;
+const GLUED_DOLLAR_ACCT_RE = /^\$\s*(?:[([<]\s*(?:[-−]|c\s*\.?\s*r\s*\.?|d\s*\.?\s*r\s*\.?|d\s*\.?\s*b\s*\.?|crd\s*\.?)[)\]>]|(?:c\s*\.?\s*r\s*\.?|d\s*\.?\s*r\s*\.?))$/i;
+const TRAILING_PAREN_CUE_RE = /^[([<]\s*(?:[-−]|c\s*\.?\s*r\s*\.?|d\s*\.?\s*r\s*\.?|d\s*\.?\s*b\s*\.?|crd\s*\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)\s*\.?\s*[)\]>]\s*\.?$/i;
+const TRAILING_ABBR_CUE_RE = /^(?:c\s*\.?\s*r\s*\.?|d\s*\.?\s*r\s*\.?|d\s*\.?\s*b\s*\.?|crd\s*\.?)$/i;
 const TRAILING_WORD_CUE_RE = /^(?:(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)\.?$/i;
 
 export interface CellXBounds {
@@ -377,7 +376,7 @@ export function resolveAccountingExpression(
       const isShortSym = TRAILING_PAREN_CUE_RE.test(joined) || TRAILING_ABBR_CUE_RE.test(joined);
       const prevF = sIdx > 0 ? frags[sIdx - 1] : undefined;
       const tightPrev = prevF !== undefined && slice[0]!.bbox.x - (prevF.bbox.x + prevF.bbox.w) <= Math.max(tSize * 2.0, 20);
-      if (tightPrev && /^(?:credit|refund|\(?loss\)?)$/i.test(joined) && CAPTION_PRECEDER_RE.test(prevF!.text.trim())) continue;
+      if (tightPrev && /^(?:credit|refund|\(?loss\)?)$/i.test(joined) && /[A-Za-z]$/.test(prevF!.text.trim())) continue;
       if (gapToLead >= -2 && gapToLead <= (isShortSym ? maxShortLeadGap : maxWordLeadGap)) {
         glyphFrags.unshift(...slice);
         ambiguousSignMark = true;

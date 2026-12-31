@@ -220,7 +220,6 @@ const HARNESS_HTML = `<!doctype html>
         type: 'redact',
         jobId,
         pdfBytes: pdfBuf,
-        ...(opts.redactEin !== undefined ? { redactEin: opts.redactEin } : {}),
         enableNer: opts.enableNer ?? false,
         ocrMode: opts.ocrMode ?? 'auto',
         verifyOutputPixels: opts.verifyOutputPixels ?? true,

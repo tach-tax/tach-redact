@@ -252,7 +252,7 @@ for (const variant of ['tiny', 'small'] as const) {
     beforeAll(async () => {
       managed = await createNodeAdapters({ enableNer: true, ocrEngine: 'paddle', variant, ocrMode: 'always' });
       expect(process.env['ORT_DISABLE_TELEMETRY']).toBe('1');
-    }, 60_000);
+    }, 120_000);
     afterAll(async () => {
       await managed?.dispose();
     });

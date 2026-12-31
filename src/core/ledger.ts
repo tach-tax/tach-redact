@@ -52,7 +52,6 @@ function freezeTokenSnapshot(tok: PageToken): PageToken {
 }
 export function freezePreservationObligations(
   pages: readonly PageData[],
-  options: { readonly redactEin: boolean },
 ): FrozenPreservationObligations {
   const classifiedEntries: [number, readonly ClassifiedToken[]][] = [];
   const frozenValueKeysList: string[] = [];
@@ -60,7 +59,7 @@ export function freezePreservationObligations(
   const valueTokens: PageToken[] = [];
   const amountReads: AmountRead[] = [];
   for (const page of pages) {
-    const classified = Object.freeze(classifyPageTokens(page, options).map((c) => Object.freeze({ ...c })));
+    const classified = Object.freeze(classifyPageTokens(page).map((c) => Object.freeze({ ...c })));
     classifiedEntries.push([page.pageIndex, classified]);
     const byIdx = new Map<number, PageToken>();
     for (const tok of page.tokens) byIdx.set(tok.tokenIndex, tok);

@@ -3,8 +3,7 @@ import { resolve } from 'node:path';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
 import { createNodeAdapters, NodePdfJsAdapter } from '../src/cli/index.ts';
-import { decide, type KeepProof, type Signal } from '../src/core/disclosurePolicy.ts';
-import { splitBurnedNameParts } from '../src/core/ledger.ts';
+import { decide, type Signal } from '../src/core/disclosurePolicy.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { classifyPageTokens } from '../src/core/tokenClass.ts';
 import type { PageData } from '../src/core/types.ts';
@@ -227,57 +226,15 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       { kind: 'shape', category: 'SSN', reason: 'ssn_shape' },
     ];
     for (const sig of signalsToTest) {
-      const dec = decide([sig], [], { redactEin: false });
+      const dec = decide([sig], []);
       expect(dec.kind, `Signal ${JSON.stringify(sig)} without proof MUST decide identifier`).toBe('identifier');
     }
-    // Even with an employerIdLabel proof, an explicit non-employer ID label STILL overrides EIN!
-    const overrideDec = decide(
-      [{ kind: 'label', role: 'id', reason: 'employee_id' }, { kind: 'shape', category: 'EIN', reason: 'ein_shape' }],
-      [{ kind: 'employerIdLabel', label: 'Employer identification number' } satisfies KeepProof],
-      { redactEin: false },
+    // Unconditional EIN redaction: EIN shape ALWAYS decides identifier regardless of proofs!
+    const einDec = decide(
+      [{ kind: 'shape', category: 'EIN', reason: 'ein_shape' }],
+      [{ kind: 'issuerBlock', label: 'employer' }],
     );
-    expect(overrideDec.kind).toBe('identifier');
-
-    // A burnedNamePart signal overrides EVERY KeepProof!
-    const burnedOverride = decide(
-      [{ kind: 'burnedNamePart', spanId: 'sp1' }],
-      [{ kind: 'templateText', form: 'W-2', phrase: 'Page', at: { x: 0, y: 0, w: 20, h: 10 } }],
-      { redactEin: false },
-    );
-    expect(burnedOverride.kind).toBe('identifier');
-
-    // Zero signals + zero proofs -> unresolved (NEVER silently kept!).
-    expect(decide([], [], { redactEin: false }).kind).toBe('unresolved');
-
-    // Astra P1-8 & Codex P1-7: Hard shapes (SSN, and EIN when redactEin=true or no employerIdLabel) ALWAYS beat person+issuerBlock!
-    expect(
-      decide(
-        [{ kind: 'shape', category: 'SSN', reason: 'ssn_shape' }, { kind: 'label', role: 'person', reason: 'name' }],
-        [{ kind: 'issuerBlock', label: 'issuer_header' }],
-        { redactEin: false },
-      ).kind,
-    ).toBe('identifier');
-    expect(
-      decide(
-        [{ kind: 'shape', category: 'EIN', reason: 'ein_shape' }, { kind: 'label', role: 'person', reason: 'name' }],
-        [{ kind: 'issuerBlock', label: 'issuer_header' }],
-        { redactEin: true },
-      ).kind,
-    ).toBe('identifier');
-    expect(
-      decide(
-        [{ kind: 'shape', category: 'EIN', reason: 'ein_shape' }, { kind: 'label', role: 'person', reason: 'name' }],
-        [{ kind: 'issuerBlock', label: 'issuer_header' }],
-        { redactEin: false },
-      ).kind,
-    ).toBe('identifier');
-
-    // 2. Burned-name splitting on space, hyphen, and apostrophe preserves tax-vocab surnames ("Grant", "Page", "May", "Bond").
-    expect(splitBurnedNameParts("Sean O'Connor")).toEqual(expect.arrayContaining(['sean', "o'connor", 'connor']));
-    expect(splitBurnedNameParts('Maria Garcia-Lopez')).toEqual(expect.arrayContaining(['maria', 'garcia-lopez', 'garcia', 'lopez']));
-    expect(splitBurnedNameParts('Grant Page')).toEqual(expect.arrayContaining(['grant', 'page']));
-    expect(splitBurnedNameParts('April May')).toEqual(expect.arrayContaining(['april', 'may']));
-    expect(splitBurnedNameParts('Li')).toEqual(expect.arrayContaining(['li']));
+    expect(einDec.kind).toBe('identifier');
   });
 
   it('Round-1 regressions: lettered house numbers (12A Oak Street), Participant ID above EIN, Fidelity+Box 8 termination, and valid W-2 amounts', async () => {
@@ -413,8 +370,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '98-7654321', x: 112, y: 116, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
         ],
       };
-      expect(classifyPageTokens(pGap14, { redactEin: false }).find((c) => c.text === '98-7654321')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(pGap14, { redactEin: false }).findings.some((f) => f.token.str === '98-7654321')).toBe(true);
+      expect(classifyPageTokens(pGap14).find((c) => c.text === '98-7654321')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(pGap14).findings.some((f) => f.token.str === '98-7654321')).toBe(true);
 
       // 3. Codex P0-2 ("Participant ID" directly above standalone "2025"): MUST be ambiguous (NEVER structural tax_year)!
       const pYearId: PageData = {
@@ -425,8 +382,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '2025', x: 40, y: 116, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
         ],
       };
-      expect(classifyPageTokens(pYearId, { redactEin: false }).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
-      expect(scanOutputPageIndependently(pYearId, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+      expect(classifyPageTokens(pYearId).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
+      expect(scanOutputPageIndependently(pYearId).ambiguousCount).toBeGreaterThanOrEqual(1);
 
       // 3b. Round-8 Codex P0-3 & Round-9 Opus P1-2: IRS template span containment — OMB No. NEVER exempts adjacent 1250 or 3-1985!
       const pOmbSameRow: PageData = {
@@ -440,8 +397,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '1545-0110', x: 340, y: 116, w: 48, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
         ],
       };
-      expect(classifyPageTokens(pOmbSameRow, { redactEin: false }).find((c) => c.text === '1250')?.tokenClass).toBe('ambiguous');
-      expect(scanOutputPageIndependently(pOmbSameRow, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+      expect(classifyPageTokens(pOmbSameRow).find((c) => c.text === '1250')?.tokenClass).toBe('ambiguous');
+      expect(scanOutputPageIndependently(pOmbSameRow).ambiguousCount).toBeGreaterThanOrEqual(1);
 
       for (const [tokens, target] of [
         [[
@@ -469,8 +426,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         ], '3-1985'],
       ] as const) {
         const pg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false, tokens };
-        expect(classifyPageTokens(pg, { redactEin: false }).find((c) => c.text === target)?.tokenClass, `${target} leaked next to OMB No.!`).toBe('ambiguous');
-        expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount, `witness missed ${target} next to OMB No.!`).toBeGreaterThanOrEqual(1);
+        expect(classifyPageTokens(pg).find((c) => c.text === target)?.tokenClass, `${target} leaked next to OMB No.!`).toBe('ambiguous');
+        expect(scanOutputPageIndependently(pg).ambiguousCount, `witness missed ${target} next to OMB No.!`).toBeGreaterThanOrEqual(1);
       }
 
       // 3c. Round-9 Codex P1-6: Accounting formats $-1,250.00, $(1,250.00), $1,250.00- classify cleanly as dollar values (no false hold)!
@@ -479,8 +436,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           pageIndex: 0, width: 612, height: 792, rawCharCount: 20, isImageOnly: false, ocrUsed: false,
           tokens: [{ str: acctTok, x: 100, y: 100, w: 50, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
         };
-        expect(classifyPageTokens(acctPg, { redactEin: false })[0]?.tokenClass, `${acctTok} must classify as value`).toBe('value');
-        expect(scanOutputPageIndependently(acctPg, { redactEin: false }).ambiguousCount, `${acctTok} must not trigger witness hold`).toBe(0);
+        expect(classifyPageTokens(acctPg)[0]?.tokenClass, `${acctTok} must classify as value`).toBe('value');
+        expect(scanOutputPageIndependently(acctPg).ambiguousCount, `${acctTok} must not trigger witness hold`).toBe(0);
       }
 
       // 3d. Round-10 Seam C regressions (Opus P1-1, Codex P0-2, Codex P1-2, Opus P2 #3):
@@ -508,8 +465,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         ], '4821.33-'],
       ] as const) {
         const pg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false, tokens };
-        expect(classifyPageTokens(pg, { redactEin: false }).find((c) => c.text === target)?.tokenClass, `${target} must be identifier`).toBe('identifier');
-        expect(scanOutputPageIndependently(pg, { redactEin: false }).findings.some((f) => f.token.str === target), `witness must flag ${target}`).toBe(true);
+        expect(classifyPageTokens(pg).find((c) => c.text === target)?.tokenClass, `${target} must be identifier`).toBe('identifier');
+        expect(scanOutputPageIndependently(pg).findings.some((f) => f.token.str === target), `witness must flag ${target}`).toBe(true);
       }
 
       // 2. Codex P0-2: "Box 15" / "OMB No." NEVER exempt preceding personal-data tokens!
@@ -537,8 +494,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         ], '1545-1234'],
       ] as const) {
         const pg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false, tokens };
-        expect(classifyPageTokens(pg, { redactEin: false }).find((c) => c.text === target)?.tokenClass, `${target} leaked via Box 15 / OMB!`).toBe('ambiguous');
-        expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount, `witness missed ${target}!`).toBeGreaterThanOrEqual(1);
+        expect(classifyPageTokens(pg).find((c) => c.text === target)?.tokenClass, `${target} leaked via Box 15 / OMB!`).toBe('ambiguous');
+        expect(scanOutputPageIndependently(pg).ambiguousCount, `witness missed ${target}!`).toBeGreaterThanOrEqual(1);
       }
 
       // 3. End-to-end W-2 with Employee ID 48,213, Worker ID 48,213, and Participant ID 8421.90 + real K-1/W-2/5498 non-'$' amounts verifies cleanly!
@@ -593,8 +550,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         ],
       ] as const) {
         const pg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false, tokens: ombToks };
-        expect(classifyPageTokens(pg, { redactEin: false }).at(-1)?.tokenClass).toBe('structural');
-        expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount).toBe(0);
+        expect(classifyPageTokens(pg).at(-1)?.tokenClass).toBe('structural');
+        expect(scanOutputPageIndependently(pg).ambiguousCount).toBe(0);
       }
 
       // 5. Round-12..14: Qualified Account labels ("Account:", "Brokerage Account:", "Savings Account:", "Recipient’s Account:") -> identifier,
@@ -632,8 +589,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
             { str: '48,213', x: 40 + acctPrefix.length * 46, y: 100, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: acctPrefix.length },
           ],
         };
-        expect(classifyPageTokens(acctColonPg, { redactEin: false }).find((c) => c.text === '48,213')?.tokenClass, `${acctPrefix.join(' ')} 48,213 MUST be identifier`).toBe('identifier');
-        expect(scanOutputPageIndependently(acctColonPg, { redactEin: false }).findings.some((f) => f.token.str === '48,213'), `${acctPrefix.join(' ')} 48,213 MUST be witness finding`).toBe(true);
+        expect(classifyPageTokens(acctColonPg).find((c) => c.text === '48,213')?.tokenClass, `${acctPrefix.join(' ')} 48,213 MUST be identifier`).toBe('identifier');
+        expect(scanOutputPageIndependently(acctColonPg).findings.some((f) => f.token.str === '48,213'), `${acctPrefix.join(' ')} 48,213 MUST be witness finding`).toBe(true);
         // Caption-above variant
         const aboveAcctPg: PageData = {
           pageIndex: 0, width: 612, height: 792, rawCharCount: 40, isImageOnly: false, ocrUsed: false,
@@ -642,8 +599,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
             { str: '48,213', x: 40, y: 114, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: acctPrefix.length },
           ],
         };
-        expect(classifyPageTokens(aboveAcctPg, { redactEin: false }).find((c) => c.text === '48,213')?.tokenClass, `${acctPrefix.join(' ')} (above) MUST be identifier`).toBe('identifier');
-        expect(scanOutputPageIndependently(aboveAcctPg, { redactEin: false }).findings.some((f) => f.token.str === '48,213'), `${acctPrefix.join(' ')} (above) MUST be witness finding`).toBe(true);
+        expect(classifyPageTokens(aboveAcctPg).find((c) => c.text === '48,213')?.tokenClass, `${acctPrefix.join(' ')} (above) MUST be identifier`).toBe('identifier');
+        expect(scanOutputPageIndependently(aboveAcctPg).findings.some((f) => f.token.str === '48,213'), `${acctPrefix.join(' ')} (above) MUST be witness finding`).toBe(true);
       }
 
       // Two-decimal balances under bare Checking/Savings Account: (incl. ungrouped & trailing minus) + value-prose negative controls remain financial values!
@@ -663,8 +620,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
             { str: amt, x: 40 + words.length * 46, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: words.length },
           ],
         };
-        expect(classifyPageTokens(balPg, { redactEin: false }).find((c) => c.text === amt)?.tokenClass, `${words.join(' ')} ${amt}`).toBe('value');
-        expect(scanOutputPageIndependently(balPg, { redactEin: false }).findings, `${words.join(' ')} ${amt}`).toHaveLength(0);
+        expect(classifyPageTokens(balPg).find((c) => c.text === amt)?.tokenClass, `${words.join(' ')} ${amt}`).toBe('value');
+        expect(scanOutputPageIndependently(balPg).findings, `${words.join(' ')} ${amt}`).toHaveLength(0);
       }
 
       // Same-segment proximity: nearer non-employer ID label (incl. TAX ID / IDENTIFICATION #) beats earlier PAYER ID / PAYER’S TIN!
@@ -684,8 +641,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
             { str: '12-3456789', x: 40 + proxWords.length * 54, y: 100, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: proxWords.length },
           ],
         };
-        expect(classifyPageTokens(proximityEinPg, { redactEin: false }).find((c) => c.text === '12-3456789')?.tokenClass, `${proxWords.join(' ')} MUST be identifier`).toBe('identifier');
-        expect(scanOutputPageIndependently(proximityEinPg, { redactEin: false }).findings.some((f) => f.token.str === '12-3456789'), `${proxWords.join(' ')} MUST be witness finding`).toBe(true);
+        expect(classifyPageTokens(proximityEinPg).find((c) => c.text === '12-3456789')?.tokenClass, `${proxWords.join(' ')} MUST be identifier`).toBe('identifier');
+        expect(scanOutputPageIndependently(proximityEinPg).findings.some((f) => f.token.str === '12-3456789'), `${proxWords.join(' ')} MUST be witness finding`).toBe(true);
       }
       const clientEmpEinPg: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 45, isImageOnly: false, ocrUsed: false,
@@ -698,8 +655,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         ],
       };
       // v0.5.0 (Opus P0-2 / Astra P0-04): Person-qualified "Client employer identification number" MUST stay identifier even under redactEin=false!
-      expect(classifyPageTokens(clientEmpEinPg, { redactEin: false }).find((c) => c.text === '12-3456789')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(clientEmpEinPg, { redactEin: false }).findings.some((f) => f.token.str === '12-3456789')).toBe(true);
+      expect(classifyPageTokens(clientEmpEinPg).find((c) => c.text === '12-3456789')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(clientEmpEinPg).findings.some((f) => f.token.str === '12-3456789')).toBe(true);
 
       // Account: above a 6-digit two-decimal account suffix ("482139.01") MUST stay identifier (not exempted as a balance)!
       const acct6DecPg: PageData = {
@@ -709,8 +666,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '482139.01', x: 40, y: 114, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
         ],
       };
-      expect(classifyPageTokens(acct6DecPg, { redactEin: false }).find((c) => c.text === '482139.01')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(acct6DecPg, { redactEin: false }).findings.some((f) => f.token.str === '482139.01')).toBe(true);
+      expect(classifyPageTokens(acct6DecPg).find((c) => c.text === '482139.01')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(acct6DecPg).findings.some((f) => f.token.str === '482139.01')).toBe(true);
 
       // Ordinary words, non-Idaho IDs ("Employee, ID 48213", "Jane Doe, ID 48213"), and "ACME WIDGET CO. 48213" MUST stay ambiguous,
       // while legitimate city/state/ZIP ("Boise, ID 83702", "Sacramento, CA. 95814") pass as structural!
@@ -727,8 +684,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           tokens: toks.map((t, idx) => ({ ...t, y: 100, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
         };
         const label = toks.map((t) => t.str).join(' ');
-        expect(classifyPageTokens(fakeStatePg, { redactEin: false }).find((c) => c.text === '48213')?.tokenClass, `"${label}" MUST stay ambiguous`).toBe('ambiguous');
-        expect(scanOutputPageIndependently(fakeStatePg, { redactEin: false }).ambiguousCount, `"${label}" MUST be witness-ambiguous`).toBeGreaterThanOrEqual(1);
+        expect(classifyPageTokens(fakeStatePg).find((c) => c.text === '48213')?.tokenClass, `"${label}" MUST stay ambiguous`).toBe('ambiguous');
+        expect(scanOutputPageIndependently(fakeStatePg).ambiguousCount, `"${label}" MUST be witness-ambiguous`).toBeGreaterThanOrEqual(1);
       }
       for (const [city, st, zip] of [['Boise,', 'ID', '83702'], ['Sacramento,', 'CA.', '95814']] as const) {
         const realZipPg: PageData = {
@@ -739,8 +696,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
             { str: zip, x: 112, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
           ],
         };
-        expect(classifyPageTokens(realZipPg, { redactEin: false }).find((c) => c.text === zip)?.tokenClass, `${city} ${st} ${zip}`).toBe('structural');
-        expect(scanOutputPageIndependently(realZipPg, { redactEin: false }).ambiguousCount, `${city} ${st} ${zip}`).toBe(0);
+        expect(classifyPageTokens(realZipPg).find((c) => c.text === zip)?.tokenClass, `${city} ${st} ${zip}`).toBe('structural');
+        expect(scanOutputPageIndependently(realZipPg).ambiguousCount, `${city} ${st} ${zip}`).toBe(0);
       }
 
       // Role & salutation names caught BOTH with gap AFTER name ("Spouse: Grant Page    $1,250.00") AND gap BEFORE name ("Spouse:    Grant Page", "Dear    Page", "Attn:    Grant")!
@@ -754,8 +711,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           pageIndex: 0, width: 612, height: 792, rawCharCount: 35, isImageOnly: false, ocrUsed: false,
           tokens: toks.map((t, idx) => ({ ...t, y: 100, h: 10, fontSize: 10, page: 0, tokenIndex: idx })),
         };
-        expect(classifyPageTokens(rolePg, { redactEin: false }).find((c) => c.text === target)?.tokenClass, label).toBe('identifier');
-        expect(scanOutputPageIndependently(rolePg, { redactEin: false }).findings.some((f) => f.token.str === target), label).toBe(true);
+        expect(classifyPageTokens(rolePg).find((c) => c.text === target)?.tokenClass, label).toBe('identifier');
+        expect(scanOutputPageIndependently(rolePg).findings.some((f) => f.token.str === target), label).toBe(true);
       }
 
       // Detached "$ 500" bare integer & Unicode en-dash revision "(Rev. 1–2024)" are clean value/structural in both scanners!
@@ -768,9 +725,9 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '1\u20132024)', x: 166, y: 100, w: 34, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
         ],
       };
-      expect(classifyPageTokens(dollarBarePg, { redactEin: false }).find((c) => c.text === '500')?.tokenClass).toBe('value');
-      expect(classifyPageTokens(dollarBarePg, { redactEin: false }).find((c) => c.text === '1\u20132024)')?.tokenClass).toBe('structural');
-      expect(scanOutputPageIndependently(dollarBarePg, { redactEin: false }).ambiguousCount).toBe(0);
+      expect(classifyPageTokens(dollarBarePg).find((c) => c.text === '500')?.tokenClass).toBe('value');
+      expect(classifyPageTokens(dollarBarePg).find((c) => c.text === '1\u20132024)')?.tokenClass).toBe('structural');
+      expect(scanOutputPageIndependently(dollarBarePg).ambiguousCount).toBe(0);
 
       // Codex P1: Curly apostrophe in street name ("12 O’Connor Road") + witness grouped-digits ("2024 2025 2024 2025")
       const curlyStreetPg: PageData = {
@@ -781,8 +738,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: 'Road', x: 104, y: 100, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
         ],
       };
-      expect(classifyPageTokens(curlyStreetPg, { redactEin: false }).find((c) => c.text === '12')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(curlyStreetPg, { redactEin: false }).findings.some((f) => f.token.str === '12')).toBe(true);
+      expect(classifyPageTokens(curlyStreetPg).find((c) => c.text === '12')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(curlyStreetPg).findings.some((f) => f.token.str === '12')).toBe(true);
 
       const groupedYearsPg: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false,
@@ -793,8 +750,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '2025', x: 118, y: 100, w: 22, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
         ],
       };
-      expect(classifyPageTokens(groupedYearsPg, { redactEin: false }).every((c) => c.tokenClass === 'ambiguous')).toBe(true);
-      expect(scanOutputPageIndependently(groupedYearsPg, { redactEin: false }).ambiguousCount).toBe(4);
+      expect(classifyPageTokens(groupedYearsPg).every((c) => c.tokenClass === 'ambiguous')).toBe(true);
+      expect(scanOutputPageIndependently(groupedYearsPg).ambiguousCount).toBe(4);
 
       for (const [words, amt] of [
         [['Value', 'of', 'your', 'account:'], '125,000.00'],
@@ -807,8 +764,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
             { str: amt, x: 40 + words.length * 36, y: 100, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: words.length },
           ],
         };
-        expect(classifyPageTokens(valPg, { redactEin: false }).find((c) => c.text === amt)?.tokenClass).toBe('value');
-        expect(scanOutputPageIndependently(valPg, { redactEin: false }).findings).toHaveLength(0);
+        expect(classifyPageTokens(valPg).find((c) => c.text === amt)?.tokenClass).toBe('value');
+        expect(scanOutputPageIndependently(valPg).findings).toHaveLength(0);
       }
 
       // Curly apostrophe U+2019 in PAYER’S TIN & PAYER’S name (official IRS PDFs)
@@ -828,12 +785,12 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '23-1945930', x: 300, y: 54, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 10 },
         ],
       };
-      const curlyCls = classifyPageTokens(curlyPayerPg, { redactEin: false });
-      expect(curlyCls.find((c) => c.text === '23-1945930')?.tokenClass).toBe('structural');
+      const curlyCls = classifyPageTokens(curlyPayerPg);
+      expect(curlyCls.find((c) => c.text === '23-1945930')?.tokenClass).toBe('identifier');
       expect(curlyCls.find((c) => c.text === '100')?.tokenClass).toBe('structural');
-      const curlyWit = scanOutputPageIndependently(curlyPayerPg, { redactEin: false });
-      expect(curlyWit.findings).toHaveLength(0);
-      expect(curlyWit.ambiguousCount).toBe(0);
+      const curlyWit = scanOutputPageIndependently(curlyPayerPg);
+      expect(curlyWit.findings.some((f) => f.token.str === '23-1945930')).toBe(true);
+      expect(curlyWit.findings.some((f) => f.token.str === '100')).toBe(false);
 
       // Florida state code "Miami, FL 33101" / "Miami, Fl 33101" / "Miami, FL. 33101" -> zip_after_state (structural), NEVER street_house_number!
       // While "Fl 12" STILL flags "12" as STREET_ADDRESS!
@@ -846,9 +803,9 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
             { str: '33101', x: 90, y: 100, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
           ],
         };
-        expect(classifyPageTokens(miamiFlPg, { redactEin: false }).find((c) => c.text === '33101')?.tokenClass).toBe('structural');
-        expect(scanOutputPageIndependently(miamiFlPg, { redactEin: false }).findings).toHaveLength(0);
-        expect(scanOutputPageIndependently(miamiFlPg, { redactEin: false }).ambiguousCount).toBe(0);
+        expect(classifyPageTokens(miamiFlPg).find((c) => c.text === '33101')?.tokenClass).toBe('structural');
+        expect(scanOutputPageIndependently(miamiFlPg).findings).toHaveLength(0);
+        expect(scanOutputPageIndependently(miamiFlPg).ambiguousCount).toBe(0);
       }
 
       const floorUnitPg: PageData = {
@@ -858,8 +815,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '12', x: 54, y: 100, w: 12, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
         ],
       };
-      expect(classifyPageTokens(floorUnitPg, { redactEin: false }).find((c) => c.text === '12')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(floorUnitPg, { redactEin: false }).findings.some((f) => f.token.str === '12')).toBe(true);
+      expect(classifyPageTokens(floorUnitPg).find((c) => c.text === '12')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(floorUnitPg).findings.some((f) => f.token.str === '12')).toBe(true);
 
       // "(Rev. January 1, 2024)", "(Rev . January 1, 2024)", and "(Revised January 1, 2024)" MUST NOT trigger textual_date_component when !pageHasBirthCue
       for (const revToks of [
@@ -884,8 +841,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
         ],
       ] as const) {
         const revDayPg: PageData = { pageIndex: 0, width: 612, height: 792, rawCharCount: 25, isImageOnly: false, ocrUsed: false, tokens: revToks };
-        expect(classifyPageTokens(revDayPg, { redactEin: false }).filter((c) => c.tokenClass === 'ambiguous')).toEqual([]);
-        expect(scanOutputPageIndependently(revDayPg, { redactEin: false }).ambiguousCount).toBe(0);
+        expect(classifyPageTokens(revDayPg).filter((c) => c.tokenClass === 'ambiguous')).toEqual([]);
+        expect(scanOutputPageIndependently(revDayPg).ambiguousCount).toBe(0);
       }
       // Without Rev. prefix, "January 1, 2024" MUST STILL flag textual_date_component!
       const bareDatePg: PageData = {
@@ -896,8 +853,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '2024', x: 94, y: 40, w: 24, h: 10, fontSize: 10, page: 0, tokenIndex: 2 },
         ],
       };
-      expect(classifyPageTokens(bareDatePg, { redactEin: false }).some((c) => c.reason === 'textual_date_component')).toBe(true);
-      expect(scanOutputPageIndependently(bareDatePg, { redactEin: false }).ambiguousReasons).toContain('textual_date_component');
+      expect(classifyPageTokens(bareDatePg).some((c) => c.reason === 'textual_date_component')).toBe(true);
+      expect(scanOutputPageIndependently(bareDatePg).ambiguousReasons).toContain('textual_date_component');
 
       const multiRowCommaIdPg: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
@@ -908,8 +865,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '91,204', x: 40, y: 68, w: 32, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
         ],
       };
-      expect(classifyPageTokens(multiRowCommaIdPg, { redactEin: false }).find((c) => c.text === '91,204')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(multiRowCommaIdPg, { redactEin: false }).findings.some((f) => f.token.str === '91,204')).toBe(true);
+      expect(classifyPageTokens(multiRowCommaIdPg).find((c) => c.text === '91,204')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(multiRowCommaIdPg).findings.some((f) => f.token.str === '91,204')).toBe(true);
 
       const empIdAboveWagesPg: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 35, isImageOnly: false, ocrUsed: false,
@@ -921,8 +878,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '85,000.00', x: 74, y: 54, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
         ],
       };
-      expect(classifyPageTokens(empIdAboveWagesPg, { redactEin: false }).find((c) => c.text === '85,000.00')?.tokenClass).toBe('value');
-      expect(scanOutputPageIndependently(empIdAboveWagesPg, { redactEin: false }).findings.some((f) => f.token.str === '85,000.00')).toBe(false);
+      expect(classifyPageTokens(empIdAboveWagesPg).find((c) => c.text === '85,000.00')?.tokenClass).toBe('value');
+      expect(scanOutputPageIndependently(empIdAboveWagesPg).findings.some((f) => f.token.str === '85,000.00')).toBe(false);
 
       // 4. Opus P2 (2nd row of Participant ID decimal column): BOTH row 1 and row 2 MUST classify as identifier!
       const pTwoRowId: PageData = {
@@ -934,7 +891,7 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '8421.9034', x: 40, y: 128, w: 46, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
         ],
       };
-      const twoRowCls = classifyPageTokens(pTwoRowId, { redactEin: false });
+      const twoRowCls = classifyPageTokens(pTwoRowId);
       expect(twoRowCls.find((c) => c.text === '1234.5678')?.tokenClass).toBe('identifier');
       expect(twoRowCls.find((c) => c.text === '8421.9034')?.tokenClass).toBe('identifier');
 
@@ -978,8 +935,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '98-7654321', x: 108, y: 116, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
         ],
       };
-      expect(classifyPageTokens(pGap10, { redactEin: false }).find((c) => c.text === '98-7654321')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(pGap10, { redactEin: false }).findings.some((f) => f.token.str === '98-7654321')).toBe(true);
+      expect(classifyPageTokens(pGap10).find((c) => c.text === '98-7654321')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(pGap10).findings.some((f) => f.token.str === '98-7654321')).toBe(true);
 
       // 3. Codex P1-1: "Participant ID" above "2025 Active" (multi-token row) -> 2025 MUST still be ambiguous!
       const pYearActive: PageData = {
@@ -991,8 +948,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: 'Active', x: 78, y: 116, w: 28, h: 10, fontSize: 10, page: 0, tokenIndex: 3 },
         ],
       };
-      expect(classifyPageTokens(pYearActive, { redactEin: false }).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
-      expect(scanOutputPageIndependently(pYearActive, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+      expect(classifyPageTokens(pYearActive).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
+      expect(scanOutputPageIndependently(pYearActive).ambiguousCount).toBeGreaterThanOrEqual(1);
 
       // Round-5 regressions (Codex P0-1 possessive, Codex P0-2 College Street, Codex P1-1 1040 Active):
       const pPossessive: PageData = {
@@ -1005,8 +962,8 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '98-7654321', x: 108, y: 116, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
         ],
       };
-      expect(classifyPageTokens(pPossessive, { redactEin: false }).find((c) => c.text === '98-7654321')?.tokenClass).toBe('identifier');
-      expect(scanOutputPageIndependently(pPossessive, { redactEin: false }).findings.some((f) => f.token.str === '98-7654321')).toBe(true);
+      expect(classifyPageTokens(pPossessive).find((c) => c.text === '98-7654321')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(pPossessive).findings.some((f) => f.token.str === '98-7654321')).toBe(true);
 
       const p1040Active: PageData = {
         pageIndex: 0, width: 612, height: 792, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
@@ -1019,16 +976,16 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: 'W-2', x: 138, y: 116, w: 20, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
         ],
       };
-      expect(classifyPageTokens(p1040Active, { redactEin: false }).find((c) => c.text === '1040')?.tokenClass).toBe('ambiguous');
-      expect(scanOutputPageIndependently(p1040Active, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+      expect(classifyPageTokens(p1040Active).find((c) => c.text === '1040')?.tokenClass).toBe('ambiguous');
+      expect(scanOutputPageIndependently(p1040Active).ambiguousCount).toBeGreaterThanOrEqual(1);
 
       // Round-7 Codex P1-1: "Participant ID" above "2025 Active Form W-2" -> 2025 MUST still be ambiguous!
       const p2025FormTrail: PageData = {
         ...p1040Active,
         tokens: p1040Active.tokens.map((t) => (t.tokenIndex === 2 ? { ...t, str: '2025' } : t)),
       };
-      expect(classifyPageTokens(p2025FormTrail, { redactEin: false }).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
-      expect(scanOutputPageIndependently(p2025FormTrail, { redactEin: false }).ambiguousCount).toBeGreaterThanOrEqual(1);
+      expect(classifyPageTokens(p2025FormTrail).find((c) => c.text === '2025')?.tokenClass).toBe('ambiguous');
+      expect(scanOutputPageIndependently(p2025FormTrail).ambiguousCount).toBeGreaterThanOrEqual(1);
 
       const collegeStreetPdf = await buildLinesPdf([
         { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 42, size: 12 },

@@ -51,11 +51,8 @@ describe('End-to-end Zero-Leak + Tax-Preservation redaction pipeline', () => {
     expect(outText).not.toContain('12-3456789');
     expect(res.report.countsByCategory.EIN).toBeGreaterThanOrEqual(1);
 
-    const resKeepEin = await redactPdfBufferNode(input, { redactEin: false, ocrMode: 'never' });
-    expect(resKeepEin.report.selfAudit.leakedValueCount).toBe(0);
-    const { extractedText: outKeepEin } = await burnForTestInspection(input, { redactEin: false, ocrMode: 'never' });
-    expect(outKeepEin).toContain('12-3456789');
-    expect(outKeepEin).toContain('$185,400.00');
+    expect(res.report.redactEin).toBe(true);
+    expect(outText).toContain('$185,400.00');
   });
 
   it('Multi-page 1099-B with unlabelled all-digit CUSIPs goes to honest privacyUncertain review and withholds export', async () => {

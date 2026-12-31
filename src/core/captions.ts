@@ -77,7 +77,7 @@ export const NON_ACCOUNT_CODE_PREFIX_RE =
   /^(?:W-?2|1099|1098|1095|1040|FORM|BOX|LINE|IRS|SSA|FTB|CUSIP|ISIN|EIN|TIN|SSN|SCH|PART|IT|[A-Z]{2}-(?:1040|540|740|140|201|502|760|100|104|40|1))-|^([A-Z]{2})-(?:1040|540|203|1041|1065|1120)-/i;
 
 export const FINANCIAL_DATE_ROW_RE =
-  /\b(?:date\s+(?:acquired|sold)|acquired|sold|trade\s+date|settlement\s+date|pay\s+(?:date|period)|period\s+(?:beginning|ending|start|end|from)|maturity|issued|effective|rev\.?|revised|incorporated|formed|box\s+1[bc]|cost\s+basis|holding\s+period|proceeds|dividends|distribution)\b/i;
+  /\b(?:date\s+(?:acquired|sold)|acquired|acquisition|origination|sold|trade\s+date|settlement\s+date|pay\s+(?:date|period)|period\s+(?:beginning|ending|start|end|from)|maturity|issued|effective|rev\.?|revised|incorporated|formed|box\s+1[bc]|cost\s+basis|holding\s+period|proceeds|dividends|distribution)\b/i;
 
 export const BIRTH_CUE_RE = /\b(?:birth\w*|d\.?o\.?b\.?|born)\b/i;
 export const OMB_LINE_RE = /\bomb\b/i;
@@ -222,4 +222,41 @@ export function isValidIban(raw: string): boolean {
     else return false;
   }
   return rem === 1;
+}
+
+const PURE_CSZ_SHAPE_RE = /^[A-Za-z][A-Za-z .'-]{1,28},?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$/;
+/** True iff text is strictly a City, ST ZIP line with NO street suffix ("Lombard Street, CA 94111" -> false!). */
+export function isPureCityStateZip(text: string): boolean {
+  const t = text.trim();
+  if (!PURE_CSZ_SHAPE_RE.test(t)) return false;
+  const cityPart = t.replace(/,?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$/, '').trim();
+  return !cityPart.split(/\s+/).some((w) => STREET_SUFFIX_WORD_RE.test(w.replace(/[,.;]+$/, '')));
+}
+
+const PAYEE_LEAD_RE = /\b(?:prepared\s+for|pay(?:able)?\s+to(?:\s+the\s+order\s+of)?|payee)\s*[:#–—-]?\s+/gi;
+const PAYEE_STOP_WORD_RE = /^(?:in|of|for|by|on|at|to|the|and|or|from|with|per|as|usd|us\$|total|amount|dollars?|check|memo|date|sum|balance|payment|tax|filing|federal|state|local|information|record|official|internal|copy|irs|n\/a|none|taxpayer|employee|recipient|your|instructions)$/i;
+/** Canonical payee / "Prepared for" name extractor shared by spatial, tokenClass, and witnessChecks. */
+export function extractPayeeOrPreparedNameRange(text: string): { readonly start: number; readonly end: number; readonly value: string } | null {
+  for (const m of text.matchAll(PAYEE_LEAD_RE)) {
+    const start = (m.index ?? 0) + m[0].length;
+    const rest = text.slice(start);
+    const words: { readonly word: string; readonly end: number }[] = [];
+    const wordRe = /([^\s,;:|—$]+)/g;
+    let wm: RegExpExecArray | null;
+    while ((wm = wordRe.exec(rest)) !== null) {
+      const raw = wm[1]!;
+      const clean = raw.replace(/[.,;:]+$/, '');
+      if (words.length >= 4 || /^\d|\$/.test(raw) || PAYEE_STOP_WORD_RE.test(clean)) break;
+      const isNameWord = /^[A-Z][a-zA-Z'’-]{1,28}$/.test(clean) || (words.length >= 1 && /^[A-Z]\.?$/.test(raw)) || (words.length >= 2 && /^(?:Jr|Sr|II|III|IV|V)\.?$/i.test(raw));
+      if (!isNameWord) break;
+      words.push({ word: raw, end: wm.index + raw.length });
+      if (words.length >= 2 && /^(?:Jr|Sr|II|III|IV|V)\.?$/i.test(raw)) break;
+    }
+    if (words.length >= 2) {
+      const end = start + words[words.length - 1]!.end;
+      const value = text.slice(start, end).replace(/[.,;:]+$/, '').trim();
+      if (value.length >= 3) return { start, end: start + value.length, value };
+    }
+  }
+  return null;
 }

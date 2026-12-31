@@ -23,7 +23,6 @@ export interface RedactPdfRequest {
   readonly jobId: string;
   readonly pdfBytes?: ArrayBuffer;
   readonly useSyntheticSample?: boolean;
-  readonly redactEin?: boolean;
   readonly enableNer: boolean;
   readonly ocrMode?: OcrMode;
   readonly verifyOutputPixels?: boolean;

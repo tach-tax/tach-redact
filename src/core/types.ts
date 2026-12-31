@@ -371,7 +371,7 @@ export interface RedactionReport {
   readonly imageOnlyUnscannedPages: readonly number[];
   readonly nerUsed: boolean;
   readonly nerStatus?: 'loaded' | 'disabled' | 'unavailable';
-  readonly redactEin: boolean;
+  readonly redactEin: true;
   readonly formTypesDetected: readonly string[];
   readonly formsByPage?: readonly PageFormInstance[];
   readonly formFloorMisses?: readonly FormFloorMiss[];
@@ -389,7 +389,6 @@ export interface RedactionReport {
 }
 
 export interface RedactOptions {
-  readonly redactEin?: boolean;
   readonly ocrMode?: OcrMode;
   readonly enableNer?: boolean;
   readonly verifyOutputPixels?: boolean;

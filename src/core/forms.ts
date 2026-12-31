@@ -313,16 +313,21 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
     const mergedHits = [...rawHits, ...captionHits.filter((c) => !rawHits.some((h) => h.label === c.label))];
     const hits = mergedHits.filter((h) => {
       if (h.label !== 'BROKERAGE_STATEMENT') return true;
-      return !mergedHits.some((o) => o.label !== 'BROKERAGE_STATEMENT' && ((Math.abs(o.y - h.y) <= 24 && (Math.abs(o.x - h.x) < 160 || Math.max(o.x - h.xEnd, h.x - o.xEnd) <= 80)) || (/^1099-/.test(o.label) && o.y >= h.y - 6 && Math.abs(o.x - h.x) < 220)));
+      return !mergedHits.some((o) => {
+        if (o.label === 'BROKERAGE_STATEMENT') return false;
+        if (Math.abs(o.y - h.y) <= 24 && (Math.abs(o.x - h.x) < 160 || Math.max(o.x - h.xEnd, h.x - o.xEnd) <= 80)) return true;
+        if (!/^1099-/.test(o.label) || o.y < h.y - 6 || Math.abs(o.x - h.x) >= 220) return false;
+        const hasDiv = (page.ruleSegments ?? []).some((r) => r.orientation === 'h' && r.pos > h.y + 8 && r.pos < o.y - 4 && r.end - r.start >= page.width * 0.7);
+        const tinRe = /\b(?:ssn|tin|itin|social\s+security|recipient['’]?s?\s+tin)\b|\b\d{3}-\d{2}-\d{4}\b/i;
+        return !hasDiv && !(lines.some((l) => l.y > h.y + 4 && l.y < o.y - 4 && tinRe.test(l.text)) && lines.some((l) => l.y >= o.y - 2 && tinRe.test(l.text)));
+      });
     });
 
     // P1-16: Page-level fallback uses reference-filtered detectFormTypesForPage!
     for (const label of detectFormTypesForPage(page)) {
       if (label === 'BROKERAGE_STATEMENT' && hits.some((h) => h.label !== 'BROKERAGE_STATEMENT')) continue;
       if (!hits.some((h) => h.label === label)) {
-        if (label === 'W-2' && has1040OnPage && /\bform\(s\)\s*w-?2\b/i.test(eligiblePageText) && !/\bwage\s+and\s+tax\s+statement\b/i.test(eligiblePageText)) {
-          continue;
-        }
+        if (label === 'W-2' && has1040OnPage && /\bform\(s\)\s*w-?2\b/i.test(eligiblePageText) && !/\bwage\s+and\s+tax\s+statement\b/i.test(eligiblePageText)) continue;
         hits.push({ label, x: 0, xEnd: 0, y: 0, explicitCode: true });
       }
     }

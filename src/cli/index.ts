@@ -23,7 +23,6 @@ export interface NodeRedactOptions {
   readonly ocrEngine?: 'tesseract' | 'paddle';
   readonly variant?: PaddleVariant;
   readonly cacheDir?: string;
-  readonly redactEin?: boolean;
   readonly ocrMode?: OcrMode;
   readonly enableNer?: boolean;
   readonly modelDir?: string;
@@ -120,7 +119,6 @@ export async function redactPdfBufferNode(
   const managed = await createNodeAdapters({ ...options, enableNer, ocrMode, verifyOutputPixels });
   try {
     return await redactPdf(pdfBytes, managed.adapters, {
-      redactEin: options.redactEin ?? true,
       ocrMode,
       enableNer,
       verifyOutputPixels,
@@ -201,7 +199,6 @@ export async function redactPdfFile(
   let result: RedactResult;
   if (sharedAdapters !== undefined) {
     result = await redactPdf(inputBytes, sharedAdapters, {
-      redactEin: options.redactEin ?? true,
       ocrMode: options.ocrMode ?? 'auto',
       enableNer: options.enableNer ?? true,
       verifyOutputPixels: options.verifyOutputPixels ?? true,

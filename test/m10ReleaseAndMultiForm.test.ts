@@ -699,7 +699,7 @@ describe('M10 Fuzzer 4 (REDACT-S4 & REDACT-S5): Multi-form isolation, disabled/f
     const res = await auditOutputPixels(
       [{ pageIndex: 0, surface: surf, pageWidth: 200, pageHeight: 100, scaleX: 1, scaleY: 1, dpi: 200 }],
       zeroConfOcr,
-      { redactEin: false, expectedPageCount: 1 },
+      { expectedPageCount: 1 },
     );
     surf.dispose?.();
     expect(res.unverifiedPages, 'Zero-confidence output OCR MUST mark page unverified').toContain(0);

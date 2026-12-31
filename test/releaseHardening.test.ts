@@ -241,7 +241,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     ];
     for (const ocrUsed of [false, true]) {
       const p = makeLinePage(formHeaders, ocrUsed);
-      const pats = detectPatternSpans(p, { redactEin: false });
+      const pats = detectPatternSpans(p);
       const prot = detectProtectedSpans(p);
       const { accepted } = enforceZeroCorruption(pats, prot, new Map([[0, p.tokens]]));
       expect(accepted.filter((s) => s.category === 'SSN' || s.category === 'ITIN'), `ocrUsed=${ocrUsed}`).toHaveLength(0);
@@ -1192,7 +1192,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const pg2 = doc2.addPage([612, 792]);
     pg2.drawText('Page 2 text only', { x: 40, y: 700, size: 11, font: f2 });
     const out2Bytes = new Uint8Array(await doc2.save());
-    const insp2 = await inspectOutputDocument(out2Bytes, false, new NodePdfJsAdapter());
+    const insp2 = await inspectOutputDocument(out2Bytes, new NodePdfJsAdapter());
     const audit2 = reconcileOutputAudit(
       insp2,
       [],
@@ -1548,7 +1548,6 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const verified = await auditOutputPixels(
       [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 220, scaleX: 1, scaleY: 1, dpi: 200, verifiedBars: (barMap.get(0) ?? []).map(asRasterBBox) }],
       joinedOcr,
-      { redactEin: false },
     );
     expect(verified.findings.length).toBe(4);
     expect(verified.findings.map((f) => f.category).sort()).toEqual(['ACCOUNT_NUMBER', 'DOB', 'PHONE', 'SSN']);
@@ -1602,7 +1601,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     }
 
     // 3. Visually occluded protected token count MUST fail reconcileOutputAudit passed verdict
-    const srcInsp = await inspectOutputDocument(srcBytes, false, pdf);
+    const srcInsp = await inspectOutputDocument(srcBytes, pdf);
     const occludedAudit = reconcileOutputAudit(
       srcInsp,
       [],
@@ -2148,7 +2147,6 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const contRes = await auditOutputPixels(
       [{ pageIndex: 0, surface, pageWidth: 400, pageHeight: 120, scaleX: 1, scaleY: 1, dpi: 200, verifiedBars: (barMap.get(0) ?? []).map(asRasterBBox) }],
       protrudingOcr,
-      { redactEin: false },
     );
     const fuzzyRes = findFuzzyPixelLeaks(contRes.outputTokensByPage, [
       { id: 's0', page: 0, category: 'NAME', bbox: { x: 75, y: 20, w: 60, h: 16 }, confidence: 0.9, source: 'spatial', tokenIndices: [], value: 'ExampleName' },
@@ -2335,21 +2333,18 @@ describe('Release hardening regressions (v0.3.0)', () => {
     const overlapRes = await auditOutputPixels(
       [{ ...bp, verifiedBars: [asRasterBBox({ x: 100, y: 15, w: 30, h: 25 }), asRasterBBox({ x: 103, y: 30, w: 30, h: 25 })] }],
       unionOcr,
-      { redactEin: false },
     );
     expect(overlapRes.findings.some((f) => f.category === 'NAME' && f.value === 'Example')).toBe(true);
     // Thin 2pt-tall horizontal bar spanning 83% width but only 20% height (< 50%) MUST retain finding!
     const thinRes = await auditOutputPixels(
       [{ ...bp, verifiedBars: [asRasterBBox({ x: 105, y: 34, w: 50, h: 2 })] }],
       unionOcr,
-      { redactEin: false },
     );
     expect(thinRes.findings.some((f) => f.category === 'NAME' && f.value === 'Example')).toBe(true);
     // Full 100% containment bar MUST suppress the OCR artifact inside the bar!
     const fullRes = await auditOutputPixels(
       [{ ...bp, verifiedBars: [asRasterBBox({ x: 100, y: 29, w: 60, h: 12 })] }],
       unionOcr,
-      { redactEin: false },
     );
     expect(fullRes.findings.some((f) => f.value === 'Example')).toBe(false);
   }, 120_000);

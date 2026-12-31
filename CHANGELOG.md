@@ -8,7 +8,7 @@ All notable changes to `@tach-tax/redact` are documented in this file.
 
 ### Breaking Changes (Redaction-First Contract)
 - **Removed structured tax interpretation from `@tach-tax/redact`:** Deleted `prepareAuditedDocument`, `extractFormBoxReads`, `formatAuditedFiguresText`, `FORM_MANIFESTS`, `resolveDocumentCalendarYear`, `extractPageYearTokens`, `PreparedDocument`, `PreparedField`, `BoxRead`, and the `tach-redact prepare` CLI subcommand (`--approve`, `--out-json`). `@tach-tax/redact` focuses strictly on trustworthy local PII redaction and faithful preservation of rendered pixels and audited text, leaving tax interpretation to downstream reasoning agents and tax engines.
-- **Redact ALL EINs by default (`redactEin: true`):** Core (`redactPdf`), CLI (`tach-redact`), Node helpers (`redactPdfBufferNode`, `redactPdfFile`), and the browser Web Worker (`@tach-tax/redact/worker`) now redact all EINs by default (pass `--keep-ein` or `{ redactEin: false }` to explicitly keep labelled employer/payer/lender EINs; bare `EIN` labels can never authorize disclosure).
+- **Unconditional EIN redaction (`redactEin: true`):** Core (`redactPdf`), CLI (`tach-redact`), Node helpers (`redactPdfBufferNode`, `redactPdfFile`), and the browser Web Worker (`@tach-tax/redact/worker`) now redact all EINs unconditionally; `--keep-ein`, `--redact-ein`, and `redactEin: false` have been removed.
 - **Strict CLI `--out` isolation:** `tach-redact <in> --out <out>` now writes `--out` **only** when the verdict is `verified`. Fidelity-only `review` runs never write to `--out` (pass a separate `--preview-out <path>` for local non-verified inspection).
 
 ### Added & Hardened (M10 Privacy, Fidelity & Export Isolation)
@@ -24,12 +24,12 @@ All notable changes to `@tach-tax/redact` are documented in this file.
 ### Added
 - `--layout-json` and `--text-stdout` use only verified surviving text. Optional local layout commands supply boxes only.
 - Browser worker `result` messages carry `auditedText` (`formatAuditedText` of the audited handle) only for `verified` runs without `allowUnverified`.
-- Experimental PP-OCRv6 OCR for Node and browser workers with ink-aligned character boxes, shared local ONNX sessions for OCR and NER, and SHA-256 verification. Tesseract remains the default.
+- Local PP-OCRv6 OCR for Node and browser workers with ink-aligned character boxes, shared local ONNX sessions for OCR and NER, and SHA-256 verification. The CLI defaults to PP-OCRv6 Tiny; PP-OCRv6 Small and Tesseract remain available explicitly.
 - `tach-redact setup` provisions Small or Tiny models. `setup --check` verifies the cache offline. Use `--ocr-engine paddle` to opt in independently of `--ocr auto|always|never`.
 
 ### Security, Correctness & Architecture
 - `locateRange` keeps UTF-16 offsets through detection and burn. Aligned glyph boxes isolate sub-token identifiers and ZIP+4 suffixes while preserving adjacent amounts in the PDF, text output, and audited document; estimated geometry pads interior cut boundaries safely (clamped to the token's outer edges), covers colliding shared tokens, and reports protected-fragment loss.
-- `OcrEngine` accepts page, region and sparse requests and returns boxes in the original input pixels. Tesseract remains the default offline backend. Legacy `OcrAdapter` callers remain supported, and each crop is recognized independently.
+- `OcrEngine` accepts page, region and sparse requests and returns boxes in the original input pixels. Legacy `OcrAdapter` callers remain supported, and each crop is recognized independently.
 - **Unified post-burn surviving-token finalization & `AuditedDocument` capability boundary:** Computes surviving tokens strictly after final bar extension, merging, pixel rounding, and deskew so the rebuilt PDF text layer, `--text-out`, and `survivingPages` always share one post-burn projection. Issues a nominal, deeply frozen, brand-checked `AuditedDocument` handle exclusively from finalization for `verified` runs (never for `review`, `blocked`, or `allowUnverified`).
 - **Solid opaque black masks:** Paints solid opaque black bars without white raster text labels (preserving `[REDACTED:<CATEGORY>]` placeholders in the rebuilt text layer and preview UI), strengthening raw and re-encoded mask opacity checks and narrowing post-burn OCR noise suppression to opacity-verified bars only.
 - **Per-page streaming raster memory:** Streams burn rendering and post-burn pixel verification one page at a time, releasing each rendered page surface immediately in `finally` blocks instead of retaining all 300-DPI page rasters in memory across multi-page documents.

@@ -296,8 +296,8 @@ describe('M10 v0.4.1 positive-proof seam redesign (Opus R2 + Astra R2)', () => {
           { str: b, x: 88, y: 100, w: 42, h: 10, fontSize: 10, page: 0, tokenIndex: 1 },
         ],
       };
-      expect(classifyPageTokens(pg, { redactEin: false })[1]?.tokenClass, `${a} ${b}`).toBe('ambiguous');
-      expect(scanOutputPageIndependently(pg, { redactEin: false }).ambiguousCount, `${a} ${b} witness`).toBeGreaterThanOrEqual(1);
+      expect(classifyPageTokens(pg)[1]?.tokenClass, `${a} ${b}`).toBe('ambiguous');
+      expect(scanOutputPageIndependently(pg).ambiguousCount, `${a} ${b} witness`).toBeGreaterThanOrEqual(1);
     }
 
     // Leading/trailing accounting cues & cell-rule isolation (Opus d1 & Astra P0-02..04)

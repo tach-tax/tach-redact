@@ -211,6 +211,7 @@ export const ANCHOR_RULES: readonly AnchorRule[] = [
     phrases: [
       'address or description of property securing mortgage',
       'address or description of property securing',
+      'address or description of property',
       'address of property securing mortgage',
       'address of property securing',
       'description of property securing',

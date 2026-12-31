@@ -17,7 +17,6 @@ export type Signal =
 export type KeepProof =
   | { readonly kind: 'templateText'; readonly form: string; readonly phrase: string; readonly at: BBox }
   | { readonly kind: 'issuerBlock'; readonly label: string }
-  | { readonly kind: 'employerIdLabel'; readonly label: string }
   | { readonly kind: 'amount'; readonly amount: DisplayedAmountId };
 
 export type TokenDecision =
@@ -39,18 +38,16 @@ export const MODEL_SIGNAL_THRESHOLD = 0.6;
  *  - Explicit `id` label overrides EIN shape, decimal shape, and `amount` (kills F3).
  *  - `streetRun`, `address` label, `person` label, and `model` signals can ONLY be answered
  *    by an exact `issuerBlock` or reviewed `templateText` proof (kills F1, F2).
- *  - `EIN` shape can ONLY be kept when `!redactEin`, an `employerIdLabel` proof is present,
- *    and ZERO conflicting `id`/`person`/`address`/`model`/`streetRun` signals exist.
+ *  - All hard identifier shapes (SSN, ITIN, EIN, EMAIL, PHONE, DOB, ACCOUNT_NUMBER)
+ *    ALWAYS become `identifier` unconditionally (no `--keep-ein` exemption in v0.5.0).
  */
 export function decide(
   signals: readonly Signal[],
   proofs: readonly KeepProof[],
-  options: { readonly redactEin: boolean } = { redactEin: true },
 ): TokenDecision {
   const nonEmptySignals = signals.length > 0 ? (signals as readonly [Signal, ...Signal[]]) : null;
   const issuerProof = proofs.find((p) => p.kind === 'issuerBlock');
   const templateProof = proofs.find((p) => p.kind === 'templateText');
-  const employerIdProof = proofs.find((p) => p.kind === 'employerIdLabel');
 
   if (nonEmptySignals !== null) {
     // 1. Burned name part surviving in output -> always identifier.
@@ -70,20 +67,12 @@ export function decide(
       return { kind: 'identifier', category: cat, reason: idLabel.kind === 'label' ? idLabel.reason : 'id_label', signals: nonEmptySignals };
     }
 
-    // 3. Hard identifier shapes ALWAYS win over person/address + issuerBlock:
-    //    - Non-EIN shapes (SSN, ITIN, EMAIL, PHONE, DOB, ACCOUNT_NUMBER) -> ALWAYS identifier.
-    //    - EIN shapes -> identifier whenever redactEin is true OR employerIdLabel proof is absent (Codex P1-7).
+    // 3. Hard identifier shapes (including ALL EINs unconditionally) ALWAYS win over person/address + issuerBlock.
     const shapeSignals = nonEmptySignals.filter(
       (s): s is Extract<Signal, { readonly kind: 'shape' }> => s.kind === 'shape',
     );
-    const nonEinShapes = shapeSignals.filter((s) => s.category !== 'EIN');
-    if (nonEinShapes.length > 0) {
-      const primary = nonEinShapes[0]!;
-      return { kind: 'identifier', category: primary.category, reason: primary.reason, signals: nonEmptySignals };
-    }
-    const einShapes = shapeSignals.filter((s) => s.category === 'EIN');
-    if (einShapes.length > 0 && (options.redactEin || employerIdProof === undefined)) {
-      const primary = einShapes[0]!;
+    if (shapeSignals.length > 0) {
+      const primary = shapeSignals[0]!;
       return { kind: 'identifier', category: primary.category, reason: primary.reason, signals: nonEmptySignals };
     }
 
@@ -117,11 +106,6 @@ export function decide(
             ? addrSignal.reason
             : 'address_signal';
       return { kind: 'identifier', category: 'STREET_ADDRESS', reason, signals: nonEmptySignals };
-    }
-
-    // 6. Authorized EIN shape (!redactEin && employerIdProof present).
-    if (einShapes.length > 0 && employerIdProof !== undefined) {
-      return { kind: 'keep', proof: employerIdProof };
     }
 
     // Weak model signal below threshold with no proof -> unresolved.

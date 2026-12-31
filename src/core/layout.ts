@@ -111,19 +111,30 @@ function line(tokens: readonly SurvivingToken[], bounds = bboxUnion(tokens.map(t
 function rowsOf(tokens: readonly SurvivingToken[]): SurvivingToken[][] {
   const mid = (t: SurvivingToken) => t.rect.y + t.rect.h / 2;
   const isDetachedSign = (t: SurvivingToken) => /^[-−–—()\[\]]$/.test(t.text.trim());
+  const nonSigns = tokens.filter((t) => !isDetachedSign(t)).sort((a, b) => mid(a) - mid(b) || a.id - b.id);
+  const signs = tokens.filter(isDetachedSign).sort((a, b) => mid(a) - mid(b) || a.id - b.id);
   const rows: SurvivingToken[][] = [];
-  for (const t of [...tokens].sort((a, b) => mid(a) - mid(b) || a.id - b.id)) {
+  for (const t of nonSigns) {
     const row = rows.at(-1);
     const anchor = row?.[0];
-    const maxH = anchor ? Math.max(t.rect.h, anchor.rect.h) : t.rect.h;
-    const nearSign =
-      row !== undefined &&
-      (isDetachedSign(t) || row.every(isDetachedSign)) &&
-      mid(t) - mid(anchor!) <= maxH * 0.65 &&
-      row.some((r) => Math.max(t.rect.x - (r.rect.x + r.rect.w), r.rect.x - (t.rect.x + t.rect.w)) <= Math.max(maxH * 3.0, 28));
-    if (row && anchor && (mid(t) - mid(anchor) <= maxH * 0.5 || nearSign)) row.push(t);
+    if (row && anchor && mid(t) - mid(anchor) <= Math.max(t.rect.h, anchor.rect.h) * 0.5) row.push(t);
     else rows.push([t]);
   }
+  for (const s of signs) {
+    let bestRow: SurvivingToken[] | undefined;
+    let bestDy = Infinity;
+    for (const row of rows) {
+      for (const r of row) {
+        const maxH = Math.max(s.rect.h, r.rect.h);
+        const dy = Math.abs(mid(s) - mid(r));
+        const dx = Math.max(s.rect.x - (r.rect.x + r.rect.w), r.rect.x - (s.rect.x + s.rect.w));
+        if (dy <= maxH * 0.65 && dx <= Math.max(maxH * 3.0, 28) && dy < bestDy) { bestDy = dy; bestRow = row; }
+      }
+    }
+    if (bestRow) bestRow.push(s);
+    else rows.push([s]);
+  }
+  rows.sort((a, b) => mid(a[0]!) - mid(b[0]!) || a[0]!.id - b[0]!.id);
   for (const row of rows) row.sort((a, b) => a.rect.x - b.rect.x || a.id - b.id);
   return rows;
 }

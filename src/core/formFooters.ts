@@ -68,7 +68,8 @@ export const FORM_REFERENCE_CLAUSE_RE = new RegExp(
 );
 
 export const WRAPPED_REF_LEADIN_RE =
-  /\b(?:instructions(?:\s+for)?|see(?:\s+(?:the\s+)?(?:instructions(?:\s+for)?|your))?|refer\s+to(?:\s+your)?|attach(?:\s+\w+){0,4}\s+to|report(?:ed)?(?:\s+\w+){0,4}\s+on|enter(?:\s+\w+){0,4}\s+on|include(?:\s+\w+){0,4}\s+with|file(?:\s+\w+){0,4}\s+with|line\s+[0-9a-z-]+\s+of|total\s+amount\s+from|copy\s+[a-z0-9]\s+of)\s*$/i;
+  /\b(?:instructions\s+for|see(?:\s+(?:the\s+instructions\s+for|your))?|refer\s+to(?:\s+your)?|attach(?:\s+\w+){0,4}\s+to|report(?:ed)?(?:\s+\w+){0,4}\s+on|enter(?:\s+\w+){0,4}\s+on|include(?:\s+\w+){0,4}\s+with|file(?:\s+\w+){0,4}\s+with|line\s+[0-9a-z-]+\s+of|total\s+amount\s+from|copy\s+[a-z0-9]\s+of)\s*$/i;
+const WRAPPED_INSTR_RE = /\bsee\s+(?:the\s+)?instructions\s*$/i;
 export const LEADING_FORM_REF_TARGET_RE =
   /^\s*\(?\s*(?:(?:for|on|to|with|of)\s+)?(?:your\s+)?(?:form(?:\(s\))?\s+(?:1040(?:-[a-z]+)?|w-?2[cg]?|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|8949|5498(?:-sa)?|1042-s|w-?4|w-?9)|schedule\s+[a-z0-9-]+)(?:\s*\))?(?:\s+for\s+[^.;|]+)?(?:\s*[.;|])?/i;
 
@@ -158,7 +159,11 @@ export function buildReferenceFilteredLines(lines: readonly TextLine[]): readonl
       const wrapMatch =
         prevLine !== undefined &&
         line.y - (prevLine.y + prevLine.h) <= Math.max(line.h * 2.5, 24) &&
-        prevSegs.some((ps) => Math.abs(ps[0]!.x - activeSeg[0]!.x) <= 28 && WRAPPED_REF_LEADIN_RE.test(ps.map((t) => t.str).join(' ')))
+        prevSegs.some((ps) => {
+          if (Math.abs(ps[0]!.x - activeSeg[0]!.x) > 28) return false;
+          const pt = ps.map((t) => t.str).join(' ');
+          return WRAPPED_REF_LEADIN_RE.test(pt) || (WRAPPED_INSTR_RE.test(pt) && /^\s*(?:for|to|on|with|of)\s+/i.test(activeText));
+        })
           ? LEADING_FORM_REF_TARGET_RE.exec(activeText)
           : null;
       if (wrapMatch !== null) {
@@ -410,14 +415,7 @@ export function computeVerticalBandBounds(
           r.end - r.start >= pageWidth * 0.72,
       );
       if (wideHoriz.length > 0) {
-        const curHasAbove = hasBodyInRange(bandTop, cur.yMin - 6);
-        wideHoriz.sort((a, b) => {
-          const dW = (b.end - b.start) - (a.end - a.start);
-          if (Math.abs(dW) > 2) return dW;
-          return curHasAbove
-            ? a.pos - b.pos
-            : Math.abs(a.pos - (cur.yMin + next.yMin) * 0.5) - Math.abs(b.pos - (cur.yMin + next.yMin) * 0.5);
-        });
+        wideHoriz.sort((a, b) => b.pos - a.pos);
         splitYs.push(wideHoriz[0]!.pos);
         continue;
       }

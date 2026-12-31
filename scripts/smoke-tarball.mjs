@@ -248,7 +248,16 @@ try {
     throw new Error('Wages lost in verified audited text');
   }
   if (verifiedTxt.includes('12-3456789')) {
-    throw new Error('EIN survived in verified audited text under v0.5.0 default redactEin=true');
+    throw new Error('EIN survived in verified audited text under v0.5.0 unconditional EIN redaction');
+  }
+  const keepEinRejected = runExpectStatus(
+    'npx',
+    ['--no-install', 'tach-redact', 'Alex_Example_W2.pdf', '--out', 'keep-ein.pdf', '--keep-ein'],
+    2,
+    { cwd: tmpDir },
+  );
+  if (!keepEinRejected.stderr.includes('Unknown CLI flag') || existsSync(join(tmpDir, 'keep-ein.pdf'))) {
+    throw new Error(`Expected --keep-ein to fail closed with exit 2: ${keepEinRejected.stderr}`);
   }
 
   // Missing Paddle models on scan exits 2 with clear setup guidance

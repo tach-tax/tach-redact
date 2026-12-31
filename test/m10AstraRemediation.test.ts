@@ -151,7 +151,7 @@ describe('M10 v0.4.1 Astra structural remediation (P0-01..09, P1-01..17, P2-01..
       const inputReads = extractPageAmountReads(inPage);
       expect(inputReads).toHaveLength(2);
       const burned = await burnAndRebuildPdf(blankPdf, [inPage], [], [], pdf, canvas, false);
-      const inspection = await inspectOutputDocument(burned.pdfBytes, false, pdf, 1);
+      const inspection = await inspectOutputDocument(burned.pdfBytes, pdf, 1);
       const outReads = extractPageAmountReads({ ...inspection.outPages[0]!, ocrUsed: true }, undefined, { includeInvisibleText: true });
       const recon = reconcileDisplayedAmounts(inputReads, outReads, new Set(), undefined, { pageTransforms: burned.pageTransforms });
       expect(recon.preserved, `rot=${rotDeg}`).toBe(2);
@@ -199,11 +199,11 @@ describe('M10 v0.4.1 Astra structural remediation (P0-01..09, P1-01..17, P2-01..
       { str: '$1,250.0', x: 100, y: 100, w: 40, h: 10, fontSize: 10 },
       { str: '1,234.5678', x: 160, y: 100, w: 50, h: 10, fontSize: 10 },
     ]);
-    const cls = classifyPageTokens(tcPage, { redactEin: false });
+    const cls = classifyPageTokens(tcPage);
     expect(cls[0]!.valueKind).toBe('dollar');
     expect(cls[1]!.valueKind).toBe('dollar');
     expect(cls[2]!.valueKind).toBe('share_count');
-    expect(scanOutputPageIndependently(tcPage, { redactEin: false }).ambiguousCount).toBe(0);
+    expect(scanOutputPageIndependently(tcPage).ambiguousCount).toBe(0);
 
     // P1-06: U+2012 figure dash in amount parsing AND toWinAnsiSafe
     expect(toWinAnsiSafe('\u2012$500.00')).toBe('-$500.00');
@@ -237,7 +237,7 @@ describe('M10 v0.4.1 Astra structural remediation (P0-01..09, P1-01..17, P2-01..
       { str: '$500.00', x: 240, y: 100, w: 36, h: 10, fontSize: 10 },
       { str: ')', x: 280, y: 100, w: 4, h: 10, fontSize: 10 },
     ]);
-    const obs = freezePreservationObligations([frozenPage], { redactEin: false });
+    const obs = freezePreservationObligations([frozenPage]);
     for (const ar of obs.amountReads) {
       expect(Object.isFrozen(ar)).toBe(true);
       if (ar.kind === 'amount') {

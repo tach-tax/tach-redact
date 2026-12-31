@@ -240,4 +240,3 @@ export function collectPdfPaths(root: string): string[] {
 export function checkJsonOutput(target: string, input: string, force: boolean): void {
   validateOutputDestination(target, input, force, 'JSON output');
 }
-

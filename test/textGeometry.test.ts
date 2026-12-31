@@ -114,7 +114,7 @@ describe('locateRange', () => {
 
   it('keeps offsets on both ends of a multi-token match', () => {
     const page = fixture('SSN:000', '00', '1234$85,000');
-    const span = detectPatternSpans(page, { redactEin: false })[0]!;
+    const span = detectPatternSpans(page)[0]!;
     expect(span.textRange).toEqual([
       { tokenIndex: 0, start: 4, end: 7 },
       { tokenIndex: 1, start: 0, end: 2 },
@@ -126,7 +126,7 @@ describe('locateRange', () => {
 
   it('selects only the ZIP+4 suffix, including when it shares a token with the ZIP', () => {
     const page = fixture('Denver,', 'CO', '80301-4455');
-    const span = detectPatternSpans(page, { redactEin: false }).find(s => s.anchorLabel === 'zip_plus4_suffix');
+    const span = detectPatternSpans(page).find(s => s.anchorLabel === 'zip_plus4_suffix');
     expect(span).toMatchObject({ textRange: [{ tokenIndex: 2, start: 5, end: 10 }], value: '-4455',
       bbox: { x: 160, y: 20, w: 50, h: 10 } });
   });
@@ -134,7 +134,7 @@ describe('locateRange', () => {
   it('propagates a repeated identifier inside another token without selecting the amount', () => {
     const source = fixture('SSN:000-00-1234$85,000');
     const page = fixture('ID:000-00-1234/000-00-1234$12.34');
-    const seed = detectPatternSpans(source, { redactEin: false });
+    const seed = detectPatternSpans(source);
     const found = propagateDocumentWide([{ ...page, pageIndex: 1 }], seed);
     expect(found[0]).toMatchObject({ textRange: [{ tokenIndex: 0, start: 3, end: 14 }], value: '000-00-1234' });
     expect(found[1]).toMatchObject({ textRange: [{ tokenIndex: 0, start: 15, end: 26 }], value: '000-00-1234' });
@@ -146,7 +146,7 @@ it('uses native glyph advances when label and digits have different widths', asy
   const font = await doc.embedFont(StandardFonts.Helvetica);
   doc.addPage([288, 180]).drawText('SSN:000-00-1234$85,000', { x: 20, y: 110, font, size: 10 });
   const page = (await pdf.extractPages(await doc.save()))[0]!;
-  const [ssn] = detectPatternSpans(page, { redactEin: false });
+  const [ssn] = detectPatternSpans(page);
   expect(ssn!.bbox.x).toBeCloseTo(20 + font.widthOfTextAtSize('SSN:', 10));
   expect(ssn!.bbox.w).toBeCloseTo(font.widthOfTextAtSize('000-00-1234', 10));
 });
@@ -165,7 +165,7 @@ it('preserves two distinct SSN matches within one token through deduplication an
 
 it('keeps a spatial SSN anchor from swallowing a label or neighboring amount', () => {
   const page = fixture("Employee's", 'SSN:', '000-00-1234$85,000');
-  const span = detectSpatialSpans(page, { redactEin: false }).find(s => s.category === 'SSN');
+  const span = detectSpatialSpans(page).find(s => s.category === 'SSN');
   expect(span).toMatchObject({ value: '000-00-1234', textRange: [{ tokenIndex: 2, start: 0, end: 11 }] });
 });
 
@@ -195,7 +195,7 @@ it('clips surviving geometry to final pixel edges and withholds an amount if ano
   const bytes = await doc.save();
   const pages = await pdf.extractPages(bytes);
   const source = pages[0]!;
-  const spans = detectPatternSpans(source, { redactEin: false });
+  const spans = detectPatternSpans(source);
   const protectedSpans = detectProtectedSpans(source);
   const burned = await burnAndRebuildPdf(bytes, pages, spans, protectedSpans, pdf, canvas, true);
   const bar = burned.burnedBarsByPage.get(0)![0]!;
@@ -220,7 +220,7 @@ it('does not verify a connected glyph that straddles the sensitive and protected
   surface.ctx.fillStyle = 'black';
   surface.ctx.fillRect(155, 20, 10, 9);
   const burned = await burnAndRebuildPdf(new Uint8Array(), [page],
-    detectPatternSpans(page, { redactEin: false }), detectProtectedSpans(page), {
+    detectPatternSpans(page), detectProtectedSpans(page), {
       async extractPages() { return [page]; },
       async renderPageToSurface() { return { surface, scale: 1, pageWidth: 500, pageHeight: 200 }; },
     }, canvas, false);
@@ -308,7 +308,7 @@ it('covers a separated edge digit and flags the adjacent protected amount for re
     return { ...rest, provenance: 'ocr' as const, x: 14, estimatedCharacters: true };
   });
   const estimated = { ...source, tokens };
-  const spans = detectPatternSpans(estimated, { redactEin: false });
+  const spans = detectPatternSpans(estimated);
   const burned = await burnAndRebuildPdf(bytes, [estimated], spans, detectProtectedSpans(estimated), pdf, canvas, true);
   const bar = burned.burnedBarsByPage.get(0)![0]!;
   expect(bar.x + bar.w).toBeGreaterThanOrEqual(146);
@@ -385,7 +385,7 @@ it('uses measured PDF character spacing and falls back when word spacing splits 
   page.pushOperators(setWordSpacing(1));
   page.drawText('A BCD', { x: 20, y: 60, font, size: 10 });
   const [source] = await pdf.extractPages(await doc.save());
-  const [span] = detectPatternSpans(source!, { redactEin: false });
+  const [span] = detectPatternSpans(source!);
   expect(span!.bbox.x).toBeCloseTo(44.8, 5);
   expect(span!.bbox.w).toBeCloseTo(68.2, 5);
   expect(span).toMatchObject({ quality: 'aligned', uncertaintyPt: 0 });
@@ -407,7 +407,7 @@ it('does not pad estimated outer token edges across a word gap into a neighborin
     pageIndex: 0, width: 288, height: 180, isImageOnly: true, ocrUsed: true, rawCharCount: 0,
     tokens: [ssnToken, dateToken],
   };
-  const [span] = detectPatternSpans(page, { redactEin: false });
+  const [span] = detectPatternSpans(page);
   expect(span).toBeDefined();
   const protectedSpans = detectProtectedSpans(page);
   expect(protectedSpans.some(p => p.tokenIndices.includes(1))).toBe(true);

@@ -41,7 +41,6 @@ export interface WitnessPageSurface {
 }
 
 export interface OutputPixelAuditOptions {
-  readonly redactEin: boolean;
   readonly expectedPageCount?: number;
   readonly ner?: {
     readonly adapter: OnnxNerAdapter;
@@ -333,7 +332,7 @@ async function runIndependentOutputNer(
 export async function auditOutputPixels(
   pages: Iterable<WitnessPageSurface> | AsyncIterable<WitnessPageSurface>,
   ocrAdapter: OcrAdapter | OcrEngine,
-  options: OutputPixelAuditOptions,
+  options: OutputPixelAuditOptions = {},
 ): Promise<OutputPixelVerificationResult> {
   const findings: RedactionSpan[] = [];
   const nerFindings: RedactionSpan[] = [];
@@ -431,7 +430,7 @@ export async function auditOutputPixels(
       issues.push(reason);
     };
 
-    const scan = scanOutputPageIndependently(ocrPage, { redactEin: options.redactEin });
+    const scan = scanOutputPageIndependently(ocrPage);
     for (const f of scan.findings) {
       pushFinding(f.category, f.token, `Output pixel witness detected surviving ${f.category} (${f.reason}) on page ${bp.pageIndex + 1}.`);
     }

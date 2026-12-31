@@ -1,6 +1,7 @@
 import { intersectRanges, selection, type TextRange } from './textGeometry.ts';
 import { groupTokensIntoLines, readingGapBetweenTokens } from './geometry.ts';
 import { hasLegalEntitySuffix, isFinancialInstitutionText, isTaxFormBoilerplate } from './protect.ts';
+import { STREET_SUFFIX_WORD_RE } from './captions.ts';
 import { isCorporateEntityText, splitLinesIntoSegments, type LineSegment } from './spatial.ts';
 import { UnigramTokenizer } from './tokenizer.ts';
 import type { OnnxNerAdapter, PageData, PageToken, RedactionCategory, RedactionSpan } from './types.ts';
@@ -244,7 +245,12 @@ function isValidNerSpan(category: 'NAME' | 'STREET_ADDRESS', rawValue: string): 
   const digitCount = (trimmed.match(/\d/g) ?? []).length;
   if (alphaCount < 3 || digitCount > alphaCount * 1.5) return false;
 
-  if (category === 'STREET_ADDRESS' && /^[A-Za-z][A-Za-z .'-]{1,28},?\s+[A-Z]{2}(?:\s+\d{1,5}(?:-\d{1,4})?)?$/.test(trimmed)) return false;
+  if (category === 'STREET_ADDRESS') {
+    if (isTaxFormBoilerplate(trimmed)) return false;
+    const hasStreetSuffix = trimmed.split(/\s+/).some((w) => STREET_SUFFIX_WORD_RE.test(w.replace(/[,.;]+$/, '')));
+    if (!hasStreetSuffix && /^[A-Za-z][A-Za-z .'-]{1,28},?\s+[A-Z]{2}(?:\s+\d{1,5}(?:-\d{1,4})?)?$/.test(trimmed)) return false;
+    if (digitCount === 0 && !hasStreetSuffix) return false;
+  }
 
   if (category === 'NAME') {
     if (digitCount > 0) return false;

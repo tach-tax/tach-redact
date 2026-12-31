@@ -143,7 +143,6 @@ export {
   isValidAbaRouting,
   isValidIban,
   normalizeForPatternDetection,
-  type PatternOptions,
 } from './patterns.ts';
 export {
   computeTextRunGeometry,
@@ -182,7 +181,6 @@ export {
   looksLikePersonName,
   splitLinesIntoSegments,
   type LineSegment,
-  type SpatialOptions,
 } from './spatial.ts';
 export { UnigramTokenizer, type TokenOffset, type TokenWindow } from './tokenizer.ts';
 export {

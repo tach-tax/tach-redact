@@ -15,8 +15,6 @@ const LAST4_SSN_RE = /\b(?:ssn|social\s+security(?:\s+number)?|tin)\s+(?:ending\
 /** OCR-tolerant anchored SSN/TIN matcher (handles extra-digit OCR slips like "SSN: 000-004-1004"). */
 const OCR_ANCHORED_SSN_RE = /\b(?:ssn|tin|social\s+security(?:\s+number)?)\s*[:#-]?\s*(\d{2,4}[-.\s]\d{2,3}[-.\s]\d{3,5}|\d{9})\b/gi;
 const RECIPIENT_TIN_EIN_SHAPE_RE = /\b(?:recipient(?:['’]s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:['’]s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?)|taxpayer\s+id(?:entification)?(?:\s+(?:number|no\.?))?)\s*[:#-]?\s*(\d{2}-\d{7})\b/gi;
-const PAT_PERSON_ROLE_RE = /\b(?:employee|recipient|taxpayer|contractor|partner|shareholder|patient|participant|beneficiary|borrower|student|dependent|spouse|worker|member|client|customer|subscriber|debtor|winner|policyholder|transferor|donor|insured|owner|trustee|proprietor|grantor|fiduciary|payee|individual)(?:['’]s|s)?\b/i;
-const PAT_ISSUER_EIN_PREFIX_RE = /\b(?:employer|payer|filer|lender|issuer|partnership|corporation|withholding\s+agent|plan\s+administrator|mortgagee|creditor)(?:['’]s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|ein|id(?:entification)?(?:\s*(?:number|no\.?|#))?(?:\s*\(\s*ein\s*\))?)\s*[:#]?\s*$/i;
 const PAT_STRUCTURAL_NO_PREFIX_RE = /\b(?:omb|cat\.?|form|page|copy|box|line|part|schedule|section|sec\.?|cusip|isin)\s*$/i;
 const PAT_COUNT_OF_RE = /\b(?:total\s+)?(?:number|no\.?|num\.?)\s+of\b/i;
 const LABELLED_NON_EMPLOYER_ID_RE = /(?:^|\s)((?:[A-Za-z][A-Za-z.'’-]{0,20}\s+){0,2}(?:(?:employee|participant|worker|member|client|patient|student|subscriber|beneficiary|contractor|partner|shareholder|user|staff|personnel|customer|account|acct|emp|cust|part|payroll|badge|clock|taxpayer|recipient|borrower|vendor)id\b|id(?:entification(?:\s*(?:number|no\.?|#))?|entifier)?(?:\s*\(\s*ein\s*\))?|ein|tin|ssn|itin|no\.?|nbr\.?|num(?:ber)?|badge|clock|code)|\b(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#))\s*[:#]?\s*([-+]?(?:\d{2}-\d{7}|\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?[-+]?|\d{2,8}\.\d{2,6}[-+]?))(?=\s|$|[,;.)])/gi;
@@ -154,9 +152,6 @@ export function isPlausibleAccountValue(val: string): boolean {
   return digits >= 2 && digitOrMask >= 4;
 }
 
-export interface PatternOptions {
-  readonly redactEin: boolean;
-}
 
 function hasNearbySsnLabelForTokens(page: PageData, toks: readonly PageToken[]): boolean {
   const first = toks[0];
@@ -202,7 +197,6 @@ function detectSsnAndEinOnLine(
   normText: string,
   confusableText: string,
   page: PageData,
-  options: PatternOptions,
   out: RedactionSpan[],
   counter: { n: number },
 ): void {
@@ -270,9 +264,6 @@ function detectSsnAndEinOnLine(
   for (const m of anchoredScanSrc.matchAll(OCR_ANCHORED_SSN_RE)) {
     const full = m[0];
     const val = m[1] ?? '';
-    const beforeLabel = normText.slice(Math.max(0, (m.index ?? 0) - 24), (m.index ?? 0) + full.length).toLowerCase();
-    const isPayerSide = /\b(?:payer|employer|filer|lender)\b/.test(beforeLabel);
-    if (!options.redactEin && isPayerSide && /^\d{2}-\d{7}$/.test(val)) continue;
     if (!page.ocrUsed && !/^\d{9}$/.test(val) && !/^\d{2}-\d{7}$/.test(val)) continue;
     const start = (m.index ?? 0) + full.lastIndexOf(val);
     const toks = tokensForCharRange(line, start, start + val.length);
@@ -314,14 +305,12 @@ function detectSsnAndEinOnLine(
       0.95, 'anchored_ssn');
   }
 
-  if (options.redactEin) {
-    for (const m of normText.matchAll(EIN_RE)) {
-      const full = m[0];
-      const idx = m.index ?? 0;
-      const prefix = m[1] ?? '';
-      const conf = INVALID_EIN_PREFIXES.has(prefix) ? 0.72 : 0.93;
-      pushMatch(out, counter, line, idx, idx + full.length, 'EIN', conf);
-    }
+  for (const m of normText.matchAll(EIN_RE)) {
+    const full = m[0];
+    const idx = m.index ?? 0;
+    const prefix = m[1] ?? '';
+    const conf = INVALID_EIN_PREFIXES.has(prefix) ? 0.72 : 0.93;
+    pushMatch(out, counter, line, idx, idx + full.length, 'EIN', conf);
   }
 }
 
@@ -361,7 +350,7 @@ function detectZipPlus4Suffixes(page: PageData, line: TextLine, out: RedactionSp
  * Layer 1: Pure-TS deterministic regex + checksum recognizers over page text lines.
  * Preserves synthetic SSNs (000/666/9xx); validity rules only adjust confidence score.
  */
-export function detectPatternSpans(page: PageData, options: PatternOptions): RedactionSpan[] {
+export function detectPatternSpans(page: PageData): RedactionSpan[] {
   const lines = groupTokensIntoLines(page.tokens);
   const out: RedactionSpan[] = [];
   const counter = { n: 0 };
@@ -390,7 +379,7 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
     const normText = normalizeForPatternDetection(rawText);
     const confusableText = buildConfusableLineView(line);
 
-    detectSsnAndEinOnLine(line, normText, confusableText, page, options, out, counter);
+    detectSsnAndEinOnLine(line, normText, confusableText, page, out, counter);
     detectZipPlus4Suffixes(page, line, out, counter);
 
     for (const m of rawText.matchAll(EMAIL_RE)) {
@@ -441,16 +430,11 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       const mStart = m.index ?? 0;
       const start = mStart + full.lastIndexOf(val);
       const prefixBeforeVal = normText.slice(Math.max(0, mStart - 36), start);
-      const valIsEinShape = /^\d{2}-\d{7}$/.test(val);
+      if (/^\d{2}-\d{7}$/.test(val)) continue;
       if (PAT_COUNT_OF_RE.test(prefixBeforeVal) || PAT_COUNT_OF_RE.test(lbl)) continue;
-      if (/\bcode\s*$/i.test(lbl) && !PAT_PERSON_ROLE_RE.test(lbl) && !/\b(?:payroll|staff|personnel|badge|clock|pin|user|vendor)\b/i.test(lbl)) continue;
-      const firstValTok = tokensForCharRange(line, start, start + val.length)[0];
-      const aboveLbl = firstValTok ? columnCaptionAbove(lines, li, firstValTok) : '';
-      const hasPersonRole = PAT_PERSON_ROLE_RE.test(prefixBeforeVal) || PAT_PERSON_ROLE_RE.test(aboveLbl);
-      if (valIsEinShape && !hasPersonRole && PAT_ISSUER_EIN_PREFIX_RE.test(prefixBeforeVal)) continue;
+      if (/\bcode\s*$/i.test(lbl) && !/\b(?:employee|recipient|taxpayer|contractor|partner|shareholder|patient|participant|beneficiary|borrower|student|dependent|spouse|worker|member|client|customer|subscriber|payroll|staff|personnel|badge|clock|pin|user|vendor)\b/i.test(lbl)) continue;
       if (/^(?:no\.?|nbr\.?|num(?:ber)?)$/i.test(lbl) && PAT_STRUCTURAL_NO_PREFIX_RE.test(normText.slice(Math.max(0, mStart - 16), mStart))) continue;
       if (/\b(?:omb|cat\.?|form|page|copy|box|line|part|schedule|cusip|isin)\s+(?:no\.?|number|id)\b/i.test(lbl)) continue;
-      if (valIsEinShape && !hasPersonRole && /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+(?:state\s+)?(?:id|tin|ein)/i.test(lbl)) continue;
       const toks = tokensForCharRange(line, start, start + val.length);
       if (toks.length === 0 || !tokensInSameSegment(toks)) continue;
       const labelToks = tokensForCharRange(line, mStart, start);

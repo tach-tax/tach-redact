@@ -145,17 +145,17 @@ describe('patterns.ts deterministic recognizers (incl. RC-5 OCR tolerances)', ()
       { text: 'alex.vance@example.test (415) 555-0192', x: 40, y: 140 },
     ]);
 
-    const defaultSpans = detectPatternSpans(page, { redactEin: false });
+    const defaultSpans = detectPatternSpans(page);
     const cats = defaultSpans.map((s) => s.category);
     expect(cats.filter((c) => c === 'SSN').length).toBe(4);
     expect(cats.filter((c) => c === 'ITIN').length).toBe(1);
-    expect(cats.filter((c) => c === 'EIN').length).toBe(0);
+    expect(cats.filter((c) => c === 'EIN').length).toBe(1);
     expect(cats.filter((c) => c === 'DOB').length).toBe(1);
     expect(cats.filter((c) => c === 'ACCOUNT_NUMBER').length).toBe(6);
     expect(cats.filter((c) => c === 'EMAIL').length).toBe(1);
     expect(cats.filter((c) => c === 'PHONE').length).toBe(1);
 
-    const withEin = detectPatternSpans(page, { redactEin: true });
+    const withEin = detectPatternSpans(page);
     expect(withEin.filter((s) => s.category === 'EIN').length).toBe(1);
 
     // RC-5a & RC-5c: OCR 3-3-4 SSN slip & interior-space split account ID
@@ -167,7 +167,7 @@ describe('patterns.ts deterministic recognizers (incl. RC-5 OCR tolerances)', ()
       0,
       true,
     );
-    const ocrSpans = detectPatternSpans(ocrPage, { redactEin: false });
+    const ocrSpans = detectPatternSpans(ocrPage);
     expect(ocrSpans.some((s) => s.category === 'SSN' && s.value === '000-004-1004')).toBe(true);
     expect(ocrSpans.some((s) => s.category === 'ACCOUNT_NUMBER' && s.value === 'SRB-101 0-2025')).toBe(true);
   });
@@ -184,7 +184,7 @@ describe('spatial.ts + propagate.ts + geometry.ts (RC-1, RC-2, RC-3, RC-5)', () 
       { text: '410 Terry Ave N', x: 40, y: 214 },
     ]);
 
-    const spatial = detectSpatialSpans(page, { redactEin: false });
+    const spatial = detectSpatialSpans(page);
     const names = spatial.filter((s) => s.category === 'NAME').map((s) => s.value);
     expect(names).toContain('Sam & Taylor Chen');
     expect(names).toContain('Casey Morgan');
@@ -205,7 +205,7 @@ describe('spatial.ts + propagate.ts + geometry.ts (RC-1, RC-2, RC-3, RC-5)', () 
         value: '410 Terry Ave N',
       },
     ];
-    const issuerSet = collectIssuerOwnedTokenIndices(page, false);
+    const issuerSet = collectIssuerOwnedTokenIndices(page);
     const recovered = recoverNamesAboveStreetAddresses(page, seedWithAddr, issuerSet);
     expect(recovered.some((s) => s.category === 'NAME' && s.value === 'Jordan Blake')).toBe(true);
   });
@@ -228,7 +228,7 @@ describe('spatial.ts + propagate.ts + geometry.ts (RC-1, RC-2, RC-3, RC-5)', () 
       1,
     );
 
-    const seed = detectSpatialSpans(p1, { redactEin: false });
+    const seed = detectSpatialSpans(p1);
     expect(seed.some((s) => s.category === 'NAME' && s.value === 'ROSE BOND')).toBe(true);
     expect(seed.some((s) => s.category === 'STREET_ADDRESS' && s.value === '118 OAK RIDGE LANE')).toBe(true);
 
@@ -309,7 +309,7 @@ describe('v3 regressions: Property: inline address, tilted OCR name/street recov
       { text: 'Property: 2910 Tennyson St, Denver, CO 80212', x: 40, y: 40 },
       { text: 'Property Taxes: ,000.00', x: 40, y: 60 },
     ]);
-    const spans = detectSpatialSpans(page, { redactEin: false });
+    const spans = detectSpatialSpans(page);
     expect(spans.some((s) => s.category === 'STREET_ADDRESS' && (s.value ?? '').includes('2910 Tennyson St'))).toBe(true);
     expect(spans.some((s) => (s.value ?? '').includes('5,000'))).toBe(false);
   });
@@ -388,7 +388,7 @@ describe('Recipient columns', () => {
         { text: address, x: 225, y: 25 },
         { text: '$3,665.21', x: 490, y: 25 },
       ]);
-      expect(detectSpatialSpans(page, { redactEin: false }).filter(s => s.category === 'STREET_ADDRESS'))
+      expect(detectSpatialSpans(page).filter(s => s.category === 'STREET_ADDRESS'))
         .toMatchObject([{ value: address }]);
     },
   );
@@ -405,7 +405,7 @@ describe('Recipient columns', () => {
       { text: 'SSN0 0 0001 885,000', x: 20, y: 33 },
       { text: '$92.40', x: 250, y: 33 },
     ], 0, true);
-    expect(inspectSpatialFields(page, { redactEin: false }).ambiguous).toBe(true);
+    expect(inspectSpatialFields(page).ambiguous).toBe(true);
     const damaged = makePageFromLines([
       { text: 'Payee TIN', x: 20, y: 12 },
       { text: 'Unclear', x: 20, y: 33 },
@@ -413,7 +413,7 @@ describe('Recipient columns', () => {
     ], 0, true);
     expect(inspectSpatialFields({
       ...damaged, tokens: damaged.tokens.map(t => ({ ...t, recognitionConfidence: 25 })),
-    }, { redactEin: false }).ambiguous).toBe(true);
+    }).ambiguous).toBe(true);
   });
 
   it('detects a partial SSN in an aligned column when the header was unreadable', () => {
@@ -423,7 +423,7 @@ describe('Recipient columns', () => {
         { text: '$1,234.56', x: 200, y: 35 + i * 20 },
       ]), 0, true,
     );
-    expect(inspectSpatialFields(page, { redactEin: false }).ambiguous).toBe(true);
+    expect(inspectSpatialFields(page).ambiguous).toBe(true);
   });
 
   it('keeps following the SSN column past the first rows beside money without touching neighboring CUSIPs', () => {
@@ -437,7 +437,7 @@ describe('Recipient columns', () => {
         { text: '037833100', x: 400, y: 32 + i * 18 },
       ]).flat(),
     ], 0, true);
-    const spans = detectSpatialSpans(page, { redactEin: false });
+    const spans = detectSpatialSpans(page);
     const ids = spans.filter(s => s.category === 'SSN');
     expect(ids).toHaveLength(16);
     expect(ids.at(-1)?.value).toBe('0 0 0 8 9 6 7 8 9');
@@ -452,7 +452,7 @@ it('redacts a single OCR word after a recipient label without taking the next fi
     { text: '$1,200.00', x: 250, y: 40 },
     { text: 'Recipient: SSN: 000-01-1234', x: 20, y: 70 },
   ], 0, true);
-  const names = detectSpatialSpans(page, { redactEin: false }).filter(s => s.category === 'NAME');
+  const names = detectSpatialSpans(page).filter(s => s.category === 'NAME');
   expect(names.map(s => s.value)).toEqual(['JORDANRIVERA']);
   expect(expandTiltedOcrNames(page, names, new Set())).toEqual([]);
 });
@@ -464,10 +464,10 @@ it.each(['Recipientname:', 'Recipient name:'])('masks the value below OCR header
     { text: 'Robin Sparrow', x: 30, y: 68 },
     { text: '$2,340.00', x: 30, y: 95 },
   ], 0, true);
-  const names = detectSpatialSpans(page, { redactEin: false }).filter(s => s.category === 'NAME');
+  const names = detectSpatialSpans(page).filter(s => s.category === 'NAME');
   expect(names.map(s => s.value)).toEqual(['Robin Sparrow']);
   const burned = { ...page, tokens: page.tokens.filter(t => t.y !== 68) };
-  expect(detectSpatialSpans(burned, { redactEin: false }).filter(s => s.category === 'NAME')).toEqual([]);
+  expect(detectSpatialSpans(burned).filter(s => s.category === 'NAME')).toEqual([]);
 });
 
 it('preserves Street as a surname before a separate address label', () => {
@@ -475,6 +475,6 @@ it('preserves Street as a surname before a separate address label', () => {
     { text: 'Recipient name: Alex Street', x: 30, y: 50 },
     { text: 'Address:', x: 230, y: 50 },
   ], 0, true);
-  const names = detectSpatialSpans(page, { redactEin: false }).filter(s => s.category === 'NAME');
+  const names = detectSpatialSpans(page).filter(s => s.category === 'NAME');
   expect(names.map(s => s.value)).toContain('Alex Street');
 });

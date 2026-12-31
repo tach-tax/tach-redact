@@ -283,7 +283,7 @@ describe('M10 v0.4.1 Round-2 sign-off regressions (Opus 5.6 + Codex Astra 6.3)',
         const inputReads = extractPageAmountReads(inPage);
         expect(inputReads, `rot=${rotDeg}`).toHaveLength(2);
         const burned = await burnAndRebuildPdf(blankPdf, [inPage], [], [], pdf, canvas, false);
-        const inspection = await inspectOutputDocument(burned.pdfBytes, false, pdf, 1);
+        const inspection = await inspectOutputDocument(burned.pdfBytes, pdf, 1);
         expect(inspection.textAmbiguousCount, `P1-05 rot=${rotDeg}`).toBe(0);
         const outReads = extractPageAmountReads(
           { ...inspection.outPages[0]!, ocrUsed: true },
@@ -325,7 +325,7 @@ describe('M10 v0.4.1 Round-2 sign-off regressions (Opus 5.6 + Codex Astra 6.3)',
         tokens: [{ str: '$500.00', x: 40, y: 100, w: 36, h: 10, fontSize: 10, page: 0, tokenIndex: 0 }],
       };
       const mutableReads = structuredClone(extractPageAmountReads(pg));
-      const obligations = freezePreservationObligations([{ ...pg, amountReads: mutableReads }], { redactEin: false });
+      const obligations = freezePreservationObligations([{ ...pg, amountReads: mutableReads }]);
       if (mutableReads[0]?.kind === 'amount') (mutableReads[0].amount as { cents: number }).cents = 999999;
       expect(obligations.amountReads[0]?.kind === 'amount' ? obligations.amountReads[0].amount.cents : null).toBe(50000);
       expect(Object.isFrozen(obligations.amountReads[0])).toBe(true);
@@ -459,7 +459,6 @@ describe('M10 v0.4.1 Round-2 sign-off regressions (Opus 5.6 + Codex Astra 6.3)',
             { str: '12-3456789', x: 116, y: 340, w: 52, h: 10, fontSize: 10, page: 0, tokenIndex: 5 },
           ],
         },
-        { redactEin: false },
       );
       expect(wScan.findings.some((f) => f.category === 'STREET_ADDRESS')).toBe(true);
       expect(wScan.findings.some((f) => f.category === 'ACCOUNT_NUMBER')).toBe(true);

@@ -1,3 +1,4 @@
+import { extractPayeeOrPreparedNameRange, isPureCityStateZip } from './captions.ts';
 import { intersectRanges, selection, wholeToken } from './textGeometry.ts';
 import {
   bboxFromToken,
@@ -258,8 +259,9 @@ function stripTrailingNonNameTokens(tokens: readonly PageToken[]): PageToken[] {
     const raw = t.str.trim();
     if (
       /^\d/.test(raw) ||
+      /^(?:[-+(]?\$|us\$|usd\b)/i.test(raw) ||
       /^X{3,}/i.test(raw) ||
-      /^(?:ptin|ein|ssn|tin|firm'?s?|relationship|daughter|son|child|spouse|parent|dependent|box|line|phone|email|dob|date)$/i.test(
+      /^(?:ptin|ein|ssn|tin|firm'?s?|relationship|daughter|son|child|spouse|parent|dependent|box|line|phone|email|dob|date|total|amount|in|for|by|on|at)$/i.test(
         raw.replace(/[:.,]+$/, ''),
       )
     ) {
@@ -503,7 +505,7 @@ function addSpatialSpan(
   tokens: readonly PageToken[],
   confidence: number,
   anchorLabel: string,
-  match?: RegExpExecArray,
+  match?: { readonly index: number; readonly 0: string },
 ): void {
   if (tokens.length === 0) return;
   const normalized = normalizeForPatternDetection(tokens.map(t => t.str).join(' '));
@@ -720,8 +722,9 @@ function resolveAnchorValue(
   if (rule.category === 'STREET_ADDRESS') {
     const isExplicitAddrValue = (t: string): boolean => {
       const s = t.trim();
-      if (s.length < 3 || s.startsWith('(') || CITY_STATE_ZIP_RE.test(s) || DOLLAR_LIKE_RE.test(s)) return false;
-      if (/^\[REDACTED:/i.test(s) || /^(?:n\/a|none|see\s+instructions|box\s+\d|line\s+\d|city(?:\s+or|,)?\s*town|state|zip|country|foreign|if\s+same|mortgage\s*\(?see\s+instructions)/i.test(s)) return false;
+      if (s.length < 3 || s.startsWith('(') || isPureCityStateZip(s) || DOLLAR_LIKE_RE.test(s)) return false;
+      if (/^\[REDACTED:/i.test(s) || /^(?:n\/a|none|see\s+instructions|box\s+\d|line\s+\d|city(?:\s+or|,)?\s*town|state|zip|country|foreign|if\s+same|(?:securing\s+)?mortgage\s*\(?see\s+instructions)/i.test(s)) return false;
+      if (/^\d{1,2}[a-z]?\s+(?:mortgage|origination|acquisition|refund|points|number\s+of|outstanding|property\s+tax|other|wages|federal|state|local|social|medicare|total|qualified|ordinary|interest|nonemployee|gross|taxable|box\b)/i.test(s)) return false;
       if (!looksLikeStreetLine(s) && /^\d{1,2}[a-z]?\s+[A-Za-z]/.test(s)) return false;
       if (/\b(?:number\s+and\s+street|apt\.?\s*no|if\s+you\s+have|p\.?o\.?\s*box,?\s*see|city(?:\s+or|,)?\s*town|state\s+or\s+province|foreign\s+postal\s+code|securing\s+mortgage|same\s+as|check\s+if|mailing\s+address|street\s+address|home\s+address|entered\s+in\s+box\s+8|box\s+is\s+checked)\b/i.test(s)) return false;
       if (looksLikeStreetLine(s)) return true;
@@ -742,6 +745,7 @@ function resolveAnchorValue(
     for (const b of below) {
       if (isExplicitAddrValue(b.text)) {
         addSpatialSpan(out, counter, anchor.page, 'STREET_ADDRESS', b.tokens, 0.92, rule.id);
+        if (CITY_STATE_ZIP_RE.test(b.text.trim())) break;
       } else if (CITY_STATE_ZIP_RE.test(b.text.trim())) {
         break;
       }
@@ -1092,12 +1096,8 @@ function detectUnanchoredAddressBlocks(
   }
 }
 
-export interface SpatialOptions {
-  readonly redactEin: boolean;
-}
-
 /**
- * Returns all token indices inside issuer/employer/payer blocks when redactEin is false so ONNX NER
+ * Returns all token indices inside corporate issuer/employer/payer blocks so ONNX NER
  * never over-redacts payer identity.
  *  - Stops issuer block collection at the FIRST City/State/ZIP line so employee PII below can
  *    never be swallowed even if the employee label is OCR-mangled.
@@ -1164,7 +1164,7 @@ function collectPositiveIssuerBlockSegments(
   return kept;
 }
 
-export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolean): Set<number> {
+export function collectIssuerOwnedTokenIndices(page: PageData): Set<number> {
   const owned = new Set<number>();
   const lines = groupTokensIntoLines(page.tokens);
   const segments = splitLinesIntoSegments(lines, page.width);
@@ -1177,12 +1177,6 @@ export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolea
       if (matched.rule.allowAddressBelow) {
         for (const child of collectPositiveIssuerBlockSegments(seg, segments, false)) {
           for (const t of child.tokens) owned.add(t.tokenIndex);
-        }
-      } else if (!redactEin && !/\b\d{2}-\d{7}\b/.test(seg.text)) {
-        for (const child of findSegmentsBelow(seg, segments, 1, false, false)) {
-          if (/\b\d{2}-\d{7}\b/.test(child.text)) {
-            for (const t of child.tokens) owned.add(t.tokenIndex);
-          }
         }
       }
       continue;
@@ -1315,11 +1309,11 @@ function inspectIdentifierColumns(page: PageData, lines: readonly TextLine[], se
 }
 
 /** Layer 2: 2D Box-Anchor + Inline Key-Value + Column-Table Spatial Engine over a single page. */
-export function detectSpatialSpans(page: PageData, options: SpatialOptions): RedactionSpan[] {
-  return inspectSpatialFields(page, options).spans;
+export function detectSpatialSpans(page: PageData): RedactionSpan[] {
+  return inspectSpatialFields(page).spans;
 }
 
-export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
+export function inspectSpatialFields(page: PageData) {
   const lines = groupTokensIntoLines(page.tokens);
   const segments = splitLinesIntoSegments(lines, page.width);
   const out: RedactionSpan[] = [];
@@ -1331,23 +1325,12 @@ export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
   }
 
   for (const seg of segments) {
+    const payeeHit = extractPayeeOrPreparedNameRange(seg.text);
+    if (payeeHit !== null && !isCorporateEntityText(payeeHit.value)) {
+      addSpatialSpan(out, counter, seg.page, 'NAME', seg.tokens, 0.94, 'payee_name', { index: payeeHit.start, 0: payeeHit.value });
+    }
     if (isNumericOrTabularSegment(seg)) continue;
     const matches = matchAllAnchorRulesInSegment(seg, page.ocrUsed);
-    const payeeMatch = /\b(?:pay(?:able)?\s+to(?:\s+the\s+order\s+of)?|payee|prepared\s+for)\s*[:#–—-]?\s+([A-Z][a-zA-Z'’-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z'’-]+)(?=\s*(?:$|\$|\d|,|;|\||—|-|\s+(?:by|for|on|at|amount)\b))/i.exec(seg.text);
-    if (payeeMatch?.[1] && !isCorporateEntityText(payeeMatch[1])) {
-      const nameStart = (payeeMatch.index ?? 0) + payeeMatch[0].lastIndexOf(payeeMatch[1]);
-      const nameEnd = nameStart + payeeMatch[1].length;
-      let pos = 0;
-      const pToks: PageToken[] = [];
-      for (const t of seg.tokens) {
-        const ti = seg.text.indexOf(t.str, pos);
-        const ts = ti >= 0 ? ti : pos;
-        const te = ts + t.str.length;
-        pos = te;
-        if (te > nameStart && ts < nameEnd) pToks.push(t);
-      }
-      if (pToks.length > 0) addSpatialSpan(out, counter, seg.page, 'NAME', pToks, 0.94, 'payee_name');
-    }
     if (matches.length === 0) {
       if (((t: string) => !ISSUER_ROLE_NAME_EXCL_RE.test(t) && STANDALONE_PERSON_ROLE_SEG_RE.test(t))(seg.text.trim())) {
         resolveAnchorValue(STANDALONE_PERSON_ROLE_RULE, seg, segments, page.ocrUsed, out, counter, []);
@@ -1358,7 +1341,7 @@ export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
     for (const matched of matches) {
       if (matched.rule.id === 'recipient_address' && (/\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+name\b/i.test(seg.text) || /\bif\s+address(?:\s+or\s+description)?\s+of\s+property\s+securing\s+mortgage\b|\bis\s+the\s+same\s+as\b|\bthe\s+box\s+is\s+checked\b|\bentered\s+in\s+box\s+8\b/i.test(seg.text))) continue;
       if (matched.rule.isIssuerSide) {
-        if (matched.rule.id === 'issuer_ein' && options.redactEin) continue;
+        if (matched.rule.id === 'issuer_ein') continue;
         issuerOwnedSegments.add(matched.subSegment);
         // Stop issuer block at first City/State/ZIP line; NEVER let `issuer_ein` swallow recipient lines below!
         if (matched.rule.allowAddressBelow) {

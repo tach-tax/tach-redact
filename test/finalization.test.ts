@@ -230,7 +230,7 @@ describe('Final document and raster ownership', () => {
     const burned = await burnAndRebuildPdf(
       bytes, await pdf.extractPages(bytes), [mask(15, 55, 120, 18)], [], pdf, canvas, true,
     );
-    const insp = await core.inspectOutputDocument(burned.pdfBytes, false, pdf);
+    const insp = await core.inspectOutputDocument(burned.pdfBytes, pdf);
     const audit = core.reconcileOutputAudit(
       insp, [{ ...mask(10, 10, 30, 12), value: '東京太郎' }], [],
       { redactedText: '東京太郎', pixelVerificationRun: true, visualBarsVerified: true, barStraddleClean: true },

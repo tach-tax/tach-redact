@@ -35,7 +35,6 @@ export interface ParsedCliArgs {
   readonly previewOut?: string;
   readonly includeFilenames: boolean;
   readonly textOut?: string;
-  readonly redactEin: boolean;
   readonly enableNer: boolean;
   readonly modelDir?: string;
   readonly ocrDataPath?: string;
@@ -74,8 +73,6 @@ const HELP_TEXT = [
   '  --report-json             Emit JSON redaction summary to stdout (neutral file IDs, counts, boxes, assurance)',
   '  --include-filenames       Include original input/output filenames in reports (omitted by default)',
   '  --text-out <path>         Write verified audited plain text file or directory',
-  '  --redact-ein              Redact all EINs (default in v0.5.0)',
-  '  --keep-ein                Keep explicitly labelled employer/payer/lender EINs visible',
   '  --no-ner                  Disable local ONNX NER layer (assurance -> review, privacyUncertain: true)',
   '  --model-dir <dir>         Directory containing Mozilla/smart-pii-redactor-v1-onnx assets',
   '  --ocr-engine <engine>     paddle (default, run tach-redact setup) or tesseract',
@@ -106,7 +103,6 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let reportJson = false;
   let includeFilenames = false;
   let textOut: string | undefined;
-  let redactEin = true;
   let enableNer = true;
   let modelDir: string | undefined;
   let ocrDataPath: string | undefined;
@@ -151,10 +147,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       if (val === undefined) throw new CliUsageError('--text-out requires a path argument.');
       textOut = val;
       i += 1;
-    } else if (arg === '--redact-ein') {
-      redactEin = true;
-    } else if (arg === '--keep-ein') {
-      redactEin = false;
+
     } else if (arg === '--no-ner') {
       enableNer = false;
     } else if (arg === '--no-pixel-verify') {
@@ -215,7 +208,6 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     reportJson,
     includeFilenames,
     ...(textOut !== undefined ? { textOut } : {}),
-    redactEin,
     enableNer,
     ...(modelDir !== undefined ? { modelDir } : {}),
     ...(ocrDataPath !== undefined ? { ocrDataPath } : {}),
@@ -406,8 +398,14 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     const absOutRoot = resolve(parsed.out);
     const inputIsDir = statSync(parsed.input).isDirectory();
     validateOutputDestination(absPreview, onlyJob.inputPath, parsed.force, 'preview PDF');
+    if (inputIsDir && isPathInsideOrSameDir(resolve(parsed.input), absPreview)) {
+      throw new OutputPathError('Refusing to write preview inside input directory: --preview-out must be outside input directory.');
+    }
     if (isSameRealPathOrInode(absPreview, absOutRoot) || (inputIsDir && isPathInsideOrSameDir(absOutRoot, absPreview))) {
       throw new OutputPathError('Refusing to write colliding paths: --preview-out must be distinct from and outside --out.');
+    }
+    if (parsed.layoutJson !== undefined && (isSameRealPathOrInode(absPreview, resolve(parsed.layoutJson)) || (inputIsDir && isPathInsideOrSameDir(resolve(parsed.layoutJson), absPreview)))) {
+      throw new OutputPathError('Refusing to write colliding paths: --preview-out must be distinct from and outside --layout-json.');
     }
     if (isSameRealPathOrInode(absPreview, onlyJob.outputPath)) {
       throw new OutputPathError('Refusing to write colliding paths: --preview-out must differ from output PDF path.');
@@ -458,6 +456,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         if (wf === job.outputPath) return job.safeOutputLabel;
         if (job.textOutPath !== undefined && wf === job.textOutPath) return job.safeTextLabel ?? 'output.txt';
         if (layoutPath !== undefined && wf === layoutPath) return `${job.fileId}.layout.json`;
+        if (parsed.previewOut !== undefined && wf === resolve(parsed.previewOut)) return 'preview';
         return 'output';
       };
       try {
@@ -466,7 +465,6 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           job.inputPath,
           job.outputPath,
           {
-            redactEin: parsed.redactEin,
             ocrMode: parsed.ocrMode,
             enableNer: parsed.enableNer,
             verifyOutputPixels: parsed.verifyOutputPixels,
