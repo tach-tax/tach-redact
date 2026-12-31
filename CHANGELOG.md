@@ -4,9 +4,18 @@ All notable changes to `@tach-tax/redact` are documented in this file.
 
 ## [Unreleased]
 
-## [0.4.1] - 2026-12-30
+## [0.5.0] - 2026-12-31
 
-### Security, Correctness & Architecture (M10 Hardening)
+### Breaking Changes (Redaction-First Contract)
+- **Removed structured tax interpretation from `@tach-tax/redact`:** Deleted `prepareAuditedDocument`, `extractFormBoxReads`, `formatAuditedFiguresText`, `FORM_MANIFESTS`, `resolveDocumentCalendarYear`, `extractPageYearTokens`, `PreparedDocument`, `PreparedField`, `BoxRead`, and the `tach-redact prepare` CLI subcommand (`--approve`, `--out-json`). `@tach-tax/redact` focuses strictly on trustworthy local PII redaction and faithful preservation of rendered pixels and audited text, leaving tax interpretation to downstream reasoning agents and tax engines.
+- **Redact ALL EINs by default (`redactEin: true`):** Core (`redactPdf`), CLI (`tach-redact`), Node helpers (`redactPdfBufferNode`, `redactPdfFile`), and the browser Web Worker (`@tach-tax/redact/worker`) now redact all EINs by default (pass `--keep-ein` or `{ redactEin: false }` to explicitly keep labelled employer/payer/lender EINs; bare `EIN` labels can never authorize disclosure).
+- **Strict CLI `--out` isolation:** `tach-redact <in> --out <out>` now writes `--out` **only** when the verdict is `verified`. Fidelity-only `review` runs never write to `--out` (pass a separate `--preview-out <path>` for local non-verified inspection).
+
+### Added & Hardened (M10 Privacy, Fidelity & Export Isolation)
+- **Explicit allowlisted agent export (`buildAgentExport`):** Returns a frozen, allowlisted `AgentHandoffArtifact` (`verdict`, neutral `filename`, `pdf`, `pageCount`, optional `auditedText`) strictly bound to `verified` sealed bytes — excluding local original previews, source filenames/paths, raw OCR, and internal reports.
+
+### Security, Correctness & Architecture (M10 Hardening — included in 0.5.0)
+
 - **REDACT-S1 (Positive disclosure & independent witness):** Enforced AST-verified witness independence (`outputWitness.ts`, `outputAudit.ts`, `witnessChecks.ts`, `pdfStructure.ts`), evidence-outranks-exemptions for non-employer ID labels (including signed/decimal/EIN/offset-column shapes), spelled-out and anchored property addresses, tax-vocabulary role names, and case-insensitive compound surname reconciliation.
 - **REDACT-S2 (Canonical monetary syntax & sign ownership):** Modularized `displayedAmount.ts` (`moneySyntax.ts`, `amountOwnership.ts`, `signInk.ts`, `amountReconciliation.ts`), adding `USD`/`US$` currency prefix handling, unified raster/textual sign-uncertainty envelopes, trailing accounting markers (`CR`/`DR`/`(loss)`), split-token accounting and fractional-cent handling, exact emitted-run reconciliation across 0°/90°/180°/270° rotations, and deep-frozen preservation obligations.
 - **REDACT-S3/S4 (Manifest ownership & multi-form isolation):** Extracted `manifestAnchors.ts`, `formCells.ts`, `formFooters.ts`, and `prepare.ts` with 2D manifest partitioning, pre-region atomic amount extraction, 1099-INT/1099-DIV/1099-NEC Box 4 extraction, value-column header & pre-printed `$` handling, segment-level/wrapped reference filtering, and upright reading-frame projection for rotated pages.

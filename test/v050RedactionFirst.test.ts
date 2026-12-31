@@ -1,0 +1,374 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createNodeAdapters, parseCliArgs, redactPdfFile, runCli } from '../src/cli/index.ts';
+import * as coreApi from '../src/core/index.ts';
+import { buildAgentExport } from '../src/core/finalize.ts';
+import { detectPageFormInstances } from '../src/core/forms.ts';
+import { redactPdf } from '../src/core/pipeline.ts';
+
+interface PdfItem { readonly text: string; readonly x?: number; readonly y?: number; readonly size?: number; }
+interface PdfRect { readonly x: number; readonly y: number; readonly w: number; readonly h: number; readonly border?: number; readonly gray?: number; }
+
+async function buildPdf(items: readonly PdfItem[], rects: readonly PdfRect[] = []): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage([612, 792]);
+  for (const r of rects) {
+    const c = rgb(r.gray ?? 0, r.gray ?? 0, r.gray ?? 0);
+    if (r.border) page.drawRectangle({ x: r.x, y: r.y, width: r.w, height: r.h, borderColor: c, borderWidth: r.border });
+    else page.drawRectangle({ x: r.x, y: r.y, width: r.w, height: r.h, color: c });
+  }
+  for (const it of items) {
+    page.drawText(it.text, { x: it.x ?? 40, y: 792 - (it.y ?? 200), size: it.size ?? 10, font, color: rgb(0, 0, 0) });
+  }
+  return new Uint8Array(await doc.save());
+}
+
+const W2_BASE: readonly PdfItem[] = [
+  { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 42, size: 12 },
+  { text: "Employee's social security number: 900-00-1234", x: 40, y: 80 },
+  { text: "Employee's name: JORDAN RIVERA", x: 40, y: 110 },
+  { text: '742 EVERGREEN TERRACE', x: 40, y: 126 },
+  { text: 'AUSTIN, TX 78701', x: 40, y: 142 },
+];
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('@tach-tax/redact v0.5.0 Redaction-First Acceptance Matrix', () => {
+  it('Contract & tach-platform compatibility: zero prepare exports, default redactEin=true, allowlisted buildAgentExport', () => {
+    expect('prepareAuditedDocument' in coreApi).toBe(false);
+    expect('extractFormBoxReads' in coreApi).toBe(false);
+    expect('resolveDocumentCalendarYear' in coreApi).toBe(false);
+    expect('FORM_MANIFESTS' in coreApi).toBe(false);
+    expect(typeof coreApi.buildSafeOutputFilename).toBe('function');
+    expect(Array.isArray(coreApi.REDACTION_CATEGORIES)).toBe(true);
+    expect(typeof coreApi.computeAssurance).toBe('function');
+    expect(typeof coreApi.buildRedactWorkerResponse).toBe('function');
+    expect(typeof coreApi.buildAgentExport).toBe('function');
+    expect(parseCliArgs(['a.pdf', '--out', 'b.pdf']).redactEin).toBe(true);
+    expect(parseCliArgs(['a.pdf', '--out', 'b.pdf', '--keep-ein']).redactEin).toBe(false);
+    expect(() => parseCliArgs(['prepare', 'a.pdf', '--approve'])).toThrow();
+  });
+
+  it('Row 1 (Opus P0-7): stacked bare EINs redacted by default & even with redactEin=false; Pay to the order of Hope Banks redacted without NER', async () => {
+    const node = await createNodeAdapters({ enableNer: true, ocrMode: 'auto', ocrEngine: 'paddle', variant: 'tiny' });
+    try {
+      for (const role of ["Owner's", "Trustee's", "Sole proprietor's", 'Applicant']) {
+        const bytes = await buildPdf([
+          { text: 'SSN: 900-00-1234', x: 40, y: 80 },
+          { text: role, x: 40, y: 186 },
+          { text: 'EIN', x: 40, y: 200 },
+          { text: '12-3456789', x: 40, y: 214 },
+        ]);
+        for (const redactEin of [true, false]) {
+          const res = await redactPdf(bytes, node.adapters, { redactEin, verifyOutputPixels: true });
+          if (res.verdict === 'verified') expect(res.auditedText, `${role} redactEin=${redactEin}`).not.toContain('12-3456789');
+          else expect(res.withheld, `${role} redactEin=${redactEin}`).toBe(true);
+        }
+      }
+
+      // Pay to the order of Hope Banks redacted even with NER disabled!
+      const payeeBytes = await buildPdf([
+        { text: 'SSN: 900-00-1234', x: 40, y: 80 },
+        { text: 'Pay to the order of Hope Banks', x: 40, y: 140 },
+        { text: '$1,250.00', x: 40, y: 160 },
+      ]);
+      const noNerRes = await redactPdf(payeeBytes, node.adapters, { enableNer: false, verifyOutputPixels: true });
+      expect(noNerRes.report.countsByCategory.NAME).toBeGreaterThanOrEqual(1);
+      const withNerRes = await redactPdf(payeeBytes, node.adapters, { enableNer: true, verifyOutputPixels: true });
+      expect(withNerRes.verdict).toBe('verified');
+      if (withNerRes.verdict === 'verified') {
+        expect(withNerRes.auditedText).not.toContain('Hope');
+        expect(withNerRes.auditedText).not.toContain('Banks');
+        expect(withNerRes.auditedText).toContain('$1,250.00');
+      }
+    } finally {
+      await node.dispose();
+    }
+  }, 120_000);
+
+  it('Row 2 (Astra P0-01, Opus P0-6): leading/trailing/split accounting marks never verify as positive $1,250.00', async () => {
+    const node = await createNodeAdapters({ enableNer: true, ocrMode: 'auto', ocrEngine: 'paddle', variant: 'tiny' });
+    try {
+      for (const expr of [
+        '(-) $1,250.00',
+        '[-] $1,250.00',
+        '$ (-) 1,250.00',
+        '1 Wages C R $1,250.00',
+        '$1,250.00 (-)',
+        '$1,250.00 C R',
+      ]) {
+        const bytes = await buildPdf([...W2_BASE, { text: '1 Wages', x: 40, y: 180 }, { text: expr, x: 40, y: 200 }]);
+        const res = await redactPdf(bytes, node.adapters, { verifyOutputPixels: true });
+        expect(res.verdict, expr).toBe('review');
+        expect(res.report.assurance.reasons.some((r) => r.code === 'UNRESOLVED_AMOUNT_SIGN'), expr).toBe(true);
+        expect(() => buildAgentExport(res)).toThrow(TypeError);
+      }
+
+      // Clean signed controls verify with sign preserved verbatim in auditedText
+      for (const [expr, pattern] of [
+        ['-$1,250.00', /-\$1,250\.00/],
+        ['($1,250.00)', /\(\$1,250\.00\)/],
+        ['$1,250.00-', /\$1,250\.00-/],
+      ] as const) {
+        const bytes = await buildPdf([...W2_BASE, { text: '1 Wages', x: 40, y: 180 }, { text: expr, x: 40, y: 200 }]);
+        const res = await redactPdf(bytes, node.adapters, { verifyOutputPixels: true });
+        expect(res.verdict, expr).toBe('verified');
+        if (res.verdict === 'verified') expect(res.auditedText, expr).toMatch(pattern);
+      }
+    } finally {
+      await node.dispose();
+    }
+  }, 120_000);
+
+  it('Rows 3-5 (Astra P0-02..07, P1-04; Opus P0-1..5): comparative tables, multi-form rules/wide/mid-titled panels & wrapped references preserve geometry and privacy coverage', async () => {
+    const node = await createNodeAdapters({ enableNer: true, ocrMode: 'auto', ocrEngine: 'paddle', variant: 'tiny' });
+    try {
+      // Comparative tables (2025 Amount | 2024 Amount, Prior year | Current year, 10pt compact pitch) preserve all headers & amounts verbatim
+      for (const [h1, h2, pitch] of [['2025 Amount', '2024 Amount', 16], ['Prior year', 'Current year', 16], ['2025', '2024', 10]] as const) {
+        const bytes = await buildPdf([
+          { text: 'Form 1099-DIV 2025', x: 40, y: 42, size: 11 },
+          { text: "RECIPIENT'S TIN: 900-00-1234", x: 40, y: 70 },
+          { text: "RECIPIENT'S name: JORDAN RIVERA", x: 40, y: 86 },
+          { text: '742 EVERGREEN TERRACE', x: 40, y: 102 },
+          { text: 'AUSTIN, TX 78701', x: 40, y: 118 },
+          { text: h1, x: 240, y: 164, size: 8 },
+          { text: h2, x: 360, y: 164, size: 8 },
+          { text: '1a Total ordinary dividends', x: 40, y: 164 + pitch, size: 8 },
+          { text: '$1,250.00', x: 360, y: 164 + pitch, size: 8 },
+        ]);
+        const res = await redactPdf(bytes, node.adapters, { verifyOutputPixels: true });
+        expect(res.verdict, `${h1}|${h2}`).toBe('verified');
+        if (res.verdict === 'verified') {
+          expect(res.auditedText).toContain(h1);
+          expect(res.auditedText).toContain(h2);
+          expect(res.auditedText).toContain('$1,250.00');
+          expect(res.auditedText).not.toContain('900-00-1234');
+        }
+      }
+
+      // Astra P1-04: See Form 1040 for details | Form W-2 2025 keeps Form W-2 detected!
+      const pipeRefPdf = await buildPdf([
+        { text: 'See Form 1040 for details | Form W-2 2025', x: 40, y: 42, size: 10 },
+        { text: "Employee's social security number: 900-00-1234", x: 40, y: 80 },
+        { text: "Employee's name: JORDAN RIVERA", x: 40, y: 110 },
+        { text: '742 EVERGREEN TERRACE', x: 40, y: 126 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 142 },
+        { text: '1 Wages', x: 40, y: 180 },
+        { text: '$80,000.00', x: 40, y: 200 },
+      ]);
+      const pipeRes = await redactPdf(pipeRefPdf, node.adapters, { verifyOutputPixels: true });
+      expect(pipeRes.verdict).toBe('verified');
+      expect(pipeRes.report.formTypesDetected).toEqual(['W-2']);
+
+      // Astra P0-04 / Opus P0-2: wide left DIV (labels x=30, values x=230) beside INT (x=330) + internal vertical rule (105pt) vs full divider (230pt)
+      const wideSideBytes = await buildPdf(
+        [
+          { text: 'Form 1099-DIV 2025', x: 30, y: 42, size: 10 },
+          { text: "RECIPIENT'S TIN: 900-00-1234", x: 30, y: 80, size: 8 },
+          { text: "RECIPIENT'S name: JORDAN RIVERA", x: 30, y: 94, size: 8 },
+          { text: '1a Total ordinary dividends', x: 30, y: 150, size: 8 },
+          { text: '$2,222.22', x: 230, y: 150, size: 8 },
+          { text: '4 Federal income tax withheld', x: 30, y: 180, size: 8 },
+          { text: '$33.33', x: 230, y: 180, size: 8 },
+          { text: 'Form 1099-INT 2025', x: 330, y: 42, size: 10 },
+          { text: "RECIPIENT'S TIN: 900-00-5678", x: 330, y: 80, size: 8 },
+          { text: "RECIPIENT'S name: DAVID GREEN", x: 330, y: 94, size: 8 },
+          { text: '1 Interest income', x: 330, y: 150, size: 8 },
+          { text: '$2,400.00', x: 480, y: 150, size: 8 },
+        ],
+        [
+          { x: 212, y: 792 - 220, w: 1, h: 105 },
+          { x: 315, y: 792 - 260, w: 1, h: 230 },
+        ],
+      );
+      const widePages = await node.adapters.pdf.extractPages(wideSideBytes);
+      const wideInsts = detectPageFormInstances(widePages);
+      expect(wideInsts).toHaveLength(2);
+      expect(wideInsts[0]!.xMax!).toBeGreaterThan(280);
+      expect(wideInsts[1]!.xMin!).toBeGreaterThan(280);
+
+      // Astra P0-05 / Opus P0-1 & P0-06: stacked DIV + INT with internal 350pt rule vs full 560pt divider, and mid-titled DIV
+      const stackedBytes = await buildPdf(
+        [
+          { text: "RECIPIENT'S TIN: 900-00-1234", x: 40, y: 60 },
+          { text: "RECIPIENT'S name: JORDAN RIVERA", x: 40, y: 76 },
+          { text: 'Form 1099-DIV 2025', x: 40, y: 135, size: 12 },
+          { text: '1a Total ordinary dividends', x: 40, y: 170 },
+          { text: '$500.00', x: 220, y: 170 },
+          { text: '4 Federal income tax withheld', x: 40, y: 240 },
+          { text: '$127.00', x: 220, y: 240 },
+          { text: 'Form 1099-INT 2025', x: 40, y: 420, size: 12 },
+          { text: "RECIPIENT'S TIN: 900-00-5678", x: 40, y: 455 },
+          { text: "RECIPIENT'S name: DAVID GREEN", x: 40, y: 471 },
+          { text: '1 Interest income', x: 40, y: 520 },
+          { text: '$900.00', x: 220, y: 520 },
+        ],
+        [
+          { x: 40, y: 792 - 210, w: 350, h: 1 },
+          { x: 20, y: 792 - 396, w: 560, h: 1 },
+        ],
+      );
+      const stPages = await node.adapters.pdf.extractPages(stackedBytes);
+      const stInsts = detectPageFormInstances(stPages);
+      expect(stInsts).toHaveLength(2);
+      expect(stInsts[0]!.yMax!).toBeGreaterThan(300);
+
+      // Wrapped & explanatory references remain legible and clean
+      const refBytes = await buildPdf([
+        ...W2_BASE,
+        { text: '1 Wages $80,000.00', x: 40, y: 180 },
+        { text: 'See', x: 40, y: 260 },
+        { text: 'Form W-2 (2024)', x: 40, y: 274 },
+        { text: 'Form 1099-DIV 2026 will be available online', x: 40, y: 310 },
+      ]);
+      const refRes = await redactPdf(refBytes, node.adapters, { verifyOutputPixels: true });
+      expect(refRes.verdict).toBe('verified');
+      if (refRes.verdict === 'verified') expect(refRes.auditedText).toContain('$80,000.00');
+    } finally {
+      await node.dispose();
+    }
+  }, 180_000);
+
+  it('Clean controls (Opus P1-1, P1-2; Astra P1-06, P1-07): payroll earnings, official 1098 Box 7/8, ruled CR cell, shaded hollow checkbox & broker statement all verify', async () => {
+    const node = await createNodeAdapters({ enableNer: true, ocrMode: 'auto', ocrEngine: 'paddle', variant: 'tiny' });
+    try {
+      // 1. Opus P1-1: Ordinary payroll lines verify cleanly
+      const payrollBytes = await buildPdf([
+        ...W2_BASE,
+        { text: 'Annual salary: 85000.00', x: 40, y: 180 },
+        { text: 'Salary 48,000', x: 40, y: 196 },
+        { text: 'Bonus 12,500', x: 40, y: 212 },
+        { text: 'Regular pay 4,000', x: 40, y: 228 },
+      ]);
+      const payRes = await redactPdf(payrollBytes, node.adapters, { verifyOutputPixels: true });
+      expect(payRes.verdict, JSON.stringify(payRes.report.assurance)).toBe('verified');
+      if (payRes.verdict === 'verified') {
+        expect(payRes.auditedText).toContain('85000.00');
+        expect(payRes.auditedText).toContain('48,000');
+        expect(payRes.auditedText).toContain('12,500');
+      }
+
+      // 2. Opus P1-2: Official IRS Form 1098 Box 7 & Box 8 static wording verifies AND redacts real Box 8 street address
+      const f1098Bytes = await buildPdf([
+        { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 42, size: 12 },
+        { text: "LENDER'S name", x: 40, y: 80, size: 8 },
+        { text: 'First Horizon Mortgage Corp', x: 40, y: 96 },
+        { text: "LENDER'S TIN", x: 300, y: 80, size: 8 },
+        { text: '04-3523567', x: 300, y: 96 },
+        { text: "BORROWER'S name", x: 40, y: 136, size: 8 },
+        { text: 'MARIA ELENA VASQUEZ', x: 40, y: 152, size: 11 },
+        { text: '418 CEDAR CREEK ROAD', x: 40, y: 168 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 184 },
+        { text: "BORROWER'S TIN", x: 300, y: 136, size: 8 },
+        { text: '666-12-3456', x: 300, y: 152, size: 11 },
+        { text: '1 Mortgage interest received', x: 40, y: 224, size: 8 },
+        { text: '$18,450.00', x: 40, y: 240 },
+        { text: "7 If address of property securing mortgage is the same as PAYER'S/BORROWER'S address, the box is checked, or the address or description is entered in box 8.", x: 40, y: 274, size: 7 },
+        { text: '8 Address or description of property securing mortgage (see instructions)', x: 40, y: 300, size: 8 },
+        { text: '77 Lombard Street', x: 40, y: 316 },
+      ]);
+      const r1098 = await redactPdf(f1098Bytes, node.adapters, { verifyOutputPixels: true });
+      expect(r1098.verdict, JSON.stringify(r1098.report.assurance)).toBe('verified');
+      if (r1098.verdict === 'verified') {
+        expect(r1098.auditedText).not.toContain('Lombard');
+        expect(r1098.auditedText).not.toContain('04-3523567');
+        expect(r1098.auditedText).not.toContain('666-12-3456');
+        expect(r1098.auditedText).toContain('$18,450.00');
+      }
+
+      // 3. Astra P1-06: Vertical-rule sign isolation survives rebuilt-output reconciliation
+      const ruledBytes = await buildPdf(
+        [
+          ...W2_BASE,
+          { text: '1 Wages', x: 40, y: 180 },
+          { text: '$1,250.00', x: 40, y: 200 },
+          { text: 'CR', x: 145, y: 200 },
+        ],
+        [{ x: 125, y: 792 - 220, w: 1, h: 60 }],
+      );
+      const ruledRes = await redactPdf(ruledBytes, node.adapters, { verifyOutputPixels: true });
+      expect(ruledRes.verdict, JSON.stringify(ruledRes.report.assurance)).toBe('verified');
+
+      // 4. Astra P1-07: Empty 8pt hollow checkbox on a 92% gray shaded payroll cell verifies cleanly
+      const shadedChkBytes = await buildPdf(
+        [
+          ...W2_BASE,
+          { text: '1 Wages', x: 200, y: 180 },
+          { text: '$1,250.00', x: 200, y: 200 },
+        ],
+        [
+          { x: 140, y: 792 - 210, w: 160, h: 24, gray: 0.92 },
+          { x: 160, y: 792 - 201, w: 8, h: 8, border: 0.7, gray: 0 },
+        ],
+      );
+      const shadedRes = await redactPdf(shadedChkBytes, node.adapters, { verifyOutputPixels: true });
+      expect(shadedRes.verdict, JSON.stringify(shadedRes.report.assurance)).toBe('verified');
+
+      // 5. Clean Broker Statement positive control + allowlisted buildAgentExport check
+      const brokerBytes = await buildPdf([
+        { text: 'Consolidated Tax Statement 2025 - Form 1099-DIV', x: 40, y: 42, size: 12 },
+        { text: "PAYER'S name: Fidelity Brokerage Services LLC", x: 40, y: 74 },
+        { text: "PAYER'S TIN: 04-3523567", x: 40, y: 90 },
+        { text: "RECIPIENT'S name: JORDAN RIVERA", x: 40, y: 114 },
+        { text: "RECIPIENT'S TIN: 900-00-1234", x: 40, y: 130 },
+        { text: '742 EVERGREEN TERRACE', x: 40, y: 146 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 162 },
+        { text: '1a Total ordinary dividends $4,120.50', x: 40, y: 214 },
+        { text: '1b Qualified dividends $3,100.00', x: 40, y: 230 },
+      ]);
+      const brokerRes = await redactPdf(brokerBytes, node.adapters, { verifyOutputPixels: true });
+      expect(brokerRes.verdict, JSON.stringify(brokerRes.report.assurance)).toBe('verified');
+      const handoff = buildAgentExport(brokerRes, { includeText: true, documentIndex: 2 });
+      expect(handoff.verdict).toBe('verified');
+      expect(handoff.filename).toBe('redacted-2.pdf');
+      expect(handoff.pdf.byteLength).toBeGreaterThan(100);
+      expect(handoff.auditedText).toContain('$4,120.50');
+      expect(handoff.auditedText).not.toContain('04-3523567');
+      expect(handoff.auditedText).not.toContain('900-00-1234');
+      expect(Object.keys(handoff).sort()).toEqual(['auditedText', 'filename', 'pageCount', 'pdf', 'verdict']);
+    } finally {
+      await node.dispose();
+    }
+  }, 180_000);
+
+  it('Export Isolation (Work Package 4): CLI --out NEVER receives an unverified fidelity preview and flags stale pre-existing files on rerun', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tach-v050-out-'));
+    dirs.push(dir);
+    const inPdf = join(dir, 'fidelity_review.pdf');
+    const outPdf = join(dir, 'out.pdf');
+    const previewPdf = join(dir, 'local.preview.pdf');
+    // Unresolved leading `(-) $1,250.00` produces privacyUncertain: false fidelity-only review!
+    const bytes = await buildPdf([...W2_BASE, { text: '1 Wages', x: 40, y: 180 }, { text: '(-) $1,250.00', x: 40, y: 200 }]);
+    writeFileSync(inPdf, bytes);
+
+    const outcome = await redactPdfFile(inPdf, outPdf, { ocrEngine: 'paddle', variant: 'tiny', previewOutPath: previewPdf });
+    expect(outcome.result.verdict).toBe('review');
+    expect(outcome.written).toBe(false);
+    expect(existsSync(outPdf)).toBe(false);
+    if (outcome.result.verdict === 'review' && !outcome.result.privacyUncertain) {
+      expect(existsSync(previewPdf)).toBe(true);
+    }
+
+    // Rerun with a stale pre-existing file at --out MUST leave stale file untouched, set written=false & staleOutputPresent=true, and exit 3!
+    writeFileSync(outPdf, 'STALE_PREVIOUS_RUN');
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = await runCli(
+      [inPdf, '--out', outPdf, '--force', '--report-json'],
+      { writeOut: (l) => stdout.push(l), writeErr: (l) => stderr.push(l) },
+    );
+    expect(code).toBe(3);
+    expect(readFileSync(outPdf, 'utf8')).toBe('STALE_PREVIOUS_RUN');
+    const report = JSON.parse(stdout.join('\n')) as { written: boolean; staleOutputPresent?: boolean; assuranceLevel: string };
+    expect(report.assuranceLevel).toBe('review');
+    expect(report.written).toBe(false);
+    expect(report.staleOutputPresent).toBe(true);
+  }, 120_000);
+});

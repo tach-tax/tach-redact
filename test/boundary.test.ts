@@ -318,11 +318,14 @@ describe('@tach-tax/redact v0.4.1 architectural hard boundaries (real TypeScript
     }
   });
 
-  it('ZERO pageZones.ts, visualRules.ts, or legacy coupled audit.ts files exist in src/', () => {
+  it('ZERO legacy or structured-tax-extraction files exist in src/ (v0.5.0 redaction-first)', () => {
     const allFiles = listTsFiles(SRC_DIR).map((f) => basename(f));
-    expect(allFiles).not.toContain('pageZones.ts');
-    expect(allFiles).not.toContain('visualRules.ts');
-    expect(allFiles).not.toContain('audit.ts');
+    for (const forbidden of [
+      'pageZones.ts', 'visualRules.ts', 'audit.ts',
+      'prepare.ts', 'formCells.ts', 'manifestAnchors.ts', 'formManifests.ts', 'yearRoles.ts',
+    ]) {
+      expect(allFiles).not.toContain(forbidden);
+    }
   });
 
   it('every new/rewritten v0.4.x module stays small and deep (<= 500 lines)', () => {
@@ -345,11 +348,7 @@ describe('@tach-tax/redact v0.4.1 architectural hard boundaries (real TypeScript
       'src/core/signInk.ts',
       'src/core/amountReconciliation.ts',
       'src/core/displayedAmount.ts',
-      'src/core/yearRoles.ts',
-      'src/core/formManifests.ts',
-      'src/core/manifestAnchors.ts',
-      'src/core/formCells.ts',
-      'src/core/prepare.ts',
+
       'src/core/formFooters.ts',
       'src/cli/fsSafety.ts',
     ];

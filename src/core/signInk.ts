@@ -151,7 +151,7 @@ function isHollowCheckboxPixel(data: Uint8Array, f: OrientedFrame, u: number, v:
   return count > 0 && top >= bw * 0.65 && bot >= bw * 0.65 && left >= bh * 0.65 && right >= bh * 0.65 && midTot > 0 && midLight >= midTot * 0.5;
 }
 
-function hasSolidDarkSignStroke(data: Uint8Array, f: OrientedFrame): boolean {
+function hasSolidDarkSignStroke(data: Uint8Array, f: OrientedFrame, cbThresh: number): boolean {
   const ru = f.u1 - f.u0;
   const rv = f.v1 - f.v0;
   const darkAt = (u: number, v: number): boolean => (data[f.idx(u, v)] ?? 255) <= SOLID_DARK_LUMA_THRESHOLD;
@@ -194,7 +194,7 @@ function hasSolidDarkSignStroke(data: Uint8Array, f: OrientedFrame): boolean {
     for (let u = f.u0; u < f.u1; u += 1) {
       const hasL = (u > f.u0 && darkAt(u - 1, v) && !isLongV(u - 1, v)) || (u > f.u0 + 1 && darkAt(u - 2, v) && !isLongV(u - 2, v));
       const hasR = (u + 1 < f.u1 && darkAt(u + 1, v) && !isLongV(u + 1, v)) || (u + 2 < f.u1 && darkAt(u + 2, v) && !isLongV(u + 2, v));
-      if (darkAt(u, v) && !isLongU(u, v) && (!isLongV(u, v) || (hasL && hasR)) && !isHollowCheckboxPixel(data, f, u, v, SIGN_CHECK_LUMA_THRESHOLD)) {
+      if (darkAt(u, v) && !isLongU(u, v) && (!isLongV(u, v) || (hasL && hasR)) && !isHollowCheckboxPixel(data, f, u, v, cbThresh)) {
         total += 1;
         uHit[u - f.u0] = 1;
         grid[bv + (u - f.u0)] = 1;
@@ -235,14 +235,14 @@ export function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boo
   if (ru < 3 || rv < 2) return false;
 
   const { data } = ctx.luma;
-  if (hasSolidDarkSignStroke(data, f)) return true;
-
   const zoneSamples: number[] = [];
   for (let v = f.v0; v < f.v1; v += 1) {
     for (let u = f.u0; u < f.u1; u += 1) zoneSamples.push(data[f.idx(u, v)] ?? 255);
   }
   zoneSamples.sort((a, b) => a - b);
   const paperLuma = zoneSamples.length > 0 ? zoneSamples[Math.floor((zoneSamples.length - 1) * 0.8)]! : 255;
+  const cbThresh = Math.min(220, Math.max(120, Math.round(paperLuma - 22)));
+  if (hasSolidDarkSignStroke(data, f, cbThresh)) return true;
   const isShadedBg = paperLuma <= SIGN_CHECK_LUMA_THRESHOLD;
   const ruleThresh = isShadedBg ? Math.max(140, Math.round(paperLuma - 24)) : SIGN_CHECK_LUMA_THRESHOLD;
 
@@ -391,7 +391,7 @@ export function hasUnexplainedSignInk(zone: BBox, ctx: SignZoneLumaContext): boo
       const isInk = uShaded[du] === 1
         ? val <= uLocalCut[du]! && !isShadedRuleV(v, uLocalCut[du]!)
         : val <= contrastCutoff && ctx.ruleFreeMask[idx] === 1;
-      if (isInk && !isHollowCheckboxPixel(data, f, u, v, Math.max(contrastCutoff, SIGN_CHECK_LUMA_THRESHOLD))) bandGrid[bv + du] = 1;
+      if (isInk && !isHollowCheckboxPixel(data, f, u, v, cbThresh)) bandGrid[bv + du] = 1;
     }
   }
   for (let v = midV0; v < midV1; v += 1) {

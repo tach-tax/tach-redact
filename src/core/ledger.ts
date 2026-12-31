@@ -7,14 +7,11 @@ import type { OutputDocumentInspection } from './outputAudit.ts';
 import { classifyPageTokens } from './tokenClass.ts';
 import type {
   AuditVerdict, BBox, ClassifiedToken, LedgerSummary, PageData, PageToken,
-  RedactionSpan, ReviewItem, SelfAuditResult, TokenDisposition,
+  RedactionSpan, ReviewItem, RuleSegment, SelfAuditResult, TokenDisposition,
 } from './types.ts';
 export interface FrozenPreservationObligations {
-  readonly classifiedByPage: ReadonlyMap<number, readonly ClassifiedToken[]>;
-  readonly frozenValueKeys: ReadonlySet<string>;
-  readonly ambiguousKeys: ReadonlySet<string>;
-  readonly valueTokens: readonly PageToken[];
-  readonly amountReads: readonly AmountRead[];
+  readonly classifiedByPage: ReadonlyMap<number, readonly ClassifiedToken[]>; readonly frozenValueKeys: ReadonlySet<string>;
+  readonly ambiguousKeys: ReadonlySet<string>; readonly valueTokens: readonly PageToken[]; readonly amountReads: readonly AmountRead[];
 }
 export function tokenKey(page: number, tokenIndex: number): string {
   return `${page}:${tokenIndex}`;
@@ -342,6 +339,7 @@ export interface ReconcileAuditOptions {
   readonly burnedTokenKeys?: ReadonlySet<string>;
   readonly pageTransforms?: ReadonlyMap<number, OutputPageTransform>;
   readonly emittedTokenBoxes?: ReadonlyMap<string, BBox>;
+  readonly pageRuleSegmentsByPage?: ReadonlyMap<number, readonly RuleSegment[]>;
   readonly ocrPages?: ReadonlySet<number>;
 }
 
@@ -452,9 +450,10 @@ export function reconcileOutputAudit(
   if (opts.inputAmountReads !== undefined && opts.inputAmountReads.length > 0) {
     const ocrPageSet = new Set<number>(opts.ocrPages ?? []);
     for (const r of opts.inputAmountReads) if (r.kind === 'amount' && r.amount.source === 'ocr') ocrPageSet.add(r.amount.page);
-    const outAmountReads = inspection.outPages.flatMap((p) =>
-      extractPageAmountReads(ocrPageSet.has(p.pageIndex) ? { ...p, ocrUsed: true } : p, undefined, { includeInvisibleText: true }),
-    );
+    const outAmountReads = inspection.outPages.flatMap((p) => {
+      const rules = opts.pageRuleSegmentsByPage?.get(p.pageIndex);
+      return extractPageAmountReads({ ...p, ...(ocrPageSet.has(p.pageIndex) ? { ocrUsed: true } : {}), ...(rules ? { ruleSegments: rules } : {}) }, undefined, { includeInvisibleText: true });
+    });
     const recon = reconcileDisplayedAmounts(
       opts.inputAmountReads,
       outAmountReads,

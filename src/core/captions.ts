@@ -110,7 +110,7 @@ export const INLINE_PHONE_RE =
 export const INLINE_NAME_RE =
   /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer)(?:['’]s|s)?\s+name|dependent)\s*[:#]\s*(.+)$/i;
 export const INLINE_PREPARED_FOR_RE =
-  /\b(?:Prepared|PREPARED|prepared)\s+(?:for|FOR)\s+([A-Z][a-zA-Z'’-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z'’-]+)(?=\s+(?:by|BY|for|FOR|on|ON|at|AT|—|-|,)|$)/;
+  /\b(?:(?:Prepared|PREPARED|prepared)\s+(?:for|FOR)|(?:Pay|PAY|pay)(?:able|ABLE)?\s+(?:to|TO)(?:\s+(?:the|THE)\s+(?:order|ORDER)\s+(?:of|OF))?)\s+([A-Z][a-zA-Z'’-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z'’-]+)(?=\s+(?:by|BY|for|FOR|on|ON|at|AT|—|-|,)|$)/;
 
 export const NON_INLINE_ACCOUNT_WORDS: ReadonlySet<string> = new Set([
   'number', 'account', 'balance', 'summary', 'statement', 'total', 'type', 'see',

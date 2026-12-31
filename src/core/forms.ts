@@ -313,7 +313,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
     const mergedHits = [...rawHits, ...captionHits.filter((c) => !rawHits.some((h) => h.label === c.label))];
     const hits = mergedHits.filter((h) => {
       if (h.label !== 'BROKERAGE_STATEMENT') return true;
-      return !mergedHits.some((o) => o.label !== 'BROKERAGE_STATEMENT' && Math.abs(o.y - h.y) <= 24 && Math.abs(o.x - h.x) < 160);
+      return !mergedHits.some((o) => o.label !== 'BROKERAGE_STATEMENT' && Math.abs(o.y - h.y) <= 24 && (Math.abs(o.x - h.x) < 160 || Math.max(o.x - h.xEnd, h.x - o.xEnd) <= 80));
     });
 
     // P1-16: Page-level fallback uses reference-filtered detectFormTypesForPage!

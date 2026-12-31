@@ -1,11 +1,7 @@
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
 import { createNodeAdapters } from '../src/cli/index.ts';
-import type { SurvivingToken } from '../src/core/document.ts';
-import { resolveDocumentCalendarYear } from '../src/core/formManifests.ts';
-import type { AuditedLayoutPage, AuditedLine } from '../src/core/layout.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
-import { extractFormBoxReads, prepareAuditedDocument } from '../src/core/prepare.ts';
 
 interface PdfItem {
   readonly text: string;
@@ -40,40 +36,8 @@ async function buildPdf(items: readonly PdfItem[], rects: readonly PdfRect[] = [
   return new Uint8Array(await doc.save());
 }
 
-function makeLayoutPage(items: readonly { readonly text: string; readonly x: number; readonly y: number; readonly size?: number }[]): AuditedLayoutPage {
-  const tokens: SurvivingToken[] = [];
-  let nextId = 1;
-  for (const item of items) {
-    const sz = item.size ?? 10;
-    let curX = item.x;
-    for (const w of item.text.split(/\s+/).filter(Boolean)) {
-      const width = Math.max(4, w.length * sz * 0.55);
-      tokens.push({ id: nextId++, text: w, rect: { x: curX, y: item.y, w: width, h: sz }, source: 'text' });
-      curX += width + sz * 0.35;
-    }
-  }
-  const sorted = [...tokens].sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x);
-  const lines: AuditedLine[] = [];
-  for (const tok of sorted) {
-    const last = lines[lines.length - 1];
-    if (last !== undefined && Math.abs(last.bounds.y - tok.rect.y) <= 3) {
-      const x0 = Math.min(last.bounds.x, tok.rect.x);
-      const y0 = Math.min(last.bounds.y, tok.rect.y);
-      const x1 = Math.max(last.bounds.x + last.bounds.w, tok.rect.x + tok.rect.w);
-      const y1 = Math.max(last.bounds.y + last.bounds.h, tok.rect.y + tok.rect.h);
-      lines[lines.length - 1] = {
-        bounds: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 },
-        tokenIds: [...last.tokenIds, tok.id],
-        text: `${last.text} ${tok.text}`,
-      };
-    } else {
-      lines.push({ bounds: { ...tok.rect }, tokenIds: [tok.id], text: tok.text });
-    }
-  }
-  return { pageIndex: 0, width: 612, height: 792, tokens, lines, tables: [], ocrUsed: false };
-}
-
 const S_BASE: readonly PdfItem[] = [{ text: 'SSN: 900-00-1234', x: 40, y: 80 }];
+
 const W2_BASE: readonly PdfItem[] = [
   { text: 'Form W-2', x: 40, y: 42, size: 12 },
   { text: "Employee's social security number: 900-00-1234", x: 40, y: 80 },
@@ -167,19 +131,9 @@ describe('M10 v0.4.1 positive-proof seam redesign (Opus R2 + Astra R2)', () => {
       }
 
       // Opus P1-3 & Astra P1-01..03: US$, split cents, preprinted standalone $ (filled & blank)
-      for (const [text, expectedCents] of [
-        ['US$1,250.00', 125000],
-        ['US$ 1,250.00', 125000],
-        ['- US$ 1,250.00', -125000],
-        ['$1,250.5 9 Other', 125059],
-      ] as const) {
+      for (const text of ['US$1,250.00', 'US$ 1,250.00', '- US$ 1,250.00', '$1,250.5 9 Other'] as const) {
         const res = await run([...W2_BASE, { text: '1 Wages', x: 40, y: 180 }, { text, x: 40, y: 200 }]);
         expect(res.verdict, text).toBe('verified');
-        if (res.verdict === 'verified') {
-          const p = await prepareAuditedDocument(res.audited, text);
-          const b1 = p.boxReads.find((b) => b.box === '1');
-          expect(b1?.kind === 'read' ? b1.cents : null, text).toBe(expectedCents);
-        }
       }
       const preFilled = await run([...W2_BASE, { text: '1 Wages', x: 40, y: 180 }, { text: '$', x: 40, y: 200 }, { text: '1,250.00', x: 140, y: 200 }]);
       expect(preFilled.verdict).toBe('verified');
@@ -205,9 +159,7 @@ describe('M10 v0.4.1 positive-proof seam redesign (Opus R2 + Astra R2)', () => {
       );
       expect(empIdBlank.verdict).toBe('verified');
       if (empIdBlank.verdict === 'verified') {
-        const p = await prepareAuditedDocument(empIdBlank.audited, 'empIdBlank');
-        const b2 = p.boxReads.find((b) => b.box === '2');
-        expect(b2?.kind === 'read' ? b2.cents : null).toBe(125000);
+        expect(empIdBlank.auditedText).toContain('1,250.00');
       }
     } finally {
       await node.dispose();
@@ -264,10 +216,10 @@ describe('M10 v0.4.1 positive-proof seam redesign (Opus R2 + Astra R2)', () => {
       ]);
       expect(divInt.verdict).toBe('verified');
       if (divInt.verdict === 'verified') {
-        const p = await prepareAuditedDocument(divInt.audited, 'divInt');
-        expect(p.boxReads.find((b) => b.formType === '1099-DIV' && b.box === '4')?.kind).toBe('unresolved');
-        const intB4 = p.boxReads.find((b) => b.formType === '1099-INT' && b.box === '4');
-        expect(intB4?.kind === 'read' ? intB4.cents : null).toBe(1250);
+        expect(divInt.report.formsByPage).toHaveLength(2);
+        expect(divInt.auditedText).toContain('$2,222.22');
+        expect(divInt.auditedText).toContain('$2,400.00');
+        expect(divInt.auditedText).toContain('$12.50');
       }
 
       // Astra P0-10: stacked mixed forms (1099-MISC mid-titled at y=110 + 1099-INT at y=420)
@@ -289,8 +241,9 @@ describe('M10 v0.4.1 positive-proof seam redesign (Opus R2 + Astra R2)', () => {
       );
       expect(mixed110.verdict).toBe('verified');
       if (mixed110.verdict === 'verified') {
-        const p = await prepareAuditedDocument(mixed110.audited, 'mixed110');
-        expect(p.boxReads.find((b) => b.formType === '1099-INT' && b.box === '4')?.kind).toBe('unresolved');
+        expect(mixed110.report.formsByPage).toHaveLength(2);
+        expect(mixed110.auditedText).toContain('$1,250.00');
+        expect(mixed110.auditedText).toContain('$80,000.00');
       }
 
       // Opus P0-1 & Astra P0-06: drawn minus at pitch 10/11pt AND wide left raster minus at x=40 beside $1,250.00 at x=115
@@ -322,112 +275,6 @@ describe('M10 v0.4.1 positive-proof seam redesign (Opus R2 + Astra R2)', () => {
       await node.dispose();
     }
   }, 180_000);
-
-  it('Seam 3: structural table-row ownership, geometric value-column headers, (USD 1,250.00), and positive CalendarYear grammar', () => {
-    // Opus P0-8: unlisted payroll summary rows never fill blank Box 2
-    for (const cap of ['Union dues', 'Garnishment', 'Parking', 'Charitable giving', 'Child support', 'Loan repayment', 'Meals', 'Advance', 'Reimbursed expenses', 'Commuter']) {
-      const pg = makeLayoutPage([
-        { text: 'Form W-2 2025', x: 40, y: 42 },
-        { text: '2 Federal income tax withheld', x: 300, y: 180 },
-        { text: cap, x: 40, y: 205 },
-        { text: '$4,200.00', x: 300, y: 205 },
-      ]);
-      const b2 = extractFormBoxReads(pg).boxReads.find((r) => r.box === '2');
-      expect(b2?.kind, cap).toBe('unresolved');
-      if (b2?.kind === 'unresolved') expect(b2.why).toBe('competingLabels');
-    }
-
-    // Astra P0-08: payroll row with intermediate `-` column never fills blank Box 2
-    for (const cap of ['Net pay', 'Direct deposit', '401(k)', 'Social security wages']) {
-      const pg = makeLayoutPage([
-        { text: 'Form W-2 2025', x: 40, y: 42 },
-        { text: '2 Federal income tax withheld', x: 300, y: 180 },
-        { text: cap, x: 40, y: 205 },
-        { text: '-', x: 180, y: 205 },
-        { text: '$4,200.00', x: 300, y: 205 },
-      ]);
-      const b2 = extractFormBoxReads(pg).boxReads.find((r) => r.box === '2');
-      expect(b2?.kind, `${cap} with dash`).toBe('unresolved');
-      if (b2?.kind === 'unresolved') expect(b2.why).toBe('competingLabels');
-    }
-
-    // Opus P1-1: unlisted value-column headers never blank stacked manifest boxes
-    for (const hdr of ['Amounts', 'Current year', '2025 Amount', 'Reported to IRS', 'Amount reported', 'Total reported', 'Your amount', 'Value ($)', 'Dollar amount', 'US Dollars']) {
-      const pg = makeLayoutPage([
-        { text: 'Form 1099-DIV 2025', x: 40, y: 42 },
-        { text: hdr, x: 350, y: 164 },
-        { text: '1a Total ordinary dividends', x: 40, y: 180 },
-        { text: '$2,222.22', x: 350, y: 180 },
-        { text: '1b Qualified dividends', x: 40, y: 198 },
-        { text: '$1,111.11', x: 350, y: 198 },
-      ]);
-      const reads = extractFormBoxReads(pg).boxReads;
-      const b1a = reads.find((r) => r.box === '1a');
-      const b1b = reads.find((r) => r.box === '1b');
-      expect(b1a?.kind === 'read' ? b1a.cents : null, hdr).toBe(222222);
-      expect(b1b?.kind === 'read' ? b1b.cents : null, hdr).toBe(111111);
-    }
-
-    // Opus P1-2: (USD 1,250.00) reads as -125000 cents
-    const usdParen = makeLayoutPage([
-      { text: 'Form 1099-INT 2025', x: 40, y: 42 },
-      { text: '1 Interest income', x: 40, y: 180 },
-      { text: '(USD 1,250.00)', x: 40, y: 200 },
-    ]);
-    const ub1 = extractFormBoxReads(usdParen).boxReads.find((r) => r.box === '1');
-    expect(ub1?.kind === 'read' ? ub1.cents : null).toBe(-125000);
-
-    // Opus P0-9 & Astra P0-12..14: positive CalendarYear grammar rejects street numbers, Suite, Dept ... 2034, USD ... 2024, and See Form references
-    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: '2019 MARKET STREET', x: 40, y: 42 }, { text: 'Form 1099-INT', x: 340, y: 42 }])])).toBeUndefined();
-    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: '2019 MARKET STREET', x: 40, y: 42 }, { text: 'Form 1099-INT', x: 340, y: 42 }, { text: 'For calendar year 2025', x: 340, y: 60 }])])).toBe('2025');
-    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form 1099-INT', x: 40, y: 42 }, { text: 'For calendar year', x: 40, y: 60 }, { text: '2019 MARKET STREET', x: 40, y: 76 }])])).toBeUndefined();
-    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2 Suite 2034', x: 40, y: 42 }])])).toBeUndefined();
-    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: 'Dept', x: 340, y: 42 }, { text: '2034', x: 451, y: 42 }])])).toBeUndefined();
-    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: '1 Wages', x: 210, y: 42 }, { text: 'USD', x: 300, y: 42 }, { text: '2024', x: 400, y: 42 }])])).toBeUndefined();
-    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: 'See Form W-2 (2024) for prior year details', x: 40, y: 300 }])])).toBeUndefined();
-
-    // Round-1 regressions: intervening Dept in calendar year, explanatory prose years, bare distant year, and valid titles
-    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: 'For calendar year', x: 140, y: 42 }, { text: 'Dept', x: 235, y: 42 }, { text: '2034', x: 283, y: 42 }])])).toBeUndefined();
-    for (const prose of ['Excess contributions for tax year 2024', 'Refund received for tax year: 2024', 'Estimated tax for tax year 2026', 'Prior year Form W-2 2024']) {
-      expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: prose, x: 40, y: 300 }])]), prose).toBeUndefined();
-    }
-    expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: 'Form W-2', x: 40, y: 42 }, { text: '2034', x: 150, y: 42 }])])).toBeUndefined();
-    for (const title of ['Form W-2 | 2025', '2025 Wage and Tax Statement', 'Form W-2 for the year 2025']) {
-      expect(resolveDocumentCalendarYear([makeLayoutPage([{ text: title, x: 40, y: 42 }])]), title).toBe('2025');
-    }
-
-    // Round-1 Seam 3: single-field headers never hijack blank manifest boxes; comparative prior-year columns excluded
-    for (const hdr of ['Account value', 'Market value', 'State tax withheld', 'YTD deductions']) {
-      const pg = makeLayoutPage([
-        { text: 'Form 1099-DIV 2025', x: 40, y: 42 },
-        { text: hdr, x: 350, y: 164 },
-        { text: '$9,999.99', x: 350, y: 180 },
-        { text: '1a Total ordinary dividends', x: 40, y: 180 },
-        { text: '1b Qualified dividends', x: 40, y: 198 },
-      ]);
-      expect(extractFormBoxReads(pg).boxReads.find((r) => r.box === '1a')?.kind, hdr).toBe('blank');
-    }
-    const compPg = makeLayoutPage([
-      { text: 'Form 1099-DIV 2025', x: 40, y: 42 },
-      { text: '2025', x: 240, y: 164 },
-      { text: '2024', x: 360, y: 164 },
-      { text: '1a Total ordinary dividends', x: 40, y: 180 },
-      { text: '$1,250.00', x: 360, y: 180 },
-    ]);
-    expect(extractFormBoxReads(compPg).boxReads.find((r) => r.box === '1a')?.kind).toBe('blank');
-
-    // Round-1 Seam 3: sentence-case deduction rows (Savings bank, Union dues & fees co, Home state, Tax free commuter) never fill blank Box 2
-    for (const rowCap of ['Savings bank', 'Union dues & fees co', 'Home state', 'Tax free commuter', 'Child care center', 'Uniform supply']) {
-      const pg = makeLayoutPage([
-        { text: 'Form W-2 2025', x: 40, y: 42 },
-        { text: '2 Federal income tax withheld', x: 300, y: 180 },
-        { text: rowCap, x: 40, y: 205 },
-        { text: '$4,200.00', x: 300, y: 205 },
-      ]);
-      const b2 = extractFormBoxReads(pg).boxReads.find((r) => r.box === '2');
-      expect(b2?.kind, rowCap).toBe('unresolved');
-    }
-  });
 
   it('Round-1 hardening: positive-proof bare numbers, Latin folding, hollow checkbox exclusion, and rule-scoped signs', async () => {
     const { extractPageAmountReads } = await import('../src/core/displayedAmount.ts');

@@ -203,7 +203,7 @@ export async function redactPdf(
   adapters: PipelineAdapters,
   options: RedactOptions = {},
 ): Promise<RedactResult> {
-  const redactEin = options.redactEin ?? false;
+  const redactEin = options.redactEin ?? true;
   const ocrMode = options.ocrMode ?? 'auto';
   const enableNer = options.enableNer ?? true;
   // Compulsory ink checking: deleted from public RedactOptions; even an untyped runtime override
@@ -407,6 +407,7 @@ export async function redactPdf(
     burnedTokenKeys: burnedKeys,
     pageTransforms: burned.pageTransforms,
     emittedTokenBoxes: burned.emittedTokenBoxes,
+    pageRuleSegmentsByPage: new Map(pages.filter((p) => (p.ruleSegments?.length ?? 0) > 0).map((p) => [p.pageIndex, p.ruleSegments!])),
     ocrPages: new Set(ocrOutcome.ocrPages),
   });
 

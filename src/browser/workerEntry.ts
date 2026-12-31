@@ -219,7 +219,7 @@ async function handleRedact(req: RedactPdfRequest): Promise<void> {
       ...(req.enableNer && nerAdapter !== null ? { ner: nerAdapter } : {}),
     },
     {
-      redactEin: req.redactEin,
+      redactEin: req.redactEin ?? true,
       enableNer: req.enableNer,
       ocrMode: req.ocrMode ?? 'auto',
       verifyOutputPixels: req.verifyOutputPixels ?? true,

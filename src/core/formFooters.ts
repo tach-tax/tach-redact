@@ -51,7 +51,9 @@ export const FORM_REFERENCE_CLAUSE_RE = new RegExp(
   `|form\\(s\\)\\s*w-?2` +
   `|total\\s+amount\\s+from\\s+${REF_FORM_TARGET}` +
   `|(?:see\\s+(?:the\\s+)?)?instructions\\s+for\\s+${REF_FORM_TARGET}` +
-  `|see\\s+(?:your\\s+)?${REF_FORM_TARGET}(?:\\s+for\\s+[^.;]+)?` +
+  `|see\\s+(?:your\\s+)?${REF_FORM_TARGET}(?:\\s+for\\s+[^.;|]+)?` +
+  `|(?:compare|replace|replaces|corrects|corrected)\\s+(?:with\\s+)?(?:your\\s+)?${REF_FORM_TARGET}` +
+  `|(?:your\\s+)?${REF_FORM_TARGET}\\s+(?:will\\s+be|was|is|has\\s+been|can\\s+be)\\b[^.;|]*` +
   `|(?:(?:also\\s+)?report(?:ed)?|enter|include)(?:\\s+[a-z0-9,'’"-]+){0,10}\\s+(?:on|with|of|to)\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
   `|(?:transfer|carry|refer)(?:\\s+[a-z0-9,'’"-]+){0,6}\\s+to\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
   `|(?:for\\s+use|send)\\s+with\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
@@ -66,7 +68,7 @@ export const FORM_REFERENCE_CLAUSE_RE = new RegExp(
 );
 
 export const WRAPPED_REF_LEADIN_RE =
-  /\b(?:instructions\s+for|see\s+(?:the\s+)?(?:instructions\s+for)?|attach(?:\s+\w+){0,4}\s+to|report(?:ed)?(?:\s+\w+){0,4}\s+on|enter(?:\s+\w+){0,4}\s+on|include(?:\s+\w+){0,4}\s+with|file(?:\s+\w+){0,4}\s+with|line\s+[0-9a-z-]+\s+of|total\s+amount\s+from|copy\s+[a-z0-9]\s+of)\s*$/i;
+  /\b(?:instructions\s+for|see(?:\s+(?:the\s+)?(?:instructions\s+for|your))?|refer\s+to(?:\s+your)?|attach(?:\s+\w+){0,4}\s+to|report(?:ed)?(?:\s+\w+){0,4}\s+on|enter(?:\s+\w+){0,4}\s+on|include(?:\s+\w+){0,4}\s+with|file(?:\s+\w+){0,4}\s+with|line\s+[0-9a-z-]+\s+of|total\s+amount\s+from|copy\s+[a-z0-9]\s+of)\s*$/i;
 export const LEADING_FORM_REF_TARGET_RE =
   /^\s*\(?\s*(?:form(?:\(s\))?\s+(?:1040(?:-[a-z]+)?|w-?2[cg]?|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|8949|5498(?:-sa)?|1042-s|w-?4|w-?9)|schedule\s+[a-z0-9-]+)/i;
 
@@ -268,6 +270,7 @@ export function computeHorizontalPanelSplits(
     if (rules && rules.length > 0) {
       const ruleLo = Math.max(contentMinX + 20, left.x + 12);
       const ruleHi = Math.min(contentMaxX - 20, right.xEnd - 12);
+      const spanV = (r: RuleSegment): number => Math.min(r.end, bandMaxY) - Math.max(r.start, bandMinY);
       const tallVerts = rules.filter(
         (r) =>
           r.orientation === 'v' &&
@@ -275,11 +278,14 @@ export function computeHorizontalPanelSplits(
           r.pos < ruleHi &&
           r.end >= bandMinY &&
           r.start <= bandMaxY &&
-          Math.min(r.end, bandMaxY) - Math.max(r.start, bandMinY) >= Math.max(36, bandH * 0.3) &&
+          spanV(r) >= Math.max(48, bandH * 0.55) &&
           !localTokens.some((t) => t.x + 2 < r.pos && t.x + t.w - 2 > r.pos),
       );
       if (tallVerts.length > 0) {
-        tallVerts.sort((a, b) => Math.abs(a.pos - panelMid) - Math.abs(b.pos - panelMid));
+        tallVerts.sort((a, b) => {
+          const dSpan = spanV(b) - spanV(a);
+          return Math.abs(dSpan) > 20 ? dSpan : Math.abs(a.pos - panelMid) - Math.abs(b.pos - panelMid);
+        });
         splits.push(tallVerts[0]!.pos);
         continue;
       }
@@ -298,6 +304,20 @@ export function computeHorizontalPanelSplits(
       const a = Math.max(sMin, Math.floor(t.x));
       const b = Math.min(sMax, Math.ceil(t.x + t.w));
       for (let x = a; x <= b; x += 1) occ[x - sMin] = (occ[x - sMin] ?? 0) + 1;
+    }
+    const rowYMap = new Map<number, PageToken[]>();
+    for (const t of localTokens) {
+      const ky = Math.round(t.y / 6);
+      const arr = rowYMap.get(ky);
+      if (arr) arr.push(t); else rowYMap.set(ky, [t]);
+    }
+    for (const rToks of rowYMap.values()) {
+      const leftSide = rToks.filter((t) => t.x < right.x - 16).sort((a, b) => a.x - b.x);
+      if (leftSide.length >= 2 && /[A-Za-z]{2,}/.test(leftSide[0]!.str) && /^\(?[-−+]?(?:US)?\$\d/i.test(leftSide[leftSide.length - 1]!.str.trim())) {
+        const a = Math.max(sMin, Math.floor(leftSide[0]!.x));
+        const b = Math.min(sMax, Math.ceil(leftSide[leftSide.length - 1]!.x + leftSide[leftSide.length - 1]!.w));
+        for (let x = a; x <= b; x += 1) occ[x - sMin] = (occ[x - sMin] ?? 0) + 1;
+      }
     }
 
     let minOcc = 0xffff;
@@ -377,16 +397,17 @@ export function computeVerticalBandBounds(
           r.orientation === 'h' &&
           r.pos > cur.yMin + 8 &&
           r.pos < next.yMin - 4 &&
-          r.end - r.start >= pageWidth * 0.45,
+          r.end - r.start >= pageWidth * 0.72,
       );
       if (wideHoriz.length > 0) {
-        // Prefer the divider closest to the inter-form boundary (first divider after bottom-titled cur, else closest to midpoint)
         const curHasAbove = hasBodyInRange(bandTop, cur.yMin - 6);
-        wideHoriz.sort((a, b) =>
-          curHasAbove
+        wideHoriz.sort((a, b) => {
+          const dW = (b.end - b.start) - (a.end - a.start);
+          if (Math.abs(dW) > 30) return dW;
+          return curHasAbove
             ? a.pos - b.pos
-            : Math.abs(a.pos - (cur.yMin + next.yMin) * 0.5) - Math.abs(b.pos - (cur.yMin + next.yMin) * 0.5),
-        );
+            : Math.abs(a.pos - (cur.yMin + next.yMin) * 0.5) - Math.abs(b.pos - (cur.yMin + next.yMin) * 0.5);
+        });
         splitYs.push(wideHoriz[0]!.pos);
         continue;
       }
@@ -403,8 +424,12 @@ export function computeVerticalBandBounds(
       .filter((l) => l.y > cur.yMin + 12 && l.y < next.yMin - 6 && isAffirmativeLine(l))
       .sort((a, b) => a.y - b.y);
 
-    // 2. Bottom-titled Form bi (body sits ABOVE cur.yMin): Form bi ENDS right after cur.yMin!
-    if (curHasBodyAbove) {
+    const curIsMidTitled =
+      curHasBodyAbove &&
+      betweenLines.length > 0 &&
+      !isIdentityLine(betweenLines[0]!) &&
+      (nextHasBodyBelow || betweenLines.some((l) => isIdentityLine(l)));
+    if (curHasBodyAbove && !curIsMidTitled) {
       const firstBelow = betweenLines[0];
       const splitY = firstBelow !== undefined ? Math.min(firstBelow.y - 4, (cur.yMin + 14 + firstBelow.y) * 0.5) : Math.min(pageHeight, cur.yMin + 14);
       splitYs.push(Math.max(cur.yMin + 12, splitY));

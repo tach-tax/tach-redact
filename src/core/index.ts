@@ -3,7 +3,7 @@ export type { OcrEngine, OcrResult, OcrRun, OcrScope, PixelImage } from './ocrEn
 export { locateRange, type LocatedRange, type TextRange } from './textGeometry.ts';
 export type { CharacterSpan } from './types.ts';
 export type { AuditedDocument, SurvivingPage, SurvivingToken } from './document.ts';
-export { PrivacyClear, sealRelease, type PrivacyClearChecks } from './finalize.ts';
+export { PrivacyClear, buildAgentExport, sealRelease, type AgentHandoffArtifact, type BuildAgentExportOptions, type PrivacyClearChecks } from './finalize.ts';
 export {
   buildSignZoneLumaContext,
   extractPageAmountReads,
@@ -250,17 +250,4 @@ export {
   type AuditedLayout, type AuditedLayoutPage, type AuditedLine, type AuditedPageView, type AuditedTable,
   type Cell, type LayoutOptions, type LayoutProvider, type TableProposal,
 } from './layout.ts';
-export {
-  FORM_MANIFESTS,
-  extractPageYearTokens,
-  resolveDocumentCalendarYear,
-  type CalendarYear,
-  type FormBoxSpec,
-  type FormManifest,
-  type PageYearToken,
-  type RevisionDate,
-} from './formManifests.ts';
-export {
-  extractFormBoxReads, formatAuditedFiguresText, prepareAuditedDocument,
-  type BoxRead, type FigureLine, type PreparedDocument, type PreparedField, type PreparedFormType,
-} from './prepare.ts';
+

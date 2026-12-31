@@ -10,14 +10,11 @@ import {
   parseMoneyToken,
   reconcileDisplayedAmounts,
 } from '../src/core/displayedAmount.ts';
-import { resolveDocumentCalendarYear } from '../src/core/formManifests.ts';
 import { detectPageFormInstances } from '../src/core/forms.ts';
 import { rgbaToLuma } from '../src/core/inkMap.ts';
 import { freezePreservationObligations, reconcileOutputAudit } from '../src/core/ledger.ts';
-import type { AuditedLayoutPage, AuditedLine } from '../src/core/layout.ts';
 import { inspectOutputDocument } from '../src/core/outputWitness.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
-import { extractFormBoxReads } from '../src/core/prepare.ts';
 import { classifyPageTokens } from '../src/core/tokenClass.ts';
 import type { PageData, PageToken, RotationDegrees } from '../src/core/types.ts';
 import { scanOutputPageIndependently } from '../src/core/witnessChecks.ts';
@@ -37,39 +34,6 @@ function makePage(tokens: readonly Omit<PageToken, 'page' | 'tokenIndex'>[], ocr
     ocrUsed,
     tokens: tokens.map((t, idx) => ({ ...t, page: 0, tokenIndex: idx })),
   };
-}
-
-function makeLayoutPage(
-  items: readonly { readonly text: string; readonly x: number; readonly y: number; readonly w?: number; readonly h?: number; readonly source?: 'text' | 'ocr' }[],
-  ocrUsed = false,
-): AuditedLayoutPage {
-  const tokens = items.map((it, id) => {
-    const h = it.h ?? 10;
-    const w = it.w ?? Math.max(4, it.text.length * h * 0.55);
-    return { id, text: it.text, rect: { x: it.x, y: it.y, w, h }, source: it.source ?? ('text' as const) };
-  });
-  const byY = new Map<number, typeof tokens>();
-  for (const t of tokens) {
-    const bucket = Math.round(t.rect.y / 4) * 4;
-    const list = byY.get(bucket);
-    if (list !== undefined) list.push(t);
-    else byY.set(bucket, [t]);
-  }
-  const lines: AuditedLine[] = [...byY.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([, row]) => {
-      row.sort((a, b) => a.rect.x - b.rect.x);
-      const minX = Math.min(...row.map((r) => r.rect.x));
-      const minY = Math.min(...row.map((r) => r.rect.y));
-      const maxX = Math.max(...row.map((r) => r.rect.x + r.rect.w));
-      const maxY = Math.max(...row.map((r) => r.rect.y + r.rect.h));
-      return {
-        text: row.map((r) => r.text).join(' '),
-        tokenIds: row.map((r) => r.id),
-        bounds: { x: minX, y: minY, w: maxX - minX, h: maxY - minY },
-      };
-    });
-  return { pageIndex: 0, width: 612, height: 792, ocrUsed, tokens, lines, tables: [] };
 }
 
 async function renderBlankLuma(width: number, height: number, drawRects: readonly { x: number; y: number; w: number; h: number; gray?: number }[]) {
@@ -105,13 +69,7 @@ describe('M10 v0.4.1 Astra structural remediation (P0-01..09, P1-01..17, P2-01..
     expect(reads).toHaveLength(1);
     expect(reads[0]!.kind === 'unresolvedSign' || (reads[0]!.kind === 'amount' && reads[0]!.amount.cents === -125000)).toBe(true);
 
-    const lp = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: '1099-INT', x: 70, y: 40 },
-      { text: '1', x: 40, y: 180 }, { text: 'Interest', x: 52, y: 180 }, { text: 'income', x: 96, y: 180 },
-      { text: '-$', x: 40, y: 200, w: 10 }, { text: '1,250.00', x: 140, y: 200, w: 42 },
-    ]);
-    const b1 = extractFormBoxReads(lp).boxReads.find((b) => b.box === '1');
-    expect(b1?.kind).toBe('unresolved');
+
   });
 
   it('P0-02: raster sign zone covers full textual sign distance + glyph width (24pt gap, 5x1pt drawn minus)', async () => {
@@ -168,76 +126,6 @@ describe('M10 v0.4.1 Astra structural remediation (P0-01..09, P1-01..17, P2-01..
     const sameRecon = reconcileDisplayedAmounts(extractPageAmountReads(inPage), extractPageAmountReads(shiftedSameOrder), new Set());
     expect(sameRecon.preserved).toBe(2);
     expect(sameRecon.mismatches).toHaveLength(0);
-  });
-
-  it('P0-05..P0-08: marginal overlap, number-only competing box, glued Total:$amt, and multi-column Net pay never leak into blank Box 2', () => {
-    // P0-05: $1,250.00 at y=170 (h=10) above blank Box 2 at y=180 (h=10)
-    const p05 = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: 'W-2', x: 70, y: 40 },
-      { text: '$1,250.00', x: 340, y: 170, w: 46, h: 10 },
-      { text: '2', x: 300, y: 180, h: 10 }, { text: 'Federal', x: 310, y: 180, h: 10 },
-      { text: 'income', x: 350, y: 180, h: 10 }, { text: 'tax', x: 390, y: 180, h: 10 }, { text: 'withheld', x: 410, y: 180, h: 10 },
-    ]);
-    expect(extractFormBoxReads(p05).boxReads.find((b) => b.box === '2')?.kind).toBe('blank');
-
-    // P0-06: number-only competing Box 4 ("4 $7,440.00") below blank Box 2
-    const p06 = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: 'W-2', x: 70, y: 40 },
-      { text: '2', x: 300, y: 180 }, { text: 'Federal', x: 310, y: 180 }, { text: 'income', x: 350, y: 180 }, { text: 'tax', x: 390, y: 180 }, { text: 'withheld', x: 410, y: 180 },
-      { text: '4', x: 300, y: 210 }, { text: '$7,440.00', x: 315, y: 210 },
-    ]);
-    expect(extractFormBoxReads(p06).boxReads.find((b) => b.box === '2')?.kind).toBe('blank');
-
-    // P0-07: glued "Total:$7,440.00" below blank Box 2
-    const p07 = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: 'W-2', x: 70, y: 40 },
-      { text: '2', x: 300, y: 180 }, { text: 'Federal', x: 310, y: 180 }, { text: 'income', x: 350, y: 180 }, { text: 'tax', x: 390, y: 180 }, { text: 'withheld', x: 410, y: 180 },
-      { text: 'Total:$7,440.00', x: 300, y: 210 },
-    ]);
-    expect(extractFormBoxReads(p07).boxReads.find((b) => b.box === '2')?.kind).toBe('blank');
-
-    // P0-08: multi-value payroll summary ("Net pay" | "$600.00" | "$4,200.00") + Regular/Bonus/Deferred compensation
-    for (const label of ['Net pay', 'Regular pay', 'Bonus pay', 'Deferred compensation'] as const) {
-      const parts = label.split(' ');
-      const p08 = makeLayoutPage([
-        { text: 'Form', x: 40, y: 40 }, { text: 'W-2', x: 70, y: 40 },
-        { text: '2', x: 300, y: 180 }, { text: 'Federal', x: 310, y: 180 }, { text: 'income', x: 350, y: 180 }, { text: 'tax', x: 390, y: 180 }, { text: 'withheld', x: 410, y: 180 },
-        ...parts.map((w, idx) => ({ text: w, x: 40 + idx * 44, y: 205 })),
-        { text: '$600.00', x: 190, y: 205 },
-        { text: '$4,200.00', x: 300, y: 205 },
-      ]);
-      expect(extractFormBoxReads(p08).boxReads.find((b) => b.box === '2')?.kind, label).toBe('unresolved');
-    }
-  });
-
-  it('P0-09 & P1-17: non-calendar dates never mint taxYear, and closed revision span does not suppress trailing title year', () => {
-    const rejectCases: readonly (readonly { text: string; x: number; y: number }[])[] = [
-      [{ text: 'For calendar year', x: 40, y: 40 }, { text: '(Rev: January 2024)', x: 40, y: 54 }],
-      [{ text: 'For calendar year', x: 40, y: 40 }, { text: '(Rev. Date: January 2024)', x: 40, y: 54 }],
-      [{ text: 'For calendar year', x: 40, y: 40 }, { text: 'Copyright 2024', x: 40, y: 54 }],
-      [{ text: 'Form W-2 © 2024', x: 40, y: 40 }],
-      [{ text: 'Form 1099-INT (Rev. 01 / 15 / 2024)', x: 40, y: 40 }],
-    ];
-    for (const rows of rejectCases) {
-      const toks = rows.flatMap((r) => {
-        let cx = r.x;
-        return r.text.split(' ').map((w) => {
-          const item = { text: w, x: cx, y: r.y, w: Math.max(4, w.length * 5.5), h: 10 };
-          cx += item.w + 3;
-          return item;
-        });
-      });
-      expect(resolveDocumentCalendarYear([makeLayoutPage(toks)]), rows.map((r) => r.text).join(' | ')).toBeUndefined();
-    }
-
-    // P1-17: Form 1099-INT (Rev. January 2024) 2025 -> '2025'
-    let cx = 40;
-    const p17Toks = 'Form 1099-INT (Rev. January 2024) 2025'.split(' ').map((w) => {
-      const item = { text: w, x: cx, y: 40, w: Math.max(4, w.length * 5.5), h: 10 };
-      cx += item.w + 3;
-      return item;
-    });
-    expect(resolveDocumentCalendarYear([makeLayoutPage(p17Toks)])).toBe('2025');
   });
 
   it('P1-01 & P1-02: rotated OCR pages (0/90/180/270) and OCR S1,250.00 reconcile 1/1 after burn & rebuild', async () => {
@@ -317,15 +205,13 @@ describe('M10 v0.4.1 Astra structural remediation (P0-01..09, P1-01..17, P2-01..
     expect(cls[2]!.valueKind).toBe('share_count');
     expect(scanOutputPageIndependently(tcPage, { redactEin: false }).ambiguousCount).toBe(0);
 
-    // P1-06: U+2012 figure dash in prepare AND toWinAnsiSafe
+    // P1-06: U+2012 figure dash in amount parsing AND toWinAnsiSafe
     expect(toWinAnsiSafe('\u2012$500.00')).toBe('-$500.00');
-    const figDashPg = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: 'W-2', x: 70, y: 40 },
-      { text: '1', x: 40, y: 180 }, { text: 'Wages', x: 52, y: 180 },
-      { text: '\u2012', x: 95, y: 180, w: 5 }, { text: '$500.00', x: 104, y: 180, w: 36 },
-    ]);
-    const fdRead = extractFormBoxReads(figDashPg).boxReads.find((b) => b.box === '1');
-    expect(fdRead?.kind === 'read' ? fdRead.cents : null).toBe(-50000);
+    const fdRead = extractPageAmountReads(makePage([
+      { str: '\u2012', x: 95, y: 180, w: 5, h: 10, fontSize: 10 },
+      { str: '$500.00', x: 104, y: 180, w: 36, h: 10, fontSize: 10 },
+    ]))[0];
+    expect(fdRead?.kind === 'amount' ? fdRead.amount.cents : null).toBe(-50000);
 
     // P1-07: canonical signed text always round-trips + preserves -$0.00
     for (const [tokens, expectedText] of [
@@ -411,64 +297,6 @@ describe('M10 v0.4.1 Astra structural remediation (P0-01..09, P1-01..17, P2-01..
   });
 
   it('P1-10..P1-16: wrapped captions, right-aligned amounts, malformed money, 2-up preparation, and form detection hygiene', () => {
-    // P1-10: wrapped extractable captions become extractable
-    const wrappedW2 = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: 'W-2', x: 70, y: 40 },
-      { text: '1', x: 40, y: 180 }, { text: 'Wages,', x: 52, y: 180 }, { text: 'tips,', x: 90, y: 180 }, { text: 'other', x: 115, y: 180 },
-      { text: 'compensation', x: 40, y: 192 },
-      { text: '$1,250.00', x: 40, y: 208 },
-    ]);
-    const wrapRead = extractFormBoxReads(wrappedW2).boxReads.find((b) => b.box === '1');
-    expect(wrapRead?.kind === 'read' ? wrapRead.cents : null).toBe(125000);
-
-    const wrappedDiv = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: '1099-DIV', x: 70, y: 40 },
-      { text: '1a', x: 40, y: 180 }, { text: 'Total', x: 58, y: 180 }, { text: 'ordinary', x: 90, y: 180 },
-      { text: 'dividends', x: 40, y: 192 },
-      { text: '$1,250.00', x: 40, y: 208 },
-    ]);
-    const divWrapRead = extractFormBoxReads(wrappedDiv).boxReads.find((b) => b.box === '1a');
-    expect(divWrapRead?.kind === 'read' ? divWrapRead.cents : null).toBe(125000);
-
-    // P1-11: legitimate right-aligned amount at x=540 inside Box 2 (x=300)
-    const rightAligned = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: 'W-2', x: 70, y: 40 },
-      { text: '2', x: 300, y: 180 }, { text: 'Federal', x: 310, y: 180 }, { text: 'income', x: 350, y: 180 }, { text: 'tax', x: 390, y: 180 }, { text: 'withheld', x: 410, y: 180 },
-      { text: '$12,750.00', x: 540, y: 200 },
-      { text: '4', x: 300, y: 215 }, { text: 'Social', x: 310, y: 215 }, { text: 'security', x: 345, y: 215 }, { text: 'tax', x: 390, y: 215 }, { text: 'withheld', x: 410, y: 215 },
-    ]);
-    const raRead = extractFormBoxReads(rightAligned).boxReads.find((b) => b.box === '2');
-    expect(raRead?.kind === 'read' ? raRead.cents : null).toBe(1275000);
-
-    // P1-12: malformed money ($1,2O0.00 alone, OR $500.00 + $1,25.00) -> unresolved, NEVER blank or clean read
-    const mal1 = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: '1099-INT', x: 70, y: 40 },
-      { text: '1', x: 40, y: 180 }, { text: 'Interest', x: 52, y: 180 }, { text: 'income', x: 96, y: 180 },
-      { text: '$1,2O0.00', x: 40, y: 200 },
-    ]);
-    expect(extractFormBoxReads(mal1).boxReads.find((b) => b.box === '1')?.kind).toBe('unresolved');
-
-    const mal2 = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: '1099-INT', x: 70, y: 40 },
-      { text: '1', x: 40, y: 180 }, { text: 'Interest', x: 52, y: 180 }, { text: 'income', x: 96, y: 180 },
-      { text: '$500.00', x: 40, y: 200 }, { text: '$1,25.00', x: 110, y: 200 },
-    ]);
-    expect(extractFormBoxReads(mal2).boxReads.find((b) => b.box === '1')?.kind).toBe('unresolved');
-
-    // P1-13: side-by-side 2-up W-2 forms get distinct formInstance IDs and separate Box 1 reads
-    const twoUpW2 = makeLayoutPage([
-      { text: 'Form', x: 40, y: 40 }, { text: 'W-2', x: 70, y: 40 },
-      { text: '1', x: 40, y: 180 }, { text: 'Wages', x: 52, y: 180 }, { text: '$80,000.00', x: 40, y: 200 },
-      { text: 'Form', x: 330, y: 40 }, { text: 'W-2', x: 360, y: 40 },
-      { text: '1', x: 330, y: 180 }, { text: 'Wages', x: 342, y: 180 }, { text: '$95,000.00', x: 330, y: 200 },
-    ]);
-    const twoUpReads = extractFormBoxReads(twoUpW2).boxReads.filter((b) => b.box === '1');
-    expect(twoUpReads).toHaveLength(2);
-    expect(twoUpReads[0]?.formInstance).toBe(0);
-    expect(twoUpReads[0]?.kind === 'read' ? twoUpReads[0].cents : null).toBe(8000000);
-    expect(twoUpReads[1]?.formInstance).toBe(1);
-    expect(twoUpReads[1]?.kind === 'read' ? twoUpReads[1].cents : null).toBe(9500000);
-
     // P1-14: separated descriptive title "Interest Income" at (300,60) with no right-column body -> 1 instance
     const sepTitle = makePage([
       { str: 'Form 1099-INT', x: 40, y: 40, w: 72, h: 10, fontSize: 10 },

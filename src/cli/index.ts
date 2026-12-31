@@ -120,7 +120,7 @@ export async function redactPdfBufferNode(
   const managed = await createNodeAdapters({ ...options, enableNer, ocrMode, verifyOutputPixels });
   try {
     return await redactPdf(pdfBytes, managed.adapters, {
-      redactEin: options.redactEin ?? false,
+      redactEin: options.redactEin ?? true,
       ocrMode,
       enableNer,
       verifyOutputPixels,
@@ -139,6 +139,7 @@ export interface RedactPdfFileOutcome {
 
 export interface RedactPdfFileOptions extends NodeRedactOptions {
   readonly textOutPath?: string;
+  readonly previewOutPath?: string;
   readonly layoutJson?: {
     readonly path?: string;
     readonly build: (audited: AuditedDocument) => Promise<unknown>;
@@ -170,6 +171,15 @@ export async function redactPdfFile(
       throw new Error('Refusing to write colliding paths: text output path must differ from output PDF path.');
     }
   }
+  if (options.previewOutPath !== undefined) {
+    validateOutputDestination(options.previewOutPath, inputPath, force, 'preview PDF');
+    if (isSameRealPathOrInode(outputPath, options.previewOutPath)) {
+      throw new Error('Refusing to write colliding paths: preview PDF path must differ from output PDF path.');
+    }
+    if (options.textOutPath !== undefined && isSameRealPathOrInode(options.textOutPath, options.previewOutPath)) {
+      throw new Error('Refusing to write colliding paths: preview PDF path must differ from text output path.');
+    }
+  }
   const layoutPath = options.layoutJson?.path;
   if (layoutPath !== undefined) {
     validateOutputDestination(layoutPath, inputPath, force, 'JSON output');
@@ -187,7 +197,7 @@ export async function redactPdfFile(
   let result: RedactResult;
   if (sharedAdapters !== undefined) {
     result = await redactPdf(inputBytes, sharedAdapters, {
-      redactEin: options.redactEin ?? false,
+      redactEin: options.redactEin ?? true,
       ocrMode: options.ocrMode ?? 'auto',
       enableNer: options.enableNer ?? true,
       verifyOutputPixels: options.verifyOutputPixels ?? true,
@@ -238,9 +248,12 @@ export async function redactPdfFile(
     };
   }
 
-  // Fidelity-only review (`privacyUncertain: false`): local non-verified preview PDF ONLY (no audited text or layout!).
-  commit(outputPath, result.previewPdf, { label: 'output PDF' });
-  return { result, written: true, writtenFiles };
+  // Fidelity-only review (`privacyUncertain: false`): NEVER write to requested `--out`!
+  // Write local non-verified preview ONLY when a separate `--preview-out` path is explicitly provided.
+  if (options.previewOutPath !== undefined) {
+    commit(options.previewOutPath, result.previewPdf, { label: 'preview PDF' });
+  }
+  return { result, written: false, writtenFiles };
 }
 
 export { NodeCanvasAdapter, NodeCanvasSurface } from './canvasAdapter.ts';
@@ -254,7 +267,4 @@ export {
   type AuditedLayout, type AuditedLayoutPage, type AuditedLine, type AuditedPageView, type AuditedTable,
   type Cell, type LayoutOptions, type LayoutProvider, type TableProposal,
 } from '../core/layout.ts';
-export {
-  formatAuditedFiguresText, prepareAuditedDocument,
-  type FigureLine, type PreparedDocument, type PreparedField, type PreparedFormType,
-} from '../core/prepare.ts';
+

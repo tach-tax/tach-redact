@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 import { createNodeAdapters } from '../src/cli/index.ts';
 import { buildSignZoneLumaContext, extractPageAmountReads, extractSurvivingAmountReads, parseMoneyToken, reconcileDisplayedAmounts } from '../src/core/displayedAmount.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
-import { prepareAuditedDocument } from '../src/core/prepare.ts';
 import type { PageData, PageToken } from '../src/core/types.ts';
 
 async function buildForm8949NativePdf(opts: {
@@ -144,9 +143,7 @@ describe('M10 Fuzzer 2 (REDACT-S2): Signed DisplayedAmount polarity & filled PDF
           verifyOutputPixels: true,
         });
         if (res.verdict === 'verified') {
-          const prepared = await prepareAuditedDocument(res.audited, v.name);
-          const allText = `${res.auditedText}\n${prepared.figureLines.map((f) => f.text).join('\n')}`;
-          const hasNegative1250 = /(?:-\s*\$1,250\.00|\(\$1,250\.00\))/.test(allText);
+          const hasNegative1250 = /(?:-\s*\$1,250\.00|\(\$1,250\.00\))/.test(res.auditedText);
           expect(
             hasNegative1250,
             `${v.name}: verified Form 8949 flipped -$1,250.00 to positive! auditedText=${res.auditedText}`,

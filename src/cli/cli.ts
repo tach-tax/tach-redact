@@ -6,7 +6,6 @@ import { buildSafeOutputFilename } from '../core/assurance.ts';
 import type { AssuranceLevel, OcrMode, RedactionReport } from '../core/types.ts';
 import { buildAuditedLayout } from '../core/layout.ts';
 import { StdioLayoutProvider } from './layoutProvider.ts';
-import { runPrepare } from './prepare.ts';
 import {
   checkJsonOutput,
   collectPdfPaths,
@@ -30,12 +29,10 @@ export interface ParsedCliArgs {
   readonly input: string;
   readonly out: string;
   readonly reportJson: boolean;
-  readonly prepare: boolean;
-  readonly approve: boolean;
   readonly textStdout: boolean;
   readonly layoutJson?: string;
   readonly layoutProvider?: string;
-  readonly outJson?: string;
+  readonly previewOut?: string;
   readonly includeFilenames: boolean;
   readonly textOut?: string;
   readonly redactEin: boolean;
@@ -66,20 +63,19 @@ const DEFAULT_IO: CliIo = {
 const HELP_TEXT = [
   'Usage:',
   '  tach-redact setup [--variant small|tiny] [--cache-dir <dir>] [--check]',
-  '  tach-redact prepare <input.pdf|dir> [--approve] [--out-json <path>] [options]',
   '  tach-redact <input.pdf|dir> --out <output.pdf|dir> [options]',
   '',
   'Options:',
-  '  -o, --out <path>          Output PDF file or directory (required; must differ from input)',
-  '  --approve                 Release verified figures after batch processing (prepare only)',
-  '  --out-json <path>         Write the approved batch here instead of stdout',
+  '  -o, --out <path>          Verified output PDF file or directory (required; never written on review/blocked)',
+  '  --preview-out <path>      Separate local-only preview PDF path for fidelity-only review (never --out)',
   '  --layout-json <path>      Write verified layout JSON file or directory',
   '  --text-stdout             Print verified lines only to stdout',
-  '  --layout-provider <cmd>   Local geometry command for prepare or --layout-json',
+  '  --layout-provider <cmd>   Local geometry command for --layout-json',
   '  --report-json             Emit JSON redaction summary to stdout (neutral file IDs, counts, boxes, assurance)',
-  '  --include-filenames       Include original input/output filenames in reports or approved batches (omitted by default)',
+  '  --include-filenames       Include original input/output filenames in reports (omitted by default)',
   '  --text-out <path>         Write verified audited plain text file or directory',
-  '  --redact-ein              Also redact employer/payer EINs (kept visible by default)',
+  '  --redact-ein              Redact all EINs (default in v0.5.0)',
+  '  --keep-ein                Keep explicitly labelled employer/payer/lender EINs visible',
   '  --no-ner                  Disable local ONNX NER layer (assurance -> review, privacyUncertain: true)',
   '  --model-dir <dir>         Directory containing Mozilla/smart-pii-redactor-v1-onnx assets',
   '  --ocr-engine <engine>     paddle (default, run tach-redact setup) or tesseract',
@@ -101,10 +97,8 @@ const HELP_TEXT = [
 ].join('\n');
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
-  const prepare = argv[0] === 'prepare';
-  let approve = false;
   let layoutJson: string | undefined;
-  let outJson: string | undefined;
+  let previewOut: string | undefined;
   let layoutProvider: string | undefined;
   let textStdout = false;
   let input = '';
@@ -112,7 +106,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let reportJson = false;
   let includeFilenames = false;
   let textOut: string | undefined;
-  let redactEin = false;
+  let redactEin = true;
   let enableNer = true;
   let modelDir: string | undefined;
   let ocrDataPath: string | undefined;
@@ -126,7 +120,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let force = false;
   let help = false;
 
-  for (let i = prepare ? 1 : 0; i < argv.length; i += 1) {
+  for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === undefined) continue;
     if (arg === '-h' || arg === '--help') {
@@ -136,15 +130,17 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       if (val === undefined) throw new CliUsageError(`${arg} requires a path argument.`);
       out = val;
       i += 1;
-    } else if (arg === '--approve') {
-      approve = true;
+    } else if (arg === '--preview-out') {
+      const val = argv[i + 1];
+      if (val === undefined) throw new CliUsageError('--preview-out requires a path argument.');
+      previewOut = val;
+      i += 1;
     } else if (arg === '--text-stdout') {
       textStdout = true;
-    } else if (arg === '--layout-json' || arg === '--out-json' || arg === '--layout-provider') {
+    } else if (arg === '--layout-json' || arg === '--layout-provider') {
       const val = argv[++i];
       if (!val?.trim() || val.startsWith('-')) throw new CliUsageError(`${arg} requires an argument.`);
       if (arg === '--layout-json') layoutJson = val;
-      if (arg === '--out-json') outJson = val;
       if (arg === '--layout-provider') layoutProvider = val;
     } else if (arg === '--report-json') {
       reportJson = true;
@@ -157,6 +153,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       i += 1;
     } else if (arg === '--redact-ein') {
       redactEin = true;
+    } else if (arg === '--keep-ein') {
+      redactEin = false;
     } else if (arg === '--no-ner') {
       enableNer = false;
     } else if (arg === '--no-pixel-verify') {
@@ -205,17 +203,13 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
   }
 
-  if (prepare && (out || reportJson || textOut !== undefined || layoutJson || textStdout || acceptReview || keepFilenames)) {
-    throw new CliUsageError('Redaction output flags and overrides are unavailable with prepare.');
-  }
-  if (!prepare && (approve || outJson)) throw new CliUsageError('Use prepare with --approve or --out-json.');
-  if (!prepare && layoutProvider && !layoutJson) throw new CliUsageError('A layout provider requires --layout-json.');
+  if (layoutProvider && !layoutJson) throw new CliUsageError('A layout provider requires --layout-json.');
   if (textStdout && reportJson) throw new CliUsageError('Choose --text-stdout or --report-json.');
   return {
-    prepare, approve, textStdout,
+    textStdout,
     ...(layoutJson && { layoutJson }),
     ...(layoutProvider && { layoutProvider }),
-    ...(outJson && { outJson }),
+    ...(previewOut !== undefined ? { previewOut } : {}),
     input,
     out,
     reportJson,
@@ -379,11 +373,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     io.writeOut(HELP_TEXT);
     return 0;
   }
-  if (parsed.prepare) {
-    if (parsed.input) return runPrepare(parsed, io);
-    io.writeErr('A PDF or folder is required for prepare.');
-    return 2;
-  }
+
   if (parsed.input.length === 0 || parsed.out.length === 0) {
     io.writeErr('Error: <input.pdf|dir> and --out <output.pdf|dir> are required.\n');
     io.writeErr(HELP_TEXT);
@@ -455,6 +445,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             verifyOutputPixels: parsed.verifyOutputPixels,
             force: parsed.force,
             ...(job.textOutPath !== undefined ? { textOutPath: job.textOutPath } : {}),
+            ...(parsed.previewOut !== undefined && jobs.length === 1 ? { previewOutPath: resolve(parsed.previewOut) } : {}),
             ...(wantsLayout
               ? {
                   layoutJson: {

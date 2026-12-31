@@ -18,7 +18,7 @@ Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/S
 
 ## Honest Scope & Limits
 
-- **Supported identifiers:** SSN, ITIN, masked SSN, names (taxpayer, spouse, dependent, recipient, preparer), street addresses & ZIP+4 suffixes, label-anchored DOB, label-anchored account/routing/checking/savings/customer numbers, label-anchored driver's license / passport / state ID numbers, emails, phone numbers, common 1D / USPS IMb / 2D barcodes (QR, and horizontal/vertical ISO/IEC 15438 PDF417 detected via start/stop bar patterns across 144, 288, and 300 DPI scans) on digital and scanned pages, and opt-in EINs.
+- **Supported identifiers:** SSN, ITIN, masked SSN, names (taxpayer, spouse, dependent, recipient, preparer), street addresses & ZIP+4 suffixes, label-anchored DOB, label-anchored account/routing/checking/savings/customer numbers, label-anchored driver's license / passport / state ID numbers, emails, phone numbers, common 1D / USPS IMb / 2D barcodes (QR, and horizontal/vertical ISO/IEC 15438 PDF417 detected via start/stop bar patterns across 144, 288, and 300 DPI scans) on digital and scanned pages, and all EINs by default (pass `--keep-ein` to keep explicitly labelled employer/payer EINs).
 - **Not reliably covered automatically:** Unlabeled arbitrary ID numbers, handwritten notes or signatures, low-resolution/heavily degraded scans, very small/low-resolution/heavily degraded or non-standard barcodes (e.g., Aztec/MaxiCode/DataBar, ultra-compact PDF417 below ~0.4–0.5 pt typical minimum module width depending on scan resolution, or damaged PDF417 missing intact start/stop guards), and unusual or densely customized multi-form layouts that diverge from standard IRS form structure.
 - **Inspect every redacted page before sharing.** Even when all automated checks pass (`verified` / `CHECKS PASSED`), visual inspection remains essential.
 
@@ -51,8 +51,6 @@ tach-redact ./1099B.pdf --out ./1099B.redacted.pdf --report-json
 ### Prepare figures locally
 
 ```bash
-tach-redact prepare ./forms --out-json ./figures.json
-tach-redact prepare ./forms --approve > figures.json
 tach-redact form.pdf --out clean.pdf --layout-json layout.json --text-stdout
 ```
 
@@ -62,11 +60,11 @@ Verified documents can contribute W-2 boxes 1 and 2, 1099-INT boxes 1 and 4, 109
 
 For local inspection, `--layout-json` writes surviving words, lines and tables. `--text-stdout` prints the surviving lines. Both require `verified` and are withheld on `review` and `blocked`. Companion files (`--text-out`, `--layout-json`) are published before the PDF, which is published last as the commit marker. Inspect these sensitive outputs before sharing.
 
-Optionally pass `--layout-provider "/absolute/path/to/program --option"` to `prepare` or `--layout-json`. Use only a trusted, isolated local program. It runs with your system permissions. Each invocation receives one JSON line with `pageIndex`, `width`, `height` and `survivingBoxes` (IDs and rectangles only). Return one JSON array of tables on one line, each with `bounds` and `cells` containing `row`, `column` and `bounds`. Rectangles use `{x,y,w,h}`. Tach Redact rebuilds text from verified words and keeps tables out of approved JSON. Invalid responses, responses over 1 MiB and runs exceeding 30 seconds fail closed.
+Optionally pass `--layout-provider "/absolute/path/to/program --option"` to `--layout-json`. Use only a trusted, isolated local program. It runs with your system permissions. Each invocation receives one JSON line with `pageIndex`, `width`, `height` and `survivingBoxes` (IDs and rectangles only). Return one JSON array of tables on one line, each with `bounds` and `cells` containing `row`, `column` and `bounds`. Rectangles use `{x,y,w,h}`. Tach Redact rebuilds text from verified words and keeps tables out of approved JSON. Invalid responses, responses over 1 MiB and runs exceeding 30 seconds fail closed.
 
 ### Choosing an OCR engine
 
-The CLI uses `--ocr-engine paddle --variant tiny` for both redaction and `prepare`. Only `setup` downloads files. It verifies each detector, recognizer and configuration against a pinned SHA-256 digest before installing it. Setup and processing accept the same `--cache-dir <dir>` (default `$XDG_CACHE_HOME/tach-redact/ppocrv6`, normally `~/.cache/tach-redact/ppocrv6`).
+The CLI uses `--ocr-engine paddle --variant tiny` for local OCR and post-burn pixel verification. Only `setup` downloads files. It verifies each detector, recognizer and configuration against a pinned SHA-256 digest before installing it. Setup and processing accept the same `--cache-dir <dir>` (default `$XDG_CACHE_HOME/tach-redact/ppocrv6`, normally `~/.cache/tach-redact/ppocrv6`).
 
 If a page needs OCR and the selected Paddle files are missing, the CLI stops with exit code 2. Run `tach-redact setup` or explicitly choose Tesseract with local language data. The CLI never switches engines automatically. Native PDFs that need no input OCR still produce output without a model download. Skipping post-burn pixel verification gives `PIXEL_VERIFY_SKIPPED` and requires review (exit 3, or 0 with `--accept-review`). Input OCR policy and post-burn verification remain independent. Both passes use the selected engine and may share recognition errors.
 
@@ -103,7 +101,9 @@ Redaction never downloads models. Install `onnxruntime-node` and place verified 
 | `--report-json` | Emit JSON summary to stdout (neutral `file-N` / `output-N.pdf` IDs, counts, normalized boxes, OCR & assurance status) |
 | `--include-filenames` | Include original input/output filenames in `--report-json` and stdout (omitted by default to avoid echoing PII filenames) |
 | `--text-out <path>` | Write line-preserving redacted plain text file or directory |
-| `--redact-ein` | Also redact employer/payer EINs (kept visible by default so forms stay distinguishable) |
+| `--redact-ein` | Redact all EINs (default in v0.5.0) |
+| `--keep-ein` | Keep explicitly labelled employer/payer/lender EINs visible |
+| `--preview-out <path>` | Write a separate local-only preview PDF on fidelity-only review (never `--out`) |
 | `--no-ner` | Disable optional local ONNX NER layer (adds `NER_DISABLED` review reason) |
 | `--model-dir <dir>` | Path to local SHA-256-verified `Mozilla/smart-pii-redactor-v1-onnx` directory (or `TACH_REDACT_MODEL_DIR`) |
 | `--ocr-engine <engine>` | `paddle` (default) or `tesseract` |
@@ -144,11 +144,11 @@ Verified in-process results include an `audited` handle (`result.verdict === 've
 The browser worker sends `auditedText` and `pdfBytes` on `result` (`verdict: 'verified'`) messages only. Fidelity-only `review` (`privacyUncertain: false`) carries `previewPdfBytes` without `auditedText`; `privacyUncertain: true` `review` and `blocked` messages carry reasons and report only (zero PDF bytes, text, or previews).
 
 ```ts
-import { formatAuditedText, formatAuditedFiguresText, prepareAuditedDocument } from '@tach-tax/redact/browser';
+import { buildAgentExport, formatAuditedText } from '@tach-tax/redact/browser';
 
 if (result.audited) {
   const text = formatAuditedText(result.audited);
-  const figures = formatAuditedFiguresText(await prepareAuditedDocument(result.audited, 'doc-1'));
+  const handoff = buildAgentExport(result, { includeText: true });
 }
 ```
 

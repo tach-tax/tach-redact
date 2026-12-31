@@ -1165,7 +1165,6 @@ function collectPositiveIssuerBlockSegments(
 
 export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolean): Set<number> {
   const owned = new Set<number>();
-  if (redactEin) return owned;
   const lines = groupTokensIntoLines(page.tokens);
   const segments = splitLinesIntoSegments(lines, page.width);
 
@@ -1178,7 +1177,7 @@ export function collectIssuerOwnedTokenIndices(page: PageData, redactEin: boolea
         for (const child of collectPositiveIssuerBlockSegments(seg, segments, false)) {
           for (const t of child.tokens) owned.add(t.tokenIndex);
         }
-      } else if (!/\b\d{2}-\d{7}\b/.test(seg.text)) {
+      } else if (!redactEin && !/\b\d{2}-\d{7}\b/.test(seg.text)) {
         for (const child of findSegmentsBelow(seg, segments, 1, false, false)) {
           if (/\b\d{2}-\d{7}\b/.test(child.text)) {
             for (const t of child.tokens) owned.add(t.tokenIndex);
@@ -1333,6 +1332,21 @@ export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
   for (const seg of segments) {
     if (isNumericOrTabularSegment(seg)) continue;
     const matches = matchAllAnchorRulesInSegment(seg, page.ocrUsed);
+    const payeeMatch = /\b(?:pay(?:able)?\s+to(?:\s+the\s+order\s+of)?|prepared\s+for)\s+([A-Z][a-zA-Z'’-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z'’-]+)(?=\s+(?:by|for|on|at|—|-|,)|$)/i.exec(seg.text);
+    if (payeeMatch?.[1] && !isCorporateEntityText(payeeMatch[1])) {
+      const nameStart = (payeeMatch.index ?? 0) + payeeMatch[0].lastIndexOf(payeeMatch[1]);
+      const nameEnd = nameStart + payeeMatch[1].length;
+      let pos = 0;
+      const pToks: PageToken[] = [];
+      for (const t of seg.tokens) {
+        const ti = seg.text.indexOf(t.str, pos);
+        const ts = ti >= 0 ? ti : pos;
+        const te = ts + t.str.length;
+        pos = te;
+        if (te > nameStart && ts < nameEnd) pToks.push(t);
+      }
+      if (pToks.length > 0) addSpatialSpan(out, counter, seg.page, 'NAME', pToks, 0.94, 'payee_name');
+    }
     if (matches.length === 0) {
       if (((t: string) => !ISSUER_ROLE_NAME_EXCL_RE.test(t) && STANDALONE_PERSON_ROLE_SEG_RE.test(t))(seg.text.trim())) {
         resolveAnchorValue(STANDALONE_PERSON_ROLE_RULE, seg, segments, page.ocrUsed, out, counter, []);
@@ -1341,7 +1355,9 @@ export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
     }
 
     for (const matched of matches) {
-      if (matched.rule.isIssuerSide && !options.redactEin) {
+      if (matched.rule.id === 'recipient_address' && /\bif\s+address(?:\s+or\s+description)?\s+of\s+property\s+securing\s+mortgage\b|\bis\s+the\s+same\s+as\b|\bthe\s+box\s+is\s+checked\b|\bentered\s+in\s+box\s+8\b/i.test(seg.text)) continue;
+      if (matched.rule.isIssuerSide) {
+        if (matched.rule.id === 'issuer_ein' && options.redactEin) continue;
         issuerOwnedSegments.add(matched.subSegment);
         // Stop issuer block at first City/State/ZIP line; NEVER let `issuer_ein` swallow recipient lines below!
         if (matched.rule.allowAddressBelow) {

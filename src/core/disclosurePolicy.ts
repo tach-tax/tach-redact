@@ -45,7 +45,7 @@ export const MODEL_SIGNAL_THRESHOLD = 0.6;
 export function decide(
   signals: readonly Signal[],
   proofs: readonly KeepProof[],
-  options: { readonly redactEin: boolean } = { redactEin: false },
+  options: { readonly redactEin: boolean } = { redactEin: true },
 ): TokenDecision {
   const nonEmptySignals = signals.length > 0 ? (signals as readonly [Signal, ...Signal[]]) : null;
   const issuerProof = proofs.find((p) => p.kind === 'issuerBlock');

@@ -28,7 +28,7 @@ export interface ResolvedExpression {
 }
 
 const DETACHED_CLOSE_PAREN_RE = /^\)$/;
-const LEADING_ACCT_WORD_RE = /^(?:(?:[([<]\s*)?(?:c\.?r\.?|d\.?r\.?|d\.?b\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+balance)?|deficit|neg(?:ative)?|minus)(?:\s*[)\]>])?\.?)$/i;
+const LEADING_ACCT_WORD_RE = /^(?:[([<]\s*[-−]\s*[)\]>]|(?:[([<]\s*)?(?:c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)(?:\s*[)\]>])?\.?)$/i;
 const TRAILING_PAREN_CUE_RE = /^[([<]\s*(?:[-−]|c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)\.?\s*[)\]>]\.?$/i;
 const TRAILING_ABBR_CUE_RE = /^(?:c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?)$/i;
 const TRAILING_WORD_CUE_RE = /^(?:(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)\.?$/i;
@@ -347,7 +347,15 @@ export function resolveAccountingExpression(
     ambiguousZone = frag.bbox;
   }
 
-  // Leading accounting-word / paren cues (CR $1,250.00, (CR) $1,250.00, (loss) $1,250.00, minus $1,250.00) -> unresolvedSign
+  // Accounting cue between currency symbol and digits (`$ (-) 1,250.00`, `$ (CR) 1,250.00`) -> unresolvedSign
+  if (signKind === 'none' && !ambiguousSignMark && p1 !== undefined && LEADING_ACCT_WORD_RE.test(p1.text.trim()) && gap1 >= -2 && gap1 <= maxSignGap) {
+    glyphFrags.unshift(p1);
+    if (p2 !== undefined && pk2 === 'dollar' && gap2 >= -2 && gap2 <= maxSignGap) { glyphFrags.unshift(p2); hasDetachedDollar = true; }
+    ambiguousSignMark = true;
+    ambiguousZone = p1.bbox;
+  }
+
+  // Leading accounting-word / paren cues (CR $1,250.00, (-) $1,250.00, C R $1,250.00, (loss) $1,250.00, minus $1,250.00) -> unresolvedSign
   if (signKind === 'none' && !ambiguousSignMark) {
     const leadIdx = prefixFrags.length > 0 ? frags.indexOf(prefixFrags[0]!) : i;
     const leadBox = prefixFrags.length > 0 ? prefixFrags[0]!.bbox : frag.bbox;

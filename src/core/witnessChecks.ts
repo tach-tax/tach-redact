@@ -49,8 +49,8 @@ const STANDALONE_FED_EIN_RE = /^\s*(?:(?:box\s+)?[a-f][.:]?\s+)?(?:fed(?:eral)?\
 const STRUCTURAL_NON_ID_MASK_RE = /\b(?:omb\s+(?:no\.?|number|#)|cat\.?\s*no\.?|form\s+(?:no\.?|number|#|id)|(?:page|copy|box|line|part|schedule|section|sec\.?|item)\s+(?:no\.?|number|#|id|code)|(?:cusip|isin)\s*(?:no\.?|number|#|id)?|(?:total\s+)?(?:number|no\.?)\s+of\s+[a-z]+(?:\s+[a-z]+){0,3}|(?:zip(?:\s*\+\s*4)?|area|country|state|distribution|tax|currency|transaction|security|asset)\s+code|code\s+[a-z]{1,2}\b|12[a-d]\s+code|yes\s*[/,]?\s*no\b)\b/gi;
 const KNOWN_ISSUER_INSTITUTION_RE = /^(?:edward\s+jones|charles\s+schwab|fidelity|vanguard|morgan\s+stanley|goldman\s+sachs|merrill\s+lynch|jpmorgan|wells\s+fargo|bank\s+of\s+america|citibank|e\*?trade|robinhood|betterment|wealthfront|raymond\s+james|ameriprise)(?:\s+[&a-z.,]+){0,3}$/i;
 const NON_EMPLOYER_ID_LABEL_RE = /\b(?:(?:employee|participant|worker|member|client|patient|student|subscriber|beneficiary|contractor|partner|shareholder|user|staff|personnel|customer|account|acct|emp|cust|part|payroll|badge|clock|taxpayer|recipient|borrower|vendor)id|id(?:entification(?:\s*(?:number|no\.?|#))?|entifier)?|ein|tin|ssn|itin|pin|nbr\.?|nos?\.?|num(?:ber)?|badge|clock)\b|\b(?:employee|worker|participant|staff|member|client|patient|customer|payroll|contractor)\s+code\b|\b(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#)\b|(?:^|\s)#(?=\s|$|:|\d)/i;
-const WITNESS_FIN_PROOF_RE = /\b(?:wages|tips|compensation|withheld|withholding|tax|taxes|interest|dividends?|income|amount|amounts|total|totals|subtotal|balance|shares?|units?|qty|quantity|hours?|rate|price|cost|basis|proceeds|gain|loss|fee|fees|dues|premium|benefit|credit|deduction|contribution|payment|distribution|refund|penalty|rent|royalties|value|limit|allowance|percent|ordinary|qualified|gross|net|taxable|exempt|federal|state|local|medicare|social\s+security|mortgage|tuition|loan|rollover|excess|backup|foreign|market|cash|stock|bond|capital|transactions?|paid|received|reported|earned|ytd|fmv|box\s+[0-9a-z]|line\s+[0-9a-z])\b/i;
-const maskWitnessNonId = (t: string): string => (STANDALONE_FED_EIN_RE.test(t.trim()) ? '_'.repeat(t.length) : (PERSON_MODIFIED_ENTITY_RE.test(t) ? t : t.replace(new RegExp(EMPLOYER_EIN_CTX_RE.source, 'gi'), (m) => '_'.repeat(m.length))).replace(new RegExp(EMPLOYER_STATE_ID_LINE_RE.source, 'gi'), (m) => '_'.repeat(m.length)).replace(STRUCTURAL_NON_ID_MASK_RE, (m) => '_'.repeat(m.length)));
+const WITNESS_FIN_PROOF_RE = /\b(?:wages|tips|compensation|withheld|withholding|tax|taxes|interest|dividends?|income|amount|amounts|total|totals|subtotal|balance|shares?|units?|qty|quantity|hours?|rate|price|cost|basis|proceeds|gain|loss|fee|fees|dues|premium|benefit|credit|deduction|contribution|payment|distribution|refund|penalty|rent|royalties|value|limit|allowance|percent|ordinary|qualified|gross|net|taxable|exempt|federal|state|local|medicare|social\s+security|mortgage|tuition|loan|rollover|excess|backup|foreign|market|cash|stock|bond|capital|salary|salaries|bonus|bonuses|commission|commissions|overtime|earnings|pension|severance|vacation|reimbursement|regular|base|holiday|sick|pto|stipend|pay|transactions?|paid|received|reported|earned|ytd|fmv|box\s+[0-9a-z]|line\s+[0-9a-z])\b/i;
+const maskWitnessNonId = (t: string): string => (PERSON_MODIFIED_ENTITY_RE.test(t) ? t : t.replace(new RegExp(EMPLOYER_EIN_CTX_RE.source, 'gi'), (m) => '_'.repeat(m.length))).replace(new RegExp(EMPLOYER_STATE_ID_LINE_RE.source, 'gi'), (m) => '_'.repeat(m.length)).replace(STRUCTURAL_NON_ID_MASK_RE, (m) => '_'.repeat(m.length));
 const ACCOUNT_COLON_RE = /\b(?:account|acct\.?|a\/c)\s*[:#]/gi;
 const VALUE_PROSE_RE = /\b(?:value|balance|cash|total|amount|equity|net|gross|interest|dividends?|yield|gain|loss|income|fees?|charges?|cost|basis|proceeds)(?:\s+\w+){0,2}\s+(?:of|in|from|for|on|per|by)\b/i;
 function lastAccountColonEnd(text: string): number {
@@ -351,8 +351,8 @@ export function scanOutputPageIndependently(
       let aboveCap = columnCaptionAbove(lines, li, tok);
       const aboveDy = li > 0 ? tok.y - (lines[li - 1]!.y + lines[li - 1]!.h) : Infinity;
       const aboveNoEmpRaw = maskWitnessNonId(aboveCap);
-      if (aboveCap.length > 0 && STANDALONE_FED_EIN_RE.test(aboveCap.trim()) && li >= 2) { const a2 = columnCaptionAbove(lines.slice(0, li), li - 1, tok); if (NON_EMPLOYER_ID_LABEL_RE.test(maskWitnessNonId(a2)) || PERSON_ROLE_WORD_RE.test(a2)) aboveCap = a2; }
-      const aboveIsEmpEin = !PERSON_MODIFIED_ENTITY_RE.test(aboveCap) && (EMPLOYER_EIN_CTX_RE.test(aboveCap) || STANDALONE_FED_EIN_RE.test(aboveCap.trim()));
+      if (aboveCap.length > 0 && STANDALONE_FED_EIN_RE.test(aboveCap.trim()) && li >= 2) { const a2 = columnCaptionAbove(lines.slice(0, li), li - 1, tok); if (!PERSON_MODIFIED_ENTITY_RE.test(a2) && EMPLOYER_EIN_CTX_RE.test(a2)) aboveCap = a2; }
+      const aboveIsEmpEin = !PERSON_MODIFIED_ENTITY_RE.test(aboveCap) && EMPLOYER_EIN_CTX_RE.test(aboveCap);
       if (aboveCap.length > 0 && !aboveIsEmpEin && (NON_EMPLOYER_ID_LABEL_RE.test(aboveNoEmpRaw) || lastAccountColonEnd(aboveNoEmpRaw) >= 0) && aboveDy > 34) aboveCap = '';
       const aboveNoEmp = maskWitnessNonId(aboveCap);
       let aboveExplicit = NON_EMPLOYER_ID_LABEL_RE.test(aboveNoEmp), aboveAcct = lastAccountColonEnd(aboveNoEmp) >= 0;
@@ -379,9 +379,10 @@ export function scanOutputPageIndependently(
           if (!/\$|\d{2,}|\[REDACTED/i.test(prevTxt) && (aboveCap.length === 0 || (!ISSUER_HEADER_RE.test(prevTxt) && WITNESS_STANDALONE_ROLE_RE.test(prevTxt.trim())) || EXPLICIT_NON_ISSUER_ADDR_HDR_RE.test(prevTxt))) rowLeftTxt = prevTxt;
         }
       }
-      const isAddrCapInstr = /\b(?:number\s+and\s+street|apt\.?\s*no\.?|see\s+instructions|p\.?o\.?\s*box|city,?\s+town|post\s+office|state,?\s+and\s+zip)\b/i.test(segText);
+      const isBox7Text = (s: string) => /\bif\s+address(?:\s+or\s+description)?\s+of\s+property\s+securing\s+mortgage\b|\bis\s+the\s+same\s+as\b|\bthe\s+box\s+is\s+checked\b|\bentered\s+in\s+box\s+8\b/i.test(s);
+      const isAddrCapInstr = isBox7Text(segText) || /\b(?:number\s+and\s+street|apt\.?\s*no\.?|see\s+instructions|p\.?o\.?\s*box|city,?\s+town|post\s+office|state,?\s+and\s+zip)\b/i.test(segText);
       const immAboveCap = li > 0 ? columnCaptionAbove(lines.slice(li - 1, li + 1), 1, tok) : '';
-      const aboveAddrCue = !isAddrCapInstr && ((EXPLICIT_NON_ISSUER_ADDR_HDR_RE.test(immAboveCap) && !ISSUER_HEADER_RE.test(immAboveCap) && aboveDy <= 24) || (EXPLICIT_NON_ISSUER_ADDR_HDR_RE.test(prefixText) && !ISSUER_HEADER_RE.test(prefixText)) || (rowLeftTxt.length > 0 && EXPLICIT_NON_ISSUER_ADDR_HDR_RE.test(rowLeftTxt) && !ISSUER_HEADER_RE.test(rowLeftTxt)));
+      const aboveAddrCue = !isAddrCapInstr && ((EXPLICIT_NON_ISSUER_ADDR_HDR_RE.test(immAboveCap) && !isBox7Text(immAboveCap) && !ISSUER_HEADER_RE.test(immAboveCap) && aboveDy <= 24) || (EXPLICIT_NON_ISSUER_ADDR_HDR_RE.test(prefixText) && !isBox7Text(prefixText) && !ISSUER_HEADER_RE.test(prefixText)) || (rowLeftTxt.length > 0 && EXPLICIT_NON_ISSUER_ADDR_HDR_RE.test(rowLeftTxt) && !isBox7Text(rowLeftTxt) && !ISSUER_HEADER_RE.test(rowLeftTxt)));
       const stackedRoleOk = WITNESS_STANDALONE_ROLE_RE.test(aboveCap.trim()) && li > 0 && tok.y - (lines[li - 1]!.y + lines[li - 1]!.h) <= 24 && WITNESS_STANDALONE_ROLE_RE.test(columnCaptionAbove(lines.slice(li - 1, li + 1), 1, tok).trim());
       const roleNameCtx = !issuerTokens.has(tok.tokenIndex) && (stackedRoleOk || WITNESS_STANDALONE_ROLE_RE.test(rowLeftTxt.trim())) && !WITNESS_STANDALONE_ROLE_RE.test(segText.trim()) && !/\b(?:tin|ssn|ein|name|address|number|no\.?|id|borrower|employee|recipient|lender|payer|employer|taxpayer|social\s+security|zip|street|city|state|wages|tax|withheld|withholding|interest|income|dividends|compensation|premium|bond|proceeds|gain|loss|deduction|contribution|benefit|tips?|payment|distribution|credit|federal|state|local|exempt|foreign|mortgage|tuition|rent|royalties|other|form|copy|instructions)\b|[:#]|\d/i.test(segText) && !/^[A-Za-z][A-Za-z .'-]+,\s*[A-Z]{2}\b/.test(segText.trim());
       const prefixNoEmp = maskWitnessNonId(prefixText);
@@ -407,7 +408,7 @@ export function scanOutputPageIndependently(
       if (PHONE_RE.test(norm)) { pushFinding(tok, 'PHONE', 'witness_phone'); continue; }
       if (PTIN_RE.test(upper) || isValidIban(upper)) { pushFinding(tok, 'ACCOUNT_NUMBER', 'witness_ptin_or_iban'); continue; }
       if (STRUCT_ID_RE.test(upper) && !NON_ACCOUNT_CODE_PREFIX_RE.test(upper) && !IRS_FORM_TOKEN_RE.test(upper)) { pushFinding(tok, 'ACCOUNT_NUMBER', 'witness_structured_id'); continue; }
-      if (ALPHA_ID_RE.test(upper) && !isValidIsin(upper) && !IRS_FORM_TOKEN_RE.test(upper)) { pushFinding(tok, 'ACCOUNT_NUMBER', 'witness_alpha_id'); continue; }
+      if (ALPHA_ID_RE.test(upper) && !isValidIsin(upper) && !IRS_FORM_TOKEN_RE.test(upper) && !(page.ocrUsed && /^[A-Z]{2}\d{5}$/.test(upper) && US_STATE_CODES.has(upper.slice(0, 2)) && upper.slice(0, 2) !== 'ID')) { pushFinding(tok, 'ACCOUNT_NUMBER', 'witness_alpha_id'); continue; }
 
       // F3 + Astra P0-03..06: Explicit non-employer ID label OVERRIDES EIN, signed decimal, comma-grouped shapes.
       if (explicitIdCue && /\d/.test(norm) && !/^\(?[-+]?\$/.test(raw) && !(localIdx > 0 && segTokens[localIdx - 1]!.str.trim() === '$') && !(ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, false)) && !(bareAcctOnly && /^(?:\d{1,3}(?:,\d{3})+|\d{1,4})\.\d{2}$/.test(unsignedNorm))) {
@@ -453,7 +454,7 @@ export function scanOutputPageIndependently(
         const lower = clean.toLowerCase();
         if (TAX_BOILERPLATE_WORDS.has(lower) || US_STATE_CODES.has(clean) || US_STATE_NAMES.has(lower) || IRS_FORM_TOKEN_RE.test(clean)) continue;
         if (tokInIrsTemplate && IRS_TEMPLATE_TOKEN_RE.test(clean)) continue;
-        if (PLAIN_PROSE_WORD_RE.test(clean) && !/^X{3,}$/i.test(clean) && !/^[A-Z]{2,}-[A-Z]{2,}$/.test(clean)) continue;
+        if ((PLAIN_PROSE_WORD_RE.test(clean) || (clean.includes('/') && clean.split('/').every((p) => p.length >= 2 && PLAIN_PROSE_WORD_RE.test(p)))) && !/^X{3,}$/i.test(clean) && !/^[A-Z]{2,}-[A-Z]{2,}$/.test(clean)) continue;
         ambiguousCount += 1;
         ambiguousReasons.push('unclassified_non_numeric');
         continue;
@@ -468,16 +469,16 @@ export function scanOutputPageIndependently(
       const adjYearForm = (localIdx > 0 && /^(?:form|year|copy|w-?2|1099|1098|1040)$/i.test(stripEdge(segTokens[localIdx - 1]!.str))) ||
         (localIdx + 1 < segTokens.length && /^(?:form|w-?2|1099|1098|1040)$/i.test(stripEdge(segTokens[localIdx + 1]!.str)));
       if (TAX_YEAR_RE.test(clean) && !segHasIdCue && !segHasBirthCue && (!aboveHasIdCue || adjYearForm)) continue;
-      if (ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, segHasIdCue)) continue;
+      if ((ZIP5_RE.test(clean) && isPrecededByState(segTokens, localIdx, segHasIdCue)) || (page.ocrUsed && /^[A-Z]{2}\d{5}$/.test(upper) && US_STATE_CODES.has(upper.slice(0, 2)) && upper.slice(0, 2) !== 'ID')) continue;
       if (UNIT_ALNUM_RE.test(clean) && localIdx > 0 && PO_OR_UNIT_PREFIX_RE.test(stripEdge(segTokens[localIdx - 1]!.str))) { if (!issuerTokens.has(tok.tokenIndex)) pushFinding(tok, 'STREET_ADDRESS', 'witness_street_unit'); continue; }
       if (/^(?:401\(?k\)?|403\(?b\)?|457\(?b\)?)$/i.test(clean)) continue;
-      if (BOX_CODE_RE.test(clean)) {
+      if (BOX_CODE_RE.test(clean.replace(/\.$/, ''))) {
         const prevWord = localIdx > 0 ? stripEdge(segTokens[localIdx - 1]!.str) : '';
         const nextWord = localIdx + 1 < segTokens.length ? stripEdge(segTokens[localIdx + 1]!.str) : '';
         const explicitBoxPrefix = /^(?:box|line|part|page|copy|schedule|form|code|w-?2|1099|1040|1098|1095)$/i.test(prevWord);
         const prevIsMoney = localIdx > 0 && /^\d$/.test(clean) && /\.\d$/.test(segTokens[localIdx - 1]!.str.trim());
         const isKnownBoxKeyword = /^(?:of|wages|federal|state|local|social|medicare|tips|code|other|total|ordinary|qualified|foreign|interest|dividends|proceeds|cost|basis|acquired|sold|tax|withheld|allocated|dependent|nonqualified|wash|sale|short|long|gross|address|mortgage|nonemployee|compensation|nondividend|cash|noncash|exempt|exempt-interest|tax-exempt|bond|market|early|specified|fatca|investment|unrecap|section|collectibles)$/i.test(nextWord);
-        const isPrimaryBoxTitle = /^(?:wages|interest|dividends|ordinary|qualified|federal|social|medicare|nonemployee|mortgage|tuition|refund|tax|state|local|gross|taxable|capital|adjusted|standard|itemized|deductions?|income|tips|allocated|dependent|distributions?|proceeds|cost|basis|rents?|royalties|substitute|excess|backup|foreign|exempt)$/i.test(nextWord);
+        const primaryBoxRe = /^(?:wages|interest|dividends|ordinary|qualified|federal|social|medicare|nonemployee|mortgage|tuition|refund|tax|state|local|gross|taxable|capital|adjusted|standard|itemized|deductions?|income|tips|allocated|dependent|distributions?|proceeds|cost|basis|rents?|royalties|substitute|excess|backup|foreign|exempt)$/i; const isPrimaryBoxTitle = primaryBoxRe.test(nextWord) || (/^(?:total|net)$/i.test(nextWord) && localIdx + 2 < segTokens.length && primaryBoxRe.test(stripEdge(segTokens[localIdx + 2]!.str)));
         const hasStructuralNeighbor = explicitBoxPrefix || (!prevIsMoney && !sameLineIdCue && !segHasBirthCue && isPrimaryBoxTitle) || (!prevIsMoney && !explicitIdCue && !segHasIdCue && !aboveHasIdCue && !segHasBirthCue && (isKnownBoxKeyword || /^of$/i.test(prevWord) || (localIdx === 0 && nextWord.length >= 2 && /[A-Za-z]{2,}/.test(nextWord))));
         if (hasStructuralNeighbor) continue;
       }

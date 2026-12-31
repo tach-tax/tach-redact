@@ -1,4 +1,4 @@
-import { computeAssurance, LOW_OCR_CONFIDENCE_THRESHOLD } from './assurance.ts';
+import { buildSafeOutputFilename, computeAssurance, LOW_OCR_CONFIDENCE_THRESHOLD } from './assurance.ts';
 import type { BurnOutput } from './burn.ts';
 import type { SurvivingPage } from './document.ts';
 import { formatAuditedText } from './layout.ts';
@@ -321,4 +321,48 @@ export function finalizeRedaction(
     report,
     withheld: false,
   };
+}
+
+export interface AgentHandoffArtifact {
+  readonly verdict: 'verified';
+  readonly filename: string;
+  readonly pdf: Uint8Array;
+  readonly pageCount: number;
+  readonly auditedText?: string;
+}
+
+export interface BuildAgentExportOptions {
+  /** Include audited text verified against the same final PDF bytes (default: false). */
+  readonly includeText?: boolean;
+  /** Optional index for neutral filename generation (`redacted-1.pdf`, `redacted-2.pdf`). */
+  readonly documentIndex?: number;
+}
+
+/**
+ * Builds an explicit allowlisted export for an external AI agent bound strictly to a
+ * `verified` sealed artifact. Never carries original previews, source paths/filenames,
+ * raw OCR, internal reports, or unverified fidelity previews.
+ */
+export function buildAgentExport(
+  result: RedactResult,
+  options: BuildAgentExportOptions = {},
+): AgentHandoffArtifact {
+  const sealed = sealRelease(result);
+  if (sealed.verdict !== 'verified') {
+    throw new TypeError(`Refusing agent export for non-verified verdict "${sealed.verdict}".`);
+  }
+  const idx = options.documentIndex;
+  const filename =
+    idx !== undefined && Number.isInteger(idx) && idx > 0
+      ? `redacted-${idx}.pdf`
+      : buildSafeOutputFilename(0);
+  const pdfCopy = new Uint8Array(sealed.pdf.byteLength);
+  pdfCopy.set(sealed.pdf);
+  return Object.freeze({
+    verdict: 'verified',
+    filename,
+    pdf: pdfCopy,
+    pageCount: result.report.pageCount,
+    ...(options.includeText === true ? { auditedText: sealed.auditedText } : {}),
+  });
 }

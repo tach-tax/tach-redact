@@ -1,6 +1,6 @@
 {
   "name": "@tach-tax/redact",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "license": "Apache-2.0",
   "type": "module",
   "description": "Local-only PDF PII redaction core (browser-safe ESM), Web Worker adapters, and headless Node CLI for U.S. tax forms.",
