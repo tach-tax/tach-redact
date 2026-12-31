@@ -191,6 +191,44 @@ function isValidSingleWordName(text: string, isRecipientAnchored: boolean): bool
   return true;
 }
 
+const STANDALONE_PERSON_ROLE_SEG_RE =
+  /^(?:(?:box\s+)?[a-z0-9]{1,2}[.:]?\s+)?(?:employee|recipient|taxpayer|borrower|participant|payee|student|partner|shareholder|beneficiary|spouse|dependent|patient|subscriber|member|customer|client|contractor|worker|preparer|co-?borrower|co-?applicant)(?:['’]s|s)?(?:\s+name)?(?:\s*[:#])?$/i;
+
+const STANDALONE_PERSON_ROLE_RULE: AnchorRule = {
+  id: 'standalone_person_role',
+  category: 'NAME',
+  phrases: [],
+  isIssuerSide: false,
+  allowAddressBelow: true,
+  allowSingleWordName: false,
+};
+
+function findSameRowRightSegment(anchor: LineSegment, allSegments: readonly LineSegment[]): LineSegment | undefined {
+  let best: LineSegment | undefined;
+  let bestDx = Infinity;
+  for (const seg of allSegments) {
+    if (seg === anchor || seg.page !== anchor.page) continue;
+    if (Math.abs(seg.y - anchor.y) > Math.max(anchor.h, seg.h, 8) * 0.7) continue;
+    const dx = seg.x - anchor.xEnd;
+    if (dx < 0 || dx > 280) continue;
+    if (dx < bestDx) { bestDx = dx; best = seg; }
+  }
+  if (best === undefined) return undefined;
+  if (matchAnchorRule(best.text) !== null || STANDALONE_PERSON_ROLE_SEG_RE.test(best.text.trim())) return undefined;
+  const hasOwnHeaderAbove = allSegments.some(
+    (h) =>
+      h !== anchor &&
+      h !== best &&
+      h.page === best!.page &&
+      best!.y - (h.y + h.h) >= -2 &&
+      best!.y - (h.y + h.h) <= 28 &&
+      h.x <= best!.x + 16 &&
+      h.xEnd >= best!.x - 16 &&
+      !/^\[REDACTED/i.test(h.text),
+  );
+  return hasOwnHeaderAbove ? undefined : best;
+}
+
 function extractInlineAfterColon(seg: LineSegment): readonly PageToken[] {
   const colonIdx = seg.tokens.findIndex((t) => t.str.includes(':'));
   if (colonIdx < 0) return [];
@@ -581,10 +619,9 @@ function resolveAnchorValue(
     const cleanInlineText = cleanInline.map((t) => t.str).join(' ');
     const isColonLessBoilerplateContinuation =
       inlineColonToks.length === 0 &&
-      (/^(?:and|or|of|street|address|zip|code|initial|middle|first\s*name|last\s*name|see|instructions|including|tin|ssn|number|city|town|state|province|country|foreign|telephone|\()/i.test(
+      /^(?:and\b|or\b|of\b|street\b|address\b|zip\b|code\b|initial\b|middle\b|first\s*name|last\s*name|see\s+instructions|instructions\b|including\b|tin\b|ssn\b|ein\b|number\b|city\b|town\b|state\b|province\b|country\b|foreign\b|telephone\b|if\s+different|if\s+joint|social\s+security|\()/i.test(
         cleanInlineText,
-      ) ||
-        (isTaxFormBoilerplate(cleanInlineText) && !/^[A-Z][\p{L}'’-]+(?:\s+[A-Z][\p{L}'’-]+){1,3}$/u.test(cleanInlineText)));
+      );
     if (
       cleanInline.length > 0 &&
       !isColonLessBoilerplateContinuation &&
@@ -592,6 +629,17 @@ function resolveAnchorValue(
     ) {
       addSpatialSpan(out, counter, anchor.page, 'NAME', cleanInline, 0.94, rule.id);
       return;
+    }
+    if (cleanInline.length === 0 && isRecip) {
+      const rightSeg = findSameRowRightSegment(anchor, allSegments);
+      if (rightSeg !== undefined && !/^\[REDACTED/i.test(rightSeg.text.trim()) && !CITY_STATE_ZIP_RE.test(rightSeg.text.trim()) && !/^\s*\d{1,2}[a-z]?\s+[A-Za-z]/i.test(rightSeg.text)) {
+        const rightClean = stripTrailingNonNameTokens(rightSeg.tokens);
+        const rightText = rightClean.map((t) => t.str).join(' ');
+        if (rightClean.length > 0 && looksLikePersonName(rightText, true)) {
+          addSpatialSpan(out, counter, anchor.page, 'NAME', rightClean, 0.93, `${rule.id}_right`);
+          return;
+        }
+      }
     }
 
     const maxRows = rule.multiRowColumn === true ? 12 : rule.allowAddressBelow ? 4 : 1;
@@ -675,9 +723,16 @@ function resolveAnchorValue(
       if (looksLikeStreetLine(s)) return true;
       return !rule.isIssuerSide && /[\p{L}]{2,}/u.test(s) && (STREET_SUFFIX_RE.test(s) || !isTaxFormBoilerplate(s));
     };
-    if (inlineToks.length > 0 && (looksLikeStreetLine(inlineText) || (inlineColonToks.length > 0 && isExplicitAddrValue(inlineText)))) {
+    if (inlineToks.length > 0 && (looksLikeStreetLine(inlineText) || isExplicitAddrValue(inlineText))) {
       addSpatialSpan(out, counter, anchor.page, 'STREET_ADDRESS', inlineToks, 0.93, rule.id);
       return;
+    }
+    if (inlineToks.length === 0 && !rule.isIssuerSide) {
+      const rightSeg = findSameRowRightSegment(anchor, allSegments);
+      if (rightSeg !== undefined && isExplicitAddrValue(rightSeg.text)) {
+        addSpatialSpan(out, counter, anchor.page, 'STREET_ADDRESS', rightSeg.tokens, 0.93, `${rule.id}_right`);
+        return;
+      }
     }
     const below = findSegmentsBelow(anchor, allSegments, 3, true);
     for (const b of below) {
@@ -1275,7 +1330,12 @@ export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
   for (const seg of segments) {
     if (isNumericOrTabularSegment(seg)) continue;
     const matches = matchAllAnchorRulesInSegment(seg, page.ocrUsed);
-    if (matches.length === 0) continue;
+    if (matches.length === 0) {
+      if (STANDALONE_PERSON_ROLE_SEG_RE.test(seg.text.trim())) {
+        resolveAnchorValue(STANDALONE_PERSON_ROLE_RULE, seg, segments, page.ocrUsed, out, counter, []);
+      }
+      continue;
+    }
 
     for (const matched of matches) {
       if (matched.rule.isIssuerSide && !options.redactEin) {

@@ -37,11 +37,30 @@ export const FORM_SIGNATURES: readonly FormSignature[] = [
   { label: 'BROKERAGE_STATEMENT', re: /\b(?:consolidated|composite)\s+(?:tax\s+)?statement\b|\bbrokerage\s+statement\b/i, explicitCodeRe: /\bbrokerage\s+statement\b/i },
 ];
 
-export const FORM_REFERENCE_SEG_RE =
-  /\b(?:attach\s+(?:copy|form)|retain\s+copy|copy\s+[a-z0-9]\s+of\s+form|form\(s\)\s*w-?2|total\s+amount\s+from\s+form|see\s+(?:instructions\s+for\s+)?form|instructions\s+for\s+form|report(?:ed)?\s+on\s+form|enter\s+on\s+form|include\s+on\s+form|transfer\s+to\s+form|carry\s+to\s+form|file\s+with\s+form|refer\s+to\s+form)\b/i;
+const REF_FORM_TARGET =
+  '(?:form(?:\\(s\\))?\\s+(?:1040(?:-[a-z]+)?|w-?2[cg]?|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|8949|5498(?:-sa)?|1042-s|w-?4|w-?9)|schedule\\s+[a-z0-9-]+)(?:\\s*\\(?(?:19|20)\\d{2}\\)?)?(?:\\s*,?\\s*line\\s+[0-9a-z-]+)?';
+
+/** Matches ONLY the cross-form instruction/reference clause span (NEVER dropping adjacent real titles on the same segment). */
+export const FORM_REFERENCE_CLAUSE_RE = new RegExp(
+  `(?:\\(\\s*)?\\b(?:` +
+  `attach(?:\\s+(?:copy\\s+[a-z0-9](?:\\s+of)?|${REF_FORM_TARGET}|this\\s+copy|your\\s+copy|all))?\\s+(?:(?:copy\\s+[a-z0-9]|${REF_FORM_TARGET})\\s+)?to\\s+(?:your\\s+)?(?:(?:federal|state|local|income)\\s+)*(?:tax\\s+return|return|${REF_FORM_TARGET})` +
+  `|attach\\s+(?:copy\\s+[a-z0-9](?:\\s+of\\s+${REF_FORM_TARGET})?|${REF_FORM_TARGET})` +
+  `|retain\\s+copy\\s+[a-z0-9](?:\\s+of\\s+${REF_FORM_TARGET})?` +
+  `|form\\(s\\)\\s*w-?2` +
+  `|total\\s+amount\\s+from\\s+${REF_FORM_TARGET}` +
+  `|(?:see\\s+(?:the\\s+)?)?instructions\\s+for\\s+${REF_FORM_TARGET}` +
+  `|see\\s+${REF_FORM_TARGET}(?:\\s+for\\s+[^.;]+)?` +
+  `|(?:(?:also\\s+)?report(?:ed)?|enter|include)(?:\\s+(?:this|these|the|that|your|amount|amounts|total|totals|income|wages|dividends|interest|figure|figures|copy)){0,4}\\s+on\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
+  `|(?:transfer|carry|refer)(?:\\s+(?:this|these|the|that|your|amount|amounts|total|totals)){0,3}\\s+to\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
+  `|file(?:\\s+(?:this|these|the|that|your|copy)){0,3}\\s+with\\s+(?:your\\s+)?(?:(?:federal|state)\\s+)?${REF_FORM_TARGET}` +
+  `)(?:\\s*\\))?`,
+  'gi',
+);
+
+export const FORM_REFERENCE_SEG_RE = new RegExp(FORM_REFERENCE_CLAUSE_RE.source, 'i');
 
 const WRAPPED_REF_LEADIN_RE =
-  /\b(?:see\s+instructions\s+for|see|instructions\s+for|report(?:ed)?\s+on|attach(?:\s+copy\s+[a-z0-9]\s+of)?|enter\s+on|include\s+on|transfer\s+to|carry\s+to|file\s+with|refer\s+to)\s*$/i;
+  /\b(?:see\s+(?:the\s+)?instructions\s+for|see|instructions\s+for|(?:also\s+)?report(?:ed)?(?:\s+\w+){0,3}\s+on|attach(?:\s+(?:copy\s+[a-z0-9](?:\s+of)?|this\s+copy))?(?:\s+to(?:\s+your)?)?|enter(?:\s+\w+){0,3}\s+on|include(?:\s+\w+){0,3}\s+on|transfer(?:\s+\w+){0,3}\s+to|carry(?:\s+\w+){0,3}\s+to|file(?:\s+\w+){0,3}\s+with(?:\s+your)?|refer\s+to)\s*$/i;
 
 const LEADING_FORM_REF_TARGET_RE = /^\s*(?:form\s+(?:1040|w-?2|1099-[a-z]+|1098(?:-[te])?|1095-[a-c]|8949)|schedule\s+[a-z0-9-]+)\b/i;
 
@@ -103,18 +122,39 @@ export function buildReferenceFilteredLines(lines: readonly TextLine[]): readonl
 
     for (const seg of segs) {
       const segText = seg.map((t) => t.str).join(' ');
-      if (FORM_REFERENCE_SEG_RE.test(segText)) continue;
+      // Strip ONLY tokens overlapping cross-form reference clauses; preserve real form titles in the same segment!
+      const refSpans: { readonly start: number; readonly end: number }[] = [];
+      for (const m of segText.matchAll(FORM_REFERENCE_CLAUSE_RE)) {
+        if (m.index !== undefined && m[0].length > 0) {
+          refSpans.push({ start: m.index, end: m.index + m[0].length });
+        }
+      }
+      let activeSeg: readonly PageToken[] = seg;
+      if (refSpans.length > 0) {
+        const filteredSeg: PageToken[] = [];
+        let off = 0;
+        for (const t of seg) {
+          const tStart = off;
+          const tEnd = off + t.str.length;
+          off = tEnd + 1;
+          const inRef = refSpans.some((sp) => tEnd > sp.start && tStart < sp.end);
+          if (!inRef) filteredSeg.push(t);
+        }
+        if (filteredSeg.length === 0) continue;
+        activeSeg = filteredSeg;
+      }
+      const activeText = activeSeg.map((t) => t.str).join(' ');
       // Check wrapped cross-line reference lead-in directly above this segment
       const isWrappedRefTarget =
         prevLine !== undefined &&
         line.y - (prevLine.y + prevLine.h) <= Math.max(line.h * 2.5, 24) &&
-        LEADING_FORM_REF_TARGET_RE.test(segText) &&
+        LEADING_FORM_REF_TARGET_RE.test(activeText) &&
         prevSegs.some((ps) => {
           const pText = ps.map((t) => t.str).join(' ');
-          return Math.abs(ps[0]!.x - seg[0]!.x) <= 28 && WRAPPED_REF_LEADIN_RE.test(pText);
+          return Math.abs(ps[0]!.x - activeSeg[0]!.x) <= 28 && WRAPPED_REF_LEADIN_RE.test(pText);
         });
       if (isWrappedRefTarget) continue;
-      keptTokens.push(...seg);
+      keptTokens.push(...activeSeg);
     }
 
     if (keptTokens.length === line.tokens.length) {
@@ -175,4 +215,153 @@ export function hasIndependentColumnBodyEvidence(
     }
   }
   return (targetHasId && otherHasId) || (targetHasBox1 && otherHasBox1);
+}
+
+export interface PanelTitleSpan {
+  readonly x: number;
+  readonly xEnd: number;
+}
+
+export interface VerticalBandSpec {
+  readonly yMin: number;
+  readonly bodyStartY?: number;
+}
+
+/**
+ * Computes horizontal panel split x-coordinates between side-by-side form titles using
+ * 1D band content-gutter occupancy (so centered titles never cross-attribute boxes).
+ */
+export function computeHorizontalPanelSplits(
+  hits: readonly PanelTitleSpan[],
+  bandTokens: readonly PageToken[],
+  pageWidth: number,
+): readonly number[] {
+  const splits: number[] = [];
+  if (hits.length < 2) return splits;
+  const localTokens = bandTokens.filter((t) => t.w > 0 && t.w < pageWidth * 0.65);
+
+  for (let ci = 0; ci + 1 < hits.length; ci += 1) {
+    const left = hits[ci]!;
+    const right = hits[ci + 1]!;
+    const titleMid = (left.x + right.x) * 0.5;
+    const prevBound = ci === 0 ? 0 : splits[ci - 1]!;
+    const leftContentToks = localTokens.filter((t) => t.x >= prevBound - 2 && t.x + t.w * 0.5 < titleMid);
+    const leftBandMinX = leftContentToks.length > 0 ? Math.min(left.x, ...leftContentToks.map((t) => t.x)) : left.x;
+    const titleIndent = Math.max(0, left.x - leftBandMinX);
+    const expectedRightStart = Math.max(left.xEnd, right.x - titleIndent);
+
+    const sMin = Math.max(0, Math.floor(Math.min(left.xEnd, right.x)));
+    const sMax = Math.min(Math.ceil(pageWidth), Math.ceil(Math.max(left.xEnd, right.x)));
+    if (sMax - sMin < 4) {
+      splits.push(titleMid);
+      continue;
+    }
+
+    const len = sMax - sMin + 1;
+    const occ = new Uint16Array(len);
+    for (const t of localTokens) {
+      const a = Math.max(sMin, Math.floor(t.x));
+      const b = Math.min(sMax, Math.ceil(t.x + t.w));
+      for (let x = a; x <= b; x += 1) occ[x - sMin] = (occ[x - sMin] ?? 0) + 1;
+    }
+
+    let minOcc = 0xffff;
+    for (let i = 0; i < len; i += 1) if (occ[i]! < minOcc) minOcc = occ[i]!;
+
+    const gutters: { readonly g0: number; readonly g1: number }[] = [];
+    let runStart = -1;
+    for (let i = 0; i < len; i += 1) {
+      if (occ[i] === minOcc) {
+        if (runStart < 0) runStart = i;
+      } else if (runStart >= 0) {
+        gutters.push({ g0: sMin + runStart, g1: sMin + i - 1 });
+        runStart = -1;
+      }
+    }
+    if (runStart >= 0) gutters.push({ g0: sMin + runStart, g1: sMin + len - 1 });
+
+    const wideGutters = gutters.filter((g) => g.g1 - g.g0 >= 4);
+    const candidates = wideGutters.length > 0 ? wideGutters : gutters;
+    if (candidates.length === 0) {
+      splits.push(titleMid);
+      continue;
+    }
+
+    let best = candidates[0]!;
+    let bestScore = Infinity;
+    for (const g of candidates) {
+      const gMid = (g.g0 + g.g1) * 0.5;
+      const gWidth = g.g1 - g.g0;
+      const score =
+        (titleIndent >= 10 ? Math.abs(g.g1 - expectedRightStart) : Math.abs(g.g1 - right.x) * 0.5) +
+        0.35 * Math.abs(gMid - titleMid) -
+        Math.min(gWidth, 80) * 0.25;
+      if (score < bestScore) {
+        bestScore = score;
+        best = g;
+      }
+    }
+    splits.push((best.g0 + best.g1) * 0.5);
+  }
+  return splits;
+}
+
+/**
+ * Computes per-transition vertical bounds for stacked multi-form bands so a mid/top-titled
+ * form NEVER borrows rows across y from a neighboring form (handles top+top, bottom+bottom,
+ * bottom+top, top+bottom, and mid-titled mixed pages).
+ */
+export function computeVerticalBandBounds(
+  bands: readonly VerticalBandSpec[],
+  lines: readonly TextLine[],
+  pageHeight: number,
+): readonly { readonly yMin: number; readonly yMax: number }[] {
+  if (bands.length === 0) return [];
+  if (bands.length === 1) return [{ yMin: 0, yMax: pageHeight }];
+
+  const isAffirmativeLine = (l: TextLine): boolean =>
+    splitLineIntoSegments(l).some((seg) => isAffirmativeFormBodySegment(seg.map((t) => t.str).join(' ')));
+
+  const hasBodyBelow = (bi: number): boolean => {
+    const startY = bands[bi]!.yMin + 14;
+    const endY = bi + 1 < bands.length ? bands[bi + 1]!.yMin - 6 : pageHeight;
+    return lines.some((l) => l.y > startY && l.y < endY && isAffirmativeLine(l));
+  };
+
+  const splitYs: number[] = [];
+  for (let bi = 0; bi + 1 < bands.length; bi += 1) {
+    const cur = bands[bi]!;
+    const next = bands[bi + 1]!;
+    if (next.bodyStartY !== undefined) {
+      splitYs.push(Math.max(0, next.bodyStartY - 6));
+      continue;
+    }
+    if (hasBodyBelow(bi + 1)) {
+      splitYs.push(Math.max(cur.yMin + 14, next.yMin - 8));
+      continue;
+    }
+    if (!hasBodyBelow(bi)) {
+      splitYs.push(Math.min(pageHeight, cur.yMin + 14));
+      continue;
+    }
+    const between = lines
+      .filter((l) => l.y > cur.yMin + 14 && l.y < next.yMin - 6 && isAffirmativeLine(l))
+      .sort((a, b) => a.y - b.y);
+    let bestSplit = Math.min(pageHeight, cur.yMin + 14);
+    let bestGap = 20;
+    for (let k = 0; k + 1 < between.length; k += 1) {
+      const gap = between[k + 1]!.y - (between[k]!.y + between[k]!.h);
+      if (gap > bestGap) {
+        bestGap = gap;
+        bestSplit = (between[k]!.y + between[k]!.h + between[k + 1]!.y) * 0.5;
+      }
+    }
+    splitYs.push(bestSplit);
+  }
+
+  return bands.map((_, bi) => {
+    const yMin = bi === 0 ? 0 : splitYs[bi - 1]!;
+    const yMax = bi + 1 < bands.length ? Math.max(yMin + 10, splitYs[bi]!) : pageHeight;
+    return { yMin, yMax };
+  });
 }

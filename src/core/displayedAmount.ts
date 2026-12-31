@@ -192,12 +192,14 @@ export function extractPageAmountReads(
       const glyphIdxSet = new Set(glyphTokens.map((t) => t.tokenIndex));
       let anyLeftOverlapRight = leftNeighbor !== undefined ? leftNeighbor.bbox.x + leftNeighbor.bbox.w + 1.5 : 0;
       let anyRightOverlapLeft = rightNeighbor !== undefined ? rightNeighbor.bbox.x - 1.5 : page.width;
+      const overlapsInkBand = (vt: PageToken, box: BBox): boolean =>
+        Math.min(vt.y + vt.h, box.y + box.h * 0.85) - Math.max(vt.y, box.y + box.h * 0.15) > 0;
       for (const vt of visible) {
         if (glyphIdxSet.has(vt.tokenIndex)) continue;
-        if (vt.y < leftmost.bbox.y + leftmost.bbox.h + 1.5 && vt.y + vt.h > leftmost.bbox.y - 1.5 && vt.x + vt.w <= leftmost.bbox.x + 1.5) {
+        if (overlapsInkBand(vt, leftmost.bbox) && vt.x + vt.w <= leftmost.bbox.x + 1.5) {
           anyLeftOverlapRight = Math.max(anyLeftOverlapRight, vt.x + vt.w + 1.5);
         }
-        if (vt.y < rightmost.bbox.y + rightmost.bbox.h + 1.5 && vt.y + vt.h > rightmost.bbox.y - 1.5 && vt.x >= rightmost.bbox.x + rightmost.bbox.w - 1.5) {
+        if (overlapsInkBand(vt, rightmost.bbox) && vt.x >= rightmost.bbox.x + rightmost.bbox.w - 1.5) {
           anyRightOverlapLeft = Math.min(anyRightOverlapLeft, vt.x - 1.5);
         }
       }

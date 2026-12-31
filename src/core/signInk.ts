@@ -21,15 +21,17 @@ export interface SignZoneLumaContext {
 export const SIGN_GEOMETRY = {
   leftSignGap: (tSize: number): number => Math.max(tSize * 2.6, 26),
   leftAmbiguousMinusGap: (tSize: number): number => Math.max(tSize * 5.5, 55),
+  leftRowLeadMinusGap: (tSize: number): number => Math.max(tSize * 8.0, 80),
   leftWideCurrencySignGap: (tSize: number): number => Math.max(tSize * 18, 220),
   leftOpenParenAmbiguousGap: (tSize: number): number => Math.max(tSize * 12, 120),
   leftDollarGap: (tSize: number): number => Math.max(tSize * 3.0, 32),
   trailingSignGap: (tSize: number): number => Math.max(tSize * 1.4, 14),
-  trailingAmbiguousGap: (tSize: number): number => Math.max(tSize * 4.0, 40),
+  trailingAmbiguousGap: (tSize: number): number => Math.max(tSize * 6.0, 60),
+  trailingAccountingCueGap: (tSize: number): number => Math.max(tSize * 8.0, 80),
   closeParenGap: (tSize: number): number => Math.max(tSize * 1.5, 16),
   signGlyphWidth: (tSize: number): number => Math.max(tSize * 0.9, 8),
   leftRasterZoneWidth: (tSize: number): number =>
-    SIGN_GEOMETRY.leftAmbiguousMinusGap(tSize) + SIGN_GEOMETRY.signGlyphWidth(tSize),
+    SIGN_GEOMETRY.leftRowLeadMinusGap(tSize) + SIGN_GEOMETRY.signGlyphWidth(tSize),
   trailingRasterZoneWidth: (tSize: number): number =>
     SIGN_GEOMETRY.trailingAmbiguousGap(tSize) + SIGN_GEOMETRY.signGlyphWidth(tSize),
 } as const;

@@ -215,9 +215,12 @@ function containsRedactedValue(haystackLower: string, rawLower: string): boolean
   return false;
 }
 
-/** Splits a burned NAME span on whitespace, hyphens, and apostrophes into every part >= 2 letters (kills F2/F7). */
+function foldDiacritics(s: string): string {
+  return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+}
+/** Splits a burned NAME span on whitespace, hyphens, and apostrophes into diacritic-folded parts >= 2 letters (kills F2/F7/Opus P0-5). */
 export function splitBurnedNameParts(rawValue: string): readonly string[] {
-  const norm = normalizeTextDashesAndMasks(rawValue.trim()).toLowerCase();
+  const norm = foldDiacritics(normalizeTextDashesAndMasks(rawValue.trim()));
   const out = new Set<string>();
   for (const chunk of norm.split(/\s+/)) {
     const cleaned = chunk.replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '').replace(/['’]s$/, '');
@@ -259,7 +262,7 @@ export function findFuzzyPixelLeaks(
 ): { readonly findings: readonly RedactionSpan[]; readonly issues: readonly string[] } {
   const entries = approvedSpans
     .map((s) => {
-      const raw = normalizeTextDashesAndMasks(s.value?.trim() ?? '').toLowerCase();
+      const raw = foldDiacritics(normalizeTextDashesAndMasks(s.value?.trim() ?? ''));
       const parts = raw
         .split(/\s+/)
         .map((p) => p.replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, ''))
@@ -280,7 +283,7 @@ export function findFuzzyPixelLeaks(
       const rawCand = normalizeTextDashesAndMasks(tok.str.trim())
         .replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '')
         .replace(/['’]s$/i, '');
-      const cand = rawCand.toLowerCase();
+      const cand = foldDiacritics(rawCand);
       if (cand.length < 2 || CURRENCY_OR_NUMERIC_RE.test(cand) || BARE_ZIP_OR_SHORT_NUM_RE.test(cand)) continue;
       const startsCap = /^\p{Lu}/u.test(rawCand);
       const candSubParts = cand.split(/[-'’]+/).filter((p) => p.length >= 2);
@@ -357,9 +360,9 @@ export function reconcileOutputAudit(
   const pixelReburnCount = opts.pixelReburnCount ?? 0;
   const unverifiedPixelPages = opts.unverifiedPixelPages ?? [];
   const ambiguousOcrPages = opts.ambiguousOcrPages ?? [];
-  const fullOutLower = inspection.fullOutText.toLowerCase();
+  const fullOutLower = foldDiacritics(inspection.fullOutText);
   const fullOutDigits = digitsOnly(inspection.fullOutText);
-  const txtLower = opts.redactedText?.toLowerCase() ?? '';
+  const txtLower = foldDiacritics(opts.redactedText ?? '');
   const txtDigits = digitsOnly(txtLower);
   const decodedStreamLower = inspection.decodedStreamText.toLowerCase();
   const issues: string[] = [...inspection.issues, ...(opts.pixelIssues ?? [])];
@@ -375,7 +378,7 @@ export function reconcileOutputAudit(
     }
     if (raw.length < 3) continue;
     if (span.category === 'STREET_ADDRESS' && BARE_ZIP_OR_SHORT_NUM_RE.test(raw)) continue;
-    const rawLower = raw.toLowerCase();
+    const rawLower = foldDiacritics(raw);
     const key = `${span.category}:${rawLower}`;
     if (checkedValues.has(key)) continue;
     checkedValues.add(key);
@@ -406,7 +409,7 @@ export function reconcileOutputAudit(
           .replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '')
           .replace(/['’]s$/i, '');
         const startsCap = /^\p{Lu}/u.test(rawCand);
-        const candLower = rawCand.toLowerCase();
+        const candLower = foldDiacritics(rawCand);
         if (!startsCap && (candLower.length < 3 || isTaxFormBoilerplate(candLower))) continue;
         const subs = candLower.split(/[-'’]+/).filter((p) => p.length >= 2);
         if (burnedNameParts.has(candLower) || subs.some((sp) => burnedNameParts.has(sp) && (startsCap || (sp.length >= 3 && !isTaxFormBoilerplate(sp))))) {

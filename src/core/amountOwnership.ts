@@ -232,7 +232,7 @@ export function resolveAccountingExpression(
       } else {
         const isCurrSign = pk1 === 'minusDollar' || pk1 === 'openParenDollar';
         const isRowLeadMinus = pk1 === 'minus' && p1Idx === 0;
-        const minusLimit = isRowLeadMinus ? Math.max(tSize * 8, 80) : SIGN_GEOMETRY.leftAmbiguousMinusGap(tSize);
+        const minusLimit = isRowLeadMinus ? SIGN_GEOMETRY.leftRowLeadMinusGap(tSize) : SIGN_GEOMETRY.leftAmbiguousMinusGap(tSize);
         if (
           (isCurrSign && gap1 <= SIGN_GEOMETRY.leftWideCurrencySignGap(tSize)) ||
           (pk1 === 'minus' && gap1 <= minusLimit) ||
@@ -303,11 +303,59 @@ export function resolveAccountingExpression(
     ambiguousZone = frag.bbox;
   }
 
+  // Ambiguous non-standard leading sign cues (~, _, < ... >, [ ... ]) -> unresolvedSign (never silently positive)
+  if (signKind === 'none' && !ambiguousSignMark && p1 !== undefined && gap1 >= -2 && gap1 <= maxSignGap) {
+    const p1Trim = p1.text.trim();
+    const next = i + 1 < frags.length ? frags[i + 1] : undefined;
+    const nextGap = next !== undefined ? next.bbox.x - (frag.bbox.x + frag.bbox.w) : Infinity;
+    if (p1Trim === '~' || p1Trim === '_') {
+      glyphFrags.unshift(p1);
+      ambiguousSignMark = true;
+      ambiguousZone = p1.bbox;
+    } else if (
+      ((p1Trim === '<' && next?.text.trim() === '>') || (p1Trim === '[' && next?.text.trim() === ']')) &&
+      next !== undefined && !isFragConsumed(next, consumed) && nextGap >= -2 && nextGap <= maxCloseParenGap
+    ) {
+      glyphFrags.unshift(p1);
+      glyphFrags.push(next);
+      ambiguousSignMark = true;
+      ambiguousZone = p1.bbox;
+    }
+  }
+
   if (signKind === 'none' && !ambiguousSignMark && i + 1 < frags.length) {
     const next = frags[i + 1]!;
     const nextGap = next.bbox.x - (frag.bbox.x + frag.bbox.w);
-    const trailingAccountingCue = /^(?:CR|DR|\(loss\)|\(cr\)|\(dr\))$/.test(next.text.trim()) || (next.text.trim().toLowerCase() === '(loss)');
-    if (!isFragConsumed(next, consumed) && trailingAccountingCue && nextGap >= -2 && nextGap <= Math.max(tSize * 2.0, 20)) {
+    const nextTrim = next.text.trim();
+    const next2 = i + 2 < frags.length ? frags[i + 2] : undefined;
+    const next3 = i + 3 < frags.length ? frags[i + 3] : undefined;
+    const maxCueGap = SIGN_GEOMETRY.trailingAccountingCueGap(tSize);
+    const isShortOrParenCue = /^(?:\(\s*(?:cr|dr|db|loss|credit|debit|deficit|neg(?:ative)?|minus)\.?\s*\)|(?:cr|dr|db)\.?)$/i.test(nextTrim);
+    const isWordAccountingCue = /^(?:credit|debit|loss|deficit|neg(?:ative)?|minus)\.?$/i.test(nextTrim);
+    const next2ContinuesProse =
+      next2 !== undefined &&
+      /^\p{L}/u.test(next2.text) &&
+      next2.bbox.x - (next.bbox.x + next.bbox.w) <= Math.max(tSize * 1.8, 18);
+    const isSplitParenCue =
+      nextTrim === '(' &&
+      next2 !== undefined &&
+      next3 !== undefined &&
+      !isFragConsumed(next2, consumed) &&
+      !isFragConsumed(next3, consumed) &&
+      /^(?:cr|dr|db|loss|credit|debit|deficit|neg(?:ative)?|minus)\.?$/i.test(next2.text.trim()) &&
+      next3.text.trim() === ')' &&
+      next2.bbox.x - (next.bbox.x + next.bbox.w) <= Math.max(tSize * 2.0, 20) &&
+      next3.bbox.x - (next2.bbox.x + next2.bbox.w) <= Math.max(tSize * 2.0, 20);
+    if (!isFragConsumed(next, consumed) && isSplitParenCue && nextGap >= -2 && nextGap <= maxCueGap) {
+      glyphFrags.push(next, next2!, next3!);
+      ambiguousSignMark = true;
+      ambiguousZone = next.bbox;
+    } else if (
+      !isFragConsumed(next, consumed) &&
+      nextGap >= -2 &&
+      nextGap <= maxCueGap &&
+      (isShortOrParenCue || (isWordAccountingCue && (nextGap <= Math.max(tSize * 2.5, 24) || !next2ContinuesProse)))
+    ) {
       glyphFrags.push(next);
       ambiguousSignMark = true;
       ambiguousZone = next.bbox;

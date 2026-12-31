@@ -3,8 +3,9 @@ import {
   isRedactedMarker,
 } from './captions.ts';
 import { bboxFromToken, groupTokensIntoLines, maskCoverage, type RasterBBox } from './geometry.ts';
+import type { LumaImage } from './types.ts';
 import { pixelImage, validOrientation, type OcrEngine, type OcrResult } from './ocrEngine.ts';
-import { ocrWordToToken } from './ocrText.ts';
+import { isDollarGlyphInPixels, ocrWordToToken } from './ocrText.ts';
 import { asOcrEngine } from './tesseractEngine.ts';
 import { intersectRanges, selection, type TextRange } from './textGeometry.ts';
 import type { UnigramTokenizer } from './tokenizer.ts';
@@ -358,11 +359,9 @@ export async function auditOutputPixels(
 
     const { width: verifyWidth, height: verifyHeight } = verifySurface;
     let recognized: OcrResult;
+    const tokens: PageToken[] = [];
     try {
       recognized = await engine.recognize(pixelImage(verifySurface), verifyDpi, 'sparse');
-    } finally {
-      if (verifySurface !== bp.surface) verifySurface.dispose?.();
-    }
 
     if (recognized.ambiguousFields === true) {
       ambiguousOcrPages.push(bp.pageIndex);
@@ -372,13 +371,17 @@ export async function auditOutputPixels(
     const scaleToPtX = bp.pageWidth / Math.max(1, verifyWidth);
     const scaleToPtY = bp.pageHeight / Math.max(1, verifyHeight);
     const pageBars = bp.verifiedBars;
-    const tokens: PageToken[] = [];
+    let verifyLuma: LumaImage | undefined;
     for (const w of recognized.runs) {
       const angleDeg = w.angleDeg ?? -validOrientation(recognized.orientation);
-      const token = ocrWordToToken({ ...w, angleDeg }, bp.pageIndex, tokens.length, scaleToPtX, scaleToPtY);
+      const runText = /^[9S58]$/.test(w.text.trim()) && w.confidence < 85 && ((verifyLuma ??= verifySurface.readLuma?.()) !== undefined && isDollarGlyphInPixels(verifyLuma, w.x0, w.y0, w.x1, w.y1)) ? '$' : w.text;
+      const token = ocrWordToToken({ ...w, text: runText, angleDeg }, bp.pageIndex, tokens.length, scaleToPtX, scaleToPtY);
       if (!token) continue;
       if (pageBars && !/[0-9:@/-]/.test(token.str) && maskCoverage(token, pageBars) >= 1 - 1e-9) continue;
       tokens.push(token);
+    }
+    } finally {
+      if (verifySurface !== bp.surface) verifySurface.dispose?.();
     }
     outputTokensByPage.set(bp.pageIndex, tokens);
 

@@ -1,3 +1,4 @@
+import { classifyPrefix } from './amountOwnership.ts';
 import type { SurvivingToken } from './document.ts';
 import type { FormBoxSpec } from './formManifests.ts';
 import { bboxUnion } from './geometry.ts';
@@ -29,7 +30,6 @@ export interface ManifestAnchor {
   readonly labelTokenIds: Set<number>;
 }
 
-const SIGN_OR_CURRENCY_PREFIX_RE = /^(?:[-+]\$?|\$[-+(]?|\(\$?)$/;
 const BOX_CODE_TOKEN_RE = /^(?:box|[a-f]|\d{1,2}[a-g]?)[.:]?$/i;
 const NUMERIC_BOX_CODE_RE = /^\d{1,2}[a-g]?$/i;
 const NON_BOX_PREFIX_RE = /^(?:page|copy|form|part|line|year|for|omb|cat|rev|section|sec)\.?$/i;
@@ -49,8 +49,13 @@ export function isMoneyOrSignToken(text: string, ocrUsed = false): boolean {
   return (
     parseMoneyToken(norm, ocrUsed) !== null ||
     isPartialParenAmount(norm, ocrUsed) ||
-    SIGN_OR_CURRENCY_PREFIX_RE.test(norm) ||
-    norm === ')'
+    classifyPrefix(norm) !== null ||
+    norm === ')' ||
+    norm === '<' ||
+    norm === '>' ||
+    norm === '[' ||
+    norm === ']' ||
+    norm === '~'
   );
 }
 

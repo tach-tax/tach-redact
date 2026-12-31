@@ -1,5 +1,5 @@
 import { intersectRanges, selection } from './textGeometry.ts';
-import { bboxFromToken, groupTokensIntoLines, readingGapBetweenTokens, type TextLine } from './geometry.ts';
+import { bboxFromToken, columnCaptionAbove, groupTokensIntoLines, readingGapBetweenTokens, type TextLine } from './geometry.ts';
 import { compactDigitRuns, confusableDigitView } from './ocrText.ts';
 import type { PageData, PageToken, RedactionCategory, RedactionSpan } from './types.ts';
 
@@ -15,7 +15,9 @@ const LAST4_SSN_RE = /\b(?:ssn|social\s+security(?:\s+number)?|tin)\s+(?:ending\
 /** OCR-tolerant anchored SSN/TIN matcher (handles extra-digit OCR slips like "SSN: 000-004-1004"). */
 const OCR_ANCHORED_SSN_RE = /\b(?:ssn|tin|social\s+security(?:\s+number)?)\s*[:#-]?\s*(\d{2,4}[-.\s]\d{2,3}[-.\s]\d{3,5}|\d{9})\b/gi;
 const RECIPIENT_TIN_EIN_SHAPE_RE = /\b(?:recipient(?:['’]s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:['’]s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?)|taxpayer\s+id(?:entification)?(?:\s+(?:number|no\.?))?)\s*[:#-]?\s*(\d{2}-\d{7})\b/gi;
-const LABELLED_NON_EMPLOYER_ID_RE = /\b(?:(?:employee|participant|worker|student|recipient|member|client|customer|taxpayer|borrower)(?:['’]s|s)?\s+(?:(?:id\s*\(?\s*)?ein\)?|id|number|no\.?|#)|document\s+id|claim\s+(?:number|no\.?|#)|case\s+(?:number|no\.?|#)|reference\s*(?:number|no\.?|#)|ref\.?\s*(?:number|no\.?|#)|(?<!(?:employer|payer|filer|lender|state|fed(?:eral)?)(?:['’]s|s)?\s+)id(?=\s*[:#]))\s*[:#]?\s*([-+]?(?:\d{2}-\d{7}|\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?[-+]?|\d{2,8}\.\d{2,6}[-+]?))(?=\s|$|[,;.)])/gi;
+const PAT_ISSUER_EIN_PREFIX_RE = /\b(?:employer|payer|filer|lender|issuer|partnership|corporation|company|business|firm)(?:['’]s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|ein|id(?:entification)?(?:\s*(?:number|no\.?|#))?(?:\s*\(\s*ein\s*\))?)\s*[:#]?\s*$/i;
+const PAT_STRUCTURAL_NO_PREFIX_RE = /\b(?:omb|cat\.?|form|page|copy|box|line|part|schedule|section|sec\.?|cusip|isin)\s*$/i;
+const LABELLED_NON_EMPLOYER_ID_RE = /(?:^|\s)((?:[A-Za-z][A-Za-z.'’-]{0,20}\s+){0,2}(?:id(?:entification(?:\s*(?:number|no\.?|#))?|entifier)?(?:\s*\(\s*ein\s*\))?|ein|tin|ssn|itin|no\.|num(?:ber)?|badge|clock)|\b(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#))\s*[:#]?\s*([-+]?(?:\d{2}-\d{7}|\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?[-+]?|\d{2,8}\.\d{2,6}[-+]?))(?=\s|$|[,;.)])/gi;
 const EIN_RE = /\b(\d{2})-(\d{7})\b/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const PHONE_PAREN_RE = /(?:\+?1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}\b/g;
@@ -379,7 +381,8 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
     }
   }
 
-  for (const line of lines) {
+  for (let li = 0; li < lines.length; li += 1) {
+    const line = lines[li]!;
     const rawText = line.text;
     const normText = normalizeForPatternDetection(rawText);
     const confusableText = buildConfusableLineView(line);
@@ -426,22 +429,37 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.96, 'routing');
     }
 
-    // Labelled non-employer IDs with EIN or signed/decimal shapes; verify full label-to-value gap (P0-03..06, P1-01)
+    // Positive-grammar labelled non-employer IDs (EIN/decimal/comma-grouped): allow wide same-row column gaps
+    // ONLY when the value has no non-ID column caption directly above it (fixes Astra P0-02, P1-04 & Opus P0-3, P1-4)!
     for (const m of normText.matchAll(LABELLED_NON_EMPLOYER_ID_RE)) {
       const full = m[0];
-      const val = m[1] ?? '';
+      const lbl = (m[1] ?? '').trim();
+      const val = m[2] ?? '';
       const mStart = m.index ?? 0;
       const start = mStart + full.lastIndexOf(val);
+      const prefixBeforeVal = normText.slice(Math.max(0, mStart - 24), start);
+      // Never redact positive issuer EINs (Employer/Payer/Lender/Filer EIN/TIN or standalone EIN/Fed ID) or structural OMB/Cat/Box numbers
+      if (PAT_ISSUER_EIN_PREFIX_RE.test(prefixBeforeVal)) continue;
+      if (/^(?:(?:box\s+)?[a-f][.:]?\s+)?(?:fed(?:eral)?\s*(?:id|ein)|ein)\s*[:#]?$/i.test(lbl)) continue;
+      if (/^(?:no\.|num(?:ber)?)$/i.test(lbl) && PAT_STRUCTURAL_NO_PREFIX_RE.test(normText.slice(Math.max(0, mStart - 16), mStart))) continue;
+      if (/\b(?:omb|cat\.?|form|page|copy|box|line|part|schedule|cusip|isin)\s+(?:no\.?|number|id)\b/i.test(lbl)) continue;
+      if (/\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+(?:state\s+)?(?:id|tin|ein)/i.test(lbl)) continue;
       const toks = tokensForCharRange(line, start, start + val.length);
-      if (!tokensInSameSegment(toks)) continue;
+      if (toks.length === 0 || !tokensInSameSegment(toks)) continue;
       const labelToks = tokensForCharRange(line, mStart, start);
       const lastLabel = labelToks[labelToks.length - 1];
-      const firstVal = toks[0];
-      if (lastLabel !== undefined && firstVal !== undefined) {
+      const firstVal = toks[0]!;
+      if (lastLabel !== undefined) {
         const kvGap = readingGapBetweenTokens(lastLabel, firstVal);
-        if (kvGap > Math.max(Math.max(lastLabel.fontSize, firstVal.fontSize, 8) * 8, 80)) continue;
+        const sameSegGap = Math.max(Math.max(lastLabel.fontSize, firstVal.fontSize, 8) * 1.8, 16);
+        if (kvGap > sameSegGap) {
+          if (kvGap > 300) continue;
+          const aboveCap = columnCaptionAbove(lines, li, firstVal);
+          if (aboveCap.length > 0 && !/\b(?:id|ein|tin|ssn|itin|no\.|number|account|acct\.?|control|badge|clock)\b/i.test(aboveCap)) continue;
+        }
       }
-      pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.96, 'labelled_id');
+      const isTin = /\b(?:ssn|tin|itin|taxpayer\s+id|social\s+security)\b/i.test(lbl);
+      pushMatch(out, counter, line, start, start + val.length, isTin ? 'SSN' : 'ACCOUNT_NUMBER', 0.96, 'labelled_id');
     }
 
     // Grouped account numbers ("Account 1234 5678 9012 3456") + OCR splits ("SRB-101 0-2025")

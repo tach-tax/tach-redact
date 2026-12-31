@@ -2,6 +2,8 @@ import {
   EXPLICIT_CONTINUATION_RE,
   EXPLICIT_FORM_FOOTER_RE,
   buildReferenceFilteredLines,
+  computeHorizontalPanelSplits,
+  computeVerticalBandBounds,
   isAffirmativeFormBodySegment,
   FULL_FORM_START_HEADER_RE,
   hasIndependentColumnBodyEvidence,
@@ -172,6 +174,7 @@ function detect1040ExpectedPersonRows(
 interface HeaderOccurrence {
   readonly label: FormType;
   readonly x: number;
+  readonly xEnd: number;
   readonly y: number;
   readonly explicitCode: boolean;
   readonly bodyStartY?: number;
@@ -197,7 +200,13 @@ function findHeaderOccurrencesOnLine(
         anchorTokIdx -= 1;
       }
     }
+    const mEnd = start + m[0].length;
+    let endTokIdx = anchorTokIdx;
+    for (let ti = anchorTokIdx; ti < line.tokenCharRanges.length; ti += 1) {
+      if (line.tokenCharRanges[ti]!.start < mEnd) endTokIdx = ti;
+    }
     const x = line.tokens[anchorTokIdx]!.x;
+    const xEnd = line.tokens[endTokIdx]!.x + line.tokens[endTokIdx]!.w;
     const explicitCode = sig.explicitCodeRe.test(m[0]);
     if (!explicitCode && sig.boxCaptionRe !== undefined) {
       lineSegs ??= splitLineIntoSegments(line);
@@ -206,14 +215,14 @@ function findHeaderOccurrencesOnLine(
         const ti = occSeg.findIndex((t) => t.x >= x - 2);
         const startI = ti > 0 && /^(?:box|\d{1,2}[a-z]?)[.:]?$/i.test(occSeg[ti - 1]!.str) ? ti - 1 : Math.max(0, ti);
         if (sig.boxCaptionRe.test(occSeg.slice(startI).map((t) => t.str).join(' '))) {
-          if (!captions.some((h) => Math.abs(h.x - x) < 120)) captions.push({ label: sig.label, x, y: line.y, explicitCode: false });
+          if (!captions.some((h) => Math.abs(h.x - x) < 120)) captions.push({ label: sig.label, x, xEnd, y: line.y, explicitCode: false });
           continue;
         }
       }
     }
     const existing = real.find((h) => Math.abs(h.x - x) < (h.explicitCode !== explicitCode ? 160 : 120));
-    if (existing === undefined) real.push({ label: sig.label, x, y: line.y, explicitCode });
-    else if (explicitCode && !existing.explicitCode) real[real.indexOf(existing)] = { ...existing, explicitCode: true };
+    if (existing === undefined) real.push({ label: sig.label, x, xEnd, y: line.y, explicitCode });
+    else if (explicitCode && !existing.explicitCode) real[real.indexOf(existing)] = { ...existing, xEnd: Math.max(existing.xEnd, xEnd), explicitCode: true };
   }
   return { real, captions };
 }
@@ -314,7 +323,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
         if (label === 'W-2' && has1040OnPage && /\bform\(s\)\s*w-?2\b/i.test(eligiblePageText) && !/\bwage\s+and\s+tax\s+statement\b/i.test(eligiblePageText)) {
           continue;
         }
-        hits.push({ label, x: 0, y: 0, explicitCode: true });
+        hits.push({ label, x: 0, xEnd: 0, y: 0, explicitCode: true });
       }
     }
 
@@ -341,31 +350,24 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
       EXPLICIT_CONTINUATION_RE.test(eligiblePageText) &&
       !FULL_FORM_START_HEADER_RE.test(eligiblePageText);
 
-    const aboveBand0 = lines.filter((l) => l.y < bands[0]!.yMin - 16 && !isFooterBoilerplateSegment(l.text));
-    const bottomTitled =
-      bands.length > 1 &&
-      (aboveBand0.length >= 2 || aboveBand0.some((l) => FULL_FORM_START_HEADER_RE.test(l.text) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(l.text)));
+    const bandBounds = computeVerticalBandBounds(
+      bands.map((b) => ({ yMin: b.yMin, ...(b.hits[0]?.bodyStartY !== undefined ? { bodyStartY: b.hits[0]!.bodyStartY } : {}) })),
+      lines,
+      page.height,
+    );
 
     for (let bi = 0; bi < bands.length; bi += 1) {
       const band = bands[bi]!;
-      const prevBand = bi > 0 ? bands[bi - 1] : undefined;
-      const nextBand = bands[bi + 1];
-      const curTopY = band.hits[0]?.bodyStartY ?? band.yMin;
-      const nextTopY = nextBand !== undefined ? (nextBand.hits[0]?.bodyStartY ?? nextBand.yMin) : undefined;
-      const yMin = bottomTitled
-        ? bi === 0 ? 0 : Math.min(page.height, prevBand!.yMin + 14)
-        : bi === 0 ? 0 : Math.max(0, curTopY - 8);
-      const yMax = bottomTitled
-        ? nextBand === undefined ? page.height : Math.max(yMin + 10, band.yMin + 14)
-        : nextTopY !== undefined ? Math.max(yMin + 10, nextTopY - 6) : page.height;
+      const { yMin, yMax } = bandBounds[bi]!;
       band.hits.sort((a, b) => a.x - b.x);
+      const bandTokens = page.tokens.filter((t) => t.y + t.h >= yMin && t.y <= yMax);
+      const colSplits = computeHorizontalPanelSplits(band.hits, bandTokens, page.width);
 
       for (let ci = 0; ci < band.hits.length; ci += 1) {
         const hit = band.hits[ci]!;
-        const nextHit = band.hits[ci + 1];
         const hasCols = band.hits.length > 1;
-        const xMin = !hasCols ? undefined : ci === 0 ? 0 : Math.max(0, hit.x - 12);
-        const xMax = !hasCols ? undefined : nextHit !== undefined ? Math.max((xMin ?? 0) + 10, nextHit.x - 12) : page.width;
+        const xMin = !hasCols ? undefined : ci === 0 ? 0 : colSplits[ci - 1]!;
+        const xMax = !hasCols ? undefined : ci + 1 < band.hits.length ? colSplits[ci]! : page.width;
         const instYMin = bands.length > 1 ? yMin : undefined;
         const instYMax = bands.length > 1 ? yMax : undefined;
 

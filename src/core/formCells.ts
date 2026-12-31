@@ -41,56 +41,52 @@ export interface PartitionedCell {
   malformedMoneyConflict: boolean;
 }
 
-const ORPHAN_CURRENCY_SIGN_RE = /^(?:-\$|\$-|\(\$|[$]\()$/;
+const ORPHAN_CURRENCY_SIGN_RE = /^(?:-\$|\$-|\(\$|[$]\(|-US\$|US\$-|\(US\$|US\$\(|-USD|USD-|\(USD|USD\()$/i;
 const ENTITY_ANYWHERE_RE =
   /\b(?:llc|inc|corp|corporation|ltd|lp|llp|fund|portfolio|reit|etf|credit\s+union|partners|holdings|logistics|athletics|administrators|processing|solutions|technologies|industries|association|foundation|properties|realty|mortgage|supply|xpress|express|center|centre|clinic|class\s+[a-z0-9]+|series\s+[a-z0-9]+|shares|advisers|advisors|tax\s+free|tax_free|municipal|muni)\b/i;
 const ENTITY_TAIL_RE = /\b(?:co|company|services|systems|more|group|bank|trust|index)\s*$/i;
-const SUMMARY_HEAD_RE =
-  /\b(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|summary|balance|deductions?|earnings?|contributions?|withholdings?|withholding|refund|current|prior|tax(?:es)?|withheld|pretax|pre_tax|post_tax|after_tax|overtime|voluntary|additional|insurance|regular|bonus|deferred|commission|severance|vacation|sick|pto|holiday|reimbursement|stipend|allowance|direct_deposit|401k|social_security|medicare|retirement|pension|savings|checking|hsa|fsa|roth)\b/i;
-const SUMMARY_NOUN_RE =
-  /^(?:totals?|subtotal|grand_total|net|gross|ytd|year_to_date|take_home|amount_due|amount|due|summary|balance|pay|payroll|wages?|tips|salar(?:y|ies)|income|comp(?:ensation)?|tax(?:es|able)?|withhold(?:ing|ings|held)|withheld|deductions?|earnings?|contributions?|benefits?|check|direct|deposit|direct_deposit|stock|company|fica|medicare|oasdi|social_security|health|life|insurance|pretax|pre_tax|post_tax|after_tax|before|after|post|other|overtime|voluntary|additional|less|paid|hours|roth|fsa|hsa|unemployment|disability|medical|dental|vision|401k|refund|period|current|prior|federal|state|local|year|regular|statutory|employee|employer|bonus|deferred|commission|severance|vacation|sick|pto|holiday|reimbursement|stipend|allowance)$/i;
+const NON_TABULAR_ADDRESS_OR_LOC_RE =
+  /^\[REDACTED:|^[A-Z][A-Za-z .'-]+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?$|^home\s+state$|\b(?:acct\.?|account|control)\s+(?:type|number|no\.?|id|holder|owner|status)\b|\b(?:payer|employer|filer|lender|recipient|employee|borrower)(?:['’]s|s)?\s+(?:name|tin|ssn|ein|address|id|street|city)\b|\b(?:street\s+address|city\s+or\s+town|zip\s+code|fatca\s+filing)\b/i;
 
 function pointInBox(x: number, y: number, b: BBox): boolean {
   return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
 }
 
-export function isSummaryRowCaption(label: string): boolean {
-  const clean = label.replace(/401\s*\(\s*k\s*\)/gi, '401k').replace(/[():.,/&'-]+/g, ' ').trim();
-  if (clean.length === 0 || ENTITY_ANYWHERE_RE.test(clean) || ENTITY_TAIL_RE.test(clean)) return false;
-  const norm = clean.replace(
-    /\b(?:social\s+security|direct\s+deposit|pre\s+tax|post\s+tax|after\s+tax|year\s+to\s+date|take\s+home|grand\s+total|amount\s+due)\b/gi,
-    (m) => m.toLowerCase().replace(/\s+/g, '_'),
-  );
-  const words = norm.split(/\s+/);
-  if (/^(?:take_home|year_to_date|amount_due|grand_total)\b/i.test(norm)) return true;
-  if (words.length === 1) return SUMMARY_HEAD_RE.test(norm);
-  return SUMMARY_HEAD_RE.test(norm) && words.filter((w) => SUMMARY_NOUN_RE.test(w)).length >= 2;
+function isNonTabularLeftEntity(label: string): boolean {
+  const clean = label.replace(/[():.,/&'-]+/g, ' ').trim();
+  if (clean.length === 0) return true;
+  if (NON_TABULAR_ADDRESS_OR_LOC_RE.test(label.trim())) return true;
+  return ENTITY_ANYWHERE_RE.test(clean) || ENTITY_TAIL_RE.test(clean);
 }
 
-/** Partitions a region into non-overlapping 2D box cells BEFORE any amount filtering. */
+/** Structural table value-column header detection (pure geometry over stacked manifest rows, zero English header lists). */
 function isTableValueColumnHeader(a: ManifestAnchor, anchors: readonly ManifestAnchor[]): boolean {
   if (a.spec.box !== '__caption__') return false;
   const label = a.spec.label.trim();
   if (GENERIC_VALUE_COL_HEADER_RE.test(label)) return true;
-  if (/^(?:total(?:\s+amount)?|amount)$/i.test(label)) {
-    const stackedLeftBoxes = anchors.filter(
-      (b) =>
-        b.spec.box !== '__caption__' &&
-        b.x + 12 < a.x &&
-        b.y > a.y + 2 &&
-        b.y - a.labelBottom <= 140,
+  // Any non-manifest caption sitting strictly ABOVE >= 2 stacked left-column manifest boxes (with NO manifest box on its own row
+  // and NO intervening column header) is structurally a value-column header, never a competing box!
+  const hasManifestOnSameRow = anchors.some(
+    (b) => b.spec.box !== '__caption__' && Math.abs(b.y - a.y) <= Math.max(a.h, b.h, 10),
+  );
+  if (hasManifestOnSameRow) return false;
+  const stackedLeftBoxes = anchors.filter(
+    (b) =>
+      b.spec.box !== '__caption__' &&
+      b.x + 12 < a.x &&
+      b.y > a.y + 2 &&
+      b.y - a.labelBottom <= 140,
+  );
+  if (stackedLeftBoxes.length >= 2) {
+    const hasInterveningHeader = anchors.some(
+      (h) =>
+        h !== a &&
+        h.spec.box === '__caption__' &&
+        Math.abs(h.y - a.y) <= Math.max(a.h, 10) &&
+        h.x > stackedLeftBoxes[0]!.x + 12 &&
+        h.x < a.x - 12,
     );
-    if (stackedLeftBoxes.length >= 2) {
-      const hasInterveningHeader = anchors.some(
-        (h) =>
-          h !== a &&
-          h.spec.box === '__caption__' &&
-          Math.abs(h.y - a.y) <= Math.max(a.h, 10) &&
-          h.x > stackedLeftBoxes[0]!.x + 12 &&
-          h.x < a.x - 12,
-      );
-      if (!hasInterveningHeader) return true;
-    }
+    if (!hasInterveningHeader) return true;
   }
   return false;
 }
@@ -106,11 +102,10 @@ export function partitionPageIntoCells(
   const activeAnchors = anchors.filter((a) => !isTableValueColumnHeader(a, anchors));
 
   const tentative = activeAnchors.map((a) => {
-    const colTol = Math.max(a.labelRight - a.x, 45);
     let bottom = Math.min(maxY, a.labelBottom + Math.max(a.h * 4.5, 42));
     for (const b of activeAnchors) {
       if (b === a || b.y <= a.y + 4) continue;
-      if (Math.abs(b.x - a.x) <= colTol) bottom = Math.min(bottom, b.y - 2);
+      if (b.labelRight > a.x - 6 && b.x < Math.max(a.labelRight, a.x + 45)) bottom = Math.min(bottom, b.y - 2);
     }
     return {
       anchor: a,
@@ -219,14 +214,19 @@ export function resolveManifestCells(
   }
 
   // Row-level summary ownership (Astra P0-11): summary/multi-column caption owns numeric columns to its right!
+  // Structural table-row ownership: ANY non-manifest left-column caption on a row below a manifest box owns
+  // amounts on that row (never leaking them into a blank manifest box above), UNLESS it is inside a left manifest cell
+  // or is a proven non-tabular left-panel entity/issuer/address line with no left-row amount.
   const hasCompetingSummaryRow = (amt: AtomicAmount, c: PartitionedCell): boolean => {
     const rowMidY = amt.bounds.y + amt.bounds.h * 0.5;
     if (amt.bounds.y < c.anchor.labelBottom) return false;
     return anchors.some((cap) => {
       if (cap.spec.box !== '__caption__' || cap.x >= c.cell.x) return false;
       if (Math.abs(cap.y + cap.h * 0.5 - rowMidY) > Math.max(amt.bounds.h, 10)) return false;
-      const isEntity = ENTITY_ANYWHERE_RE.test(cap.spec.label) || ENTITY_TAIL_RE.test(cap.spec.label);
-      if (isEntity) return false;
+      const insideLeftManifestCell = cells.some(
+        (mc) => mc.anchor.spec.box !== '__caption__' && mc.anchor.y < cap.y && pointInBox(cap.x + 2, cap.y + cap.h * 0.5, mc.cell),
+      );
+      if (insideLeftManifestCell) return false;
       const hasLeftRowAmount = allAmounts.some(
         (other) =>
           other !== amt &&
@@ -234,21 +234,8 @@ export function resolveManifestCells(
           other.bounds.x >= cap.labelRight - 2 &&
           other.bounds.x < c.cell.x,
       );
-      if (!isSummaryRowCaption(cap.spec.label) && !hasLeftRowAmount) return false;
-      const hasOwnDashPlaceholder =
-        !hasLeftRowAmount &&
-        nonLabelTokens.some(
-          (t) =>
-            /^[-−–—]$/.test(t.text.trim()) &&
-            Math.abs(t.rect.y + t.rect.h * 0.5 - rowMidY) <= Math.max(amt.bounds.h, 10) &&
-            t.rect.x >= cap.labelRight - 2 &&
-            t.rect.x < c.cell.x,
-        );
-      if (hasOwnDashPlaceholder) return false;
-      const insideLeftManifestCell = cells.some(
-        (mc) => mc.anchor.spec.box !== '__caption__' && mc.anchor.y < cap.y && pointInBox(cap.x + 2, cap.y + cap.h * 0.5, mc.cell),
-      );
-      return !insideLeftManifestCell;
+      if (!hasLeftRowAmount && isNonTabularLeftEntity(cap.spec.label)) return false;
+      return true;
     });
   };
 
@@ -370,23 +357,26 @@ export function resolveManifestCells(
         c.unresolvedSignConflict = true;
       } else if (isMalformedMoneyCandidate(t.text)) {
         c.malformedMoneyConflict = true;
-      } else if ((norm === '-' || norm === '(') && c.amounts.length > 0) {
-        // Astra P0-08: unconsumed standalone `-` or `(` left of an unsigned amount on same row inside cell!
+      } else if ((norm === '-' || norm === '(' || norm === ')' || norm === '<' || norm === '>') && c.amounts.length > 0) {
+        // Unconsumed standalone `-`/`(` left OR `-`/`)` right of an unsigned amount on same row inside cell!
         const tMidY = t.rect.y + t.rect.h * 0.5;
-        const hitsAmt = c.amounts.some(
-          (a) =>
-            a.read.sign.kind !== 'negative' &&
-            Math.abs(a.bounds.y + a.bounds.h * 0.5 - tMidY) <= Math.max(a.bounds.h, 10) &&
-            t.rect.x + t.rect.w <= a.bounds.x + 2 &&
-            !cellUnparsed.some(
-              (m) =>
-                m.id !== t.id &&
-                /\p{L}/u.test(m.text) &&
-                Math.abs(m.rect.y + m.rect.h * 0.5 - tMidY) <= Math.max(a.bounds.h, 10) &&
-                m.rect.x >= t.rect.x + t.rect.w &&
-                m.rect.x + m.rect.w <= a.bounds.x,
-            ),
-        );
+        const hitsAmt = c.amounts.some((a) => {
+          if (a.read.sign.kind === 'negative') return false;
+          if (Math.abs(a.bounds.y + a.bounds.h * 0.5 - tMidY) > Math.max(a.bounds.h, 10)) return false;
+          const isLeft = (norm === '-' || norm === '(' || norm === '<') && t.rect.x + t.rect.w <= a.bounds.x + 2;
+          const isRight = (norm === '-' || norm === ')' || norm === '>') && t.rect.x >= a.bounds.x + a.bounds.w - 2;
+          if (!isLeft && !isRight) return false;
+          const loX = isLeft ? t.rect.x + t.rect.w : a.bounds.x + a.bounds.w;
+          const hiX = isLeft ? a.bounds.x : t.rect.x;
+          return !cellUnparsed.some(
+            (m) =>
+              m.id !== t.id &&
+              /\p{L}/u.test(m.text) &&
+              Math.abs(m.rect.y + m.rect.h * 0.5 - tMidY) <= Math.max(a.bounds.h, 10) &&
+              m.rect.x >= loX &&
+              m.rect.x + m.rect.w <= hiX,
+          );
+        });
         if (hitsAmt) c.unresolvedSignConflict = true;
       } else if (/^\d$/.test(norm) && c.amounts.length > 0) {
         // Astra P0-10: unparsed single digit immediately right of a 1-decimal amount (`$1,250.5` + `9`)!

@@ -74,6 +74,7 @@ export function parseMoneyComponents(raw: string, ocrUsed = false): MoneyCompone
     labelPrefix = labeledMatch[1];
     body = labeledMatch[2].trim();
   }
+  body = body.replace(/^(\(?[-+]?)US\$/i, '$1$').replace(/^US\$([-+(])/i, '$$$1');
 
   let inlineSign: 'negative' | 'positive' | 'none' = 'none';
   let style: 'minus' | 'paren' | undefined;
@@ -199,7 +200,7 @@ export function buildCanonicalSignedText(
 
 /** True iff `s` has an opening or closing paren attached to a monetary magnitude without its matching mate. */
 export function isPartialParenAmount(s: string, ocrUsed: boolean): boolean {
-  const norm = normalizeMoneySignText(s.trim());
+  const norm = normalizeMoneySignText(s.trim()).replace(/^(\(?)US\$/i, '$1$').replace(/^US\$([()])/i, '$$$1');
   const mOpen = /^(?:\(\$?|\$\()(.+)$/.exec(norm);
   if (mOpen?.[1] !== undefined && !norm.endsWith(')')) {
     const body = norm.startsWith('$(') || norm.startsWith('($') ? `$${mOpen[1]}` : mOpen[1];
