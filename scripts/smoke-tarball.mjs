@@ -69,8 +69,10 @@ try {
   // 4a. Strict TypeScript consumer check with DOM lib and skipLibCheck: false
   // Confirm private handoff doc is NOT inside the packed tarball
   const tarList = execFileSync('tar', ['-tzf', tarballPath], { encoding: 'utf8' });
-  if (tarList.includes('redaction-first-epic')) {
-    throw new Error('Private handoff doc leaked into packed tarball!');
+  const forbiddenTarEntries = ['redaction-first-epic', 'dist/core/prepare.', 'dist/core/formCells.', 'dist/core/formManifests.', 'dist/core/manifestAnchors.', 'dist/core/yearRoles.', 'dist/cli/prepare.'];
+  const leakedEntries = forbiddenTarEntries.filter((bad) => tarList.includes(bad));
+  if (leakedEntries.length > 0) {
+    throw new Error(`Forbidden or obsolete files leaked into packed tarball: ${leakedEntries.join(', ')}`);
   }
 
   const consumerTs = [
@@ -158,6 +160,8 @@ try {
         p1.drawText("Form W-2 Wage and Tax Statement 2025", { x: 40, y: 740, size: 12, font: f });
         p1.drawText("a Employee's social security number", { x: 40, y: 716, size: 8, font: f });
         p1.drawText("900-00-1234", { x: 40, y: 700, size: 10, font: f });
+        p1.drawText("b Employer identification number (EIN)", { x: 180, y: 716, size: 8, font: f });
+        p1.drawText("12-3456789", { x: 180, y: 700, size: 10, font: f });
         p1.drawText("e Employee's name", { x: 40, y: 676, size: 8, font: f });
         p1.drawText("ALEXANDER J VANCE", { x: 40, y: 660, size: 10, font: f });
         p1.drawText("742 EVERGREEN TERRACE", { x: 40, y: 644, size: 10, font: f });

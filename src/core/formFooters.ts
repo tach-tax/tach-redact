@@ -52,7 +52,7 @@ export const FORM_REFERENCE_CLAUSE_RE = new RegExp(
   `|total\\s+amount\\s+from\\s+${REF_FORM_TARGET}` +
   `|(?:see\\s+(?:the\\s+)?)?instructions\\s+for\\s+${REF_FORM_TARGET}` +
   `|see\\s+(?:your\\s+)?${REF_FORM_TARGET}(?:\\s+for\\s+[^.;|]+)?` +
-  `|(?:compare|replace|replaces|corrects|corrected)\\s+(?:with\\s+)?(?:your\\s+)?${REF_FORM_TARGET}` +
+  `|(?:compare|replace|replaces|corrects)\\s+(?:with\\s+)?(?:your\\s+)?${REF_FORM_TARGET}` +
   `|(?:your\\s+)?${REF_FORM_TARGET}\\s+(?:will\\s+be|was|is|has\\s+been|can\\s+be)\\b[^.;|]*` +
   `|(?:(?:also\\s+)?report(?:ed)?|enter|include)(?:\\s+[a-z0-9,'’"-]+){0,10}\\s+(?:on|with|of|to)\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
   `|(?:transfer|carry|refer)(?:\\s+[a-z0-9,'’"-]+){0,6}\\s+to\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
@@ -68,9 +68,9 @@ export const FORM_REFERENCE_CLAUSE_RE = new RegExp(
 );
 
 export const WRAPPED_REF_LEADIN_RE =
-  /\b(?:instructions\s+for|see(?:\s+(?:the\s+)?(?:instructions\s+for|your))?|refer\s+to(?:\s+your)?|attach(?:\s+\w+){0,4}\s+to|report(?:ed)?(?:\s+\w+){0,4}\s+on|enter(?:\s+\w+){0,4}\s+on|include(?:\s+\w+){0,4}\s+with|file(?:\s+\w+){0,4}\s+with|line\s+[0-9a-z-]+\s+of|total\s+amount\s+from|copy\s+[a-z0-9]\s+of)\s*$/i;
+  /\b(?:instructions(?:\s+for)?|see(?:\s+(?:the\s+)?(?:instructions(?:\s+for)?|your))?|refer\s+to(?:\s+your)?|attach(?:\s+\w+){0,4}\s+to|report(?:ed)?(?:\s+\w+){0,4}\s+on|enter(?:\s+\w+){0,4}\s+on|include(?:\s+\w+){0,4}\s+with|file(?:\s+\w+){0,4}\s+with|line\s+[0-9a-z-]+\s+of|total\s+amount\s+from|copy\s+[a-z0-9]\s+of)\s*$/i;
 export const LEADING_FORM_REF_TARGET_RE =
-  /^\s*\(?\s*(?:form(?:\(s\))?\s+(?:1040(?:-[a-z]+)?|w-?2[cg]?|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|8949|5498(?:-sa)?|1042-s|w-?4|w-?9)|schedule\s+[a-z0-9-]+)/i;
+  /^\s*\(?\s*(?:(?:for|on|to|with|of)\s+)?(?:your\s+)?(?:form(?:\(s\))?\s+(?:1040(?:-[a-z]+)?|w-?2[cg]?|1099-[a-z]{1,4}|1098(?:-[a-z])?|1095-[a-c]|8949|5498(?:-sa)?|1042-s|w-?4|w-?9)|schedule\s+[a-z0-9-]+)(?:\s*\))?(?:\s+for\s+[^.;|]+)?(?:\s*[.;|])?/i;
 
 export const FORM_REFERENCE_SEG_RE = new RegExp(FORM_REFERENCE_CLAUSE_RE.source, 'i');
 
@@ -155,15 +155,25 @@ export function buildReferenceFilteredLines(lines: readonly TextLine[]): readonl
       }
       const activeText = activeSeg.map((t) => t.str).join(' ');
       // Check wrapped cross-line reference lead-in directly above this segment
-      const isWrappedRefTarget =
+      const wrapMatch =
         prevLine !== undefined &&
         line.y - (prevLine.y + prevLine.h) <= Math.max(line.h * 2.5, 24) &&
-        LEADING_FORM_REF_TARGET_RE.test(activeText) &&
-        prevSegs.some((ps) => {
-          const pText = ps.map((t) => t.str).join(' ');
-          return Math.abs(ps[0]!.x - activeSeg[0]!.x) <= 28 && WRAPPED_REF_LEADIN_RE.test(pText);
-        });
-      if (isWrappedRefTarget) continue;
+        prevSegs.some((ps) => Math.abs(ps[0]!.x - activeSeg[0]!.x) <= 28 && WRAPPED_REF_LEADIN_RE.test(ps.map((t) => t.str).join(' ')))
+          ? LEADING_FORM_REF_TARGET_RE.exec(activeText)
+          : null;
+      if (wrapMatch !== null) {
+        const cutEnd = wrapMatch[0].length;
+        let off = 0;
+        const remainder: PageToken[] = [];
+        for (const t of activeSeg) {
+          const tStart = off;
+          const tEnd = off + t.str.length;
+          off = tEnd + 1;
+          if (tStart >= cutEnd || (tEnd > cutEnd && t.str.trim() !== '|')) remainder.push(t);
+        }
+        if (remainder.length === 0) continue;
+        activeSeg = remainder;
+      }
       keptTokens.push(...activeSeg);
     }
 
@@ -403,7 +413,7 @@ export function computeVerticalBandBounds(
         const curHasAbove = hasBodyInRange(bandTop, cur.yMin - 6);
         wideHoriz.sort((a, b) => {
           const dW = (b.end - b.start) - (a.end - a.start);
-          if (Math.abs(dW) > 30) return dW;
+          if (Math.abs(dW) > 2) return dW;
           return curHasAbove
             ? a.pos - b.pos
             : Math.abs(a.pos - (cur.yMin + next.yMin) * 0.5) - Math.abs(b.pos - (cur.yMin + next.yMin) * 0.5);

@@ -71,13 +71,13 @@ export const MONTH_NAME_RE =
 export const MASKED_ALL_X_RE = /^(?:X{3}[-.]?X{2}[-.]?X{4}|X{4,})$/i;
 export const RAW_MASK_GLYPH_RE = /[*•●▪■◆✕✖×]/;
 export const PUNCT_ONLY_RE = /^[\p{P}\p{S}]+$/u;
-export const PLAIN_PROSE_WORD_RE = /^[A-Za-z][A-Za-z'’.-]{0,30}(?:\/[A-Za-z][A-Za-z'’.-]{0,30})?$/;
+export const PLAIN_PROSE_WORD_RE = /^[A-Za-z][A-Za-z'’.-]{0,30}(?:\(s\)?)?(?:\/[A-Za-z][A-Za-z'’.-]{0,30}(?:\(s\)?)?)?!?$/;
 
 export const NON_ACCOUNT_CODE_PREFIX_RE =
   /^(?:W-?2|1099|1098|1095|1040|FORM|BOX|LINE|IRS|SSA|FTB|CUSIP|ISIN|EIN|TIN|SSN|SCH|PART|IT|[A-Z]{2}-(?:1040|540|740|140|201|502|760|100|104|40|1))-|^([A-Z]{2})-(?:1040|540|203|1041|1065|1120)-/i;
 
 export const FINANCIAL_DATE_ROW_RE =
-  /\b(?:date\s+(?:acquired|sold)|acquired|sold|trade\s+date|settlement\s+date|pay\s+date|maturity|issued|effective|rev\.?|revised|incorporated|formed|box\s+1[bc]|cost\s+basis|holding\s+period|proceeds|dividends|distribution)\b/i;
+  /\b(?:date\s+(?:acquired|sold)|acquired|sold|trade\s+date|settlement\s+date|pay\s+(?:date|period)|period\s+(?:beginning|ending|start|end|from)|maturity|issued|effective|rev\.?|revised|incorporated|formed|box\s+1[bc]|cost\s+basis|holding\s+period|proceeds|dividends|distribution)\b/i;
 
 export const BIRTH_CUE_RE = /\b(?:birth\w*|d\.?o\.?b\.?|born)\b/i;
 export const OMB_LINE_RE = /\bomb\b/i;
@@ -110,7 +110,7 @@ export const INLINE_PHONE_RE =
 export const INLINE_NAME_RE =
   /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer)(?:['’]s|s)?\s+name|dependent)\s*[:#]\s*(.+)$/i;
 export const INLINE_PREPARED_FOR_RE =
-  /\b(?:(?:Prepared|PREPARED|prepared)\s+(?:for|FOR)|(?:Pay|PAY|pay)(?:able|ABLE)?\s+(?:to|TO)(?:\s+(?:the|THE)\s+(?:order|ORDER)\s+(?:of|OF))?)\s+([A-Z][a-zA-Z'’-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z'’-]+)(?=\s+(?:by|BY|for|FOR|on|ON|at|AT|—|-|,)|$)/;
+  /\b(?:(?:Prepared|PREPARED|prepared)\s+(?:for|FOR)|(?:Pay|PAY|pay)(?:able|ABLE)?\s+(?:to|TO)(?:\s+(?:the|THE)\s+(?:order|ORDER)\s+(?:of|OF))?|(?:Payee|PAYEE|payee))\s*[:#–—-]?\s+([A-Z][a-zA-Z'’-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z'’-]+)(?=\s*(?:$|\$|\d|,|;|\||—|-|\s+(?:by|BY|for|FOR|on|ON|at|AT|amount|AMOUNT)\b))/;
 
 export const NON_INLINE_ACCOUNT_WORDS: ReadonlySet<string> = new Set([
   'number', 'account', 'balance', 'summary', 'statement', 'total', 'type', 'see',

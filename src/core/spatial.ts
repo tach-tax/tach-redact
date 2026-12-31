@@ -721,8 +721,9 @@ function resolveAnchorValue(
     const isExplicitAddrValue = (t: string): boolean => {
       const s = t.trim();
       if (s.length < 3 || s.startsWith('(') || CITY_STATE_ZIP_RE.test(s) || DOLLAR_LIKE_RE.test(s)) return false;
-      if (/^\[REDACTED:/i.test(s) || /^(?:n\/a|none|see\s+instructions|box\s+\d|line\s+\d|city,?\s*town|state|zip|country|foreign|if\s+same)/i.test(s)) return false;
-      if (/\b(?:number\s+and\s+street|apt\.?\s*no|if\s+you\s+have|p\.?o\.?\s*box,?\s*see|city,?\s*town|securing\s+mortgage|same\s+as|check\s+if|mailing\s+address|street\s+address|home\s+address)\b/i.test(s)) return false;
+      if (/^\[REDACTED:/i.test(s) || /^(?:n\/a|none|see\s+instructions|box\s+\d|line\s+\d|city(?:\s+or|,)?\s*town|state|zip|country|foreign|if\s+same|mortgage\s*\(?see\s+instructions)/i.test(s)) return false;
+      if (!looksLikeStreetLine(s) && /^\d{1,2}[a-z]?\s+[A-Za-z]/.test(s)) return false;
+      if (/\b(?:number\s+and\s+street|apt\.?\s*no|if\s+you\s+have|p\.?o\.?\s*box,?\s*see|city(?:\s+or|,)?\s*town|state\s+or\s+province|foreign\s+postal\s+code|securing\s+mortgage|same\s+as|check\s+if|mailing\s+address|street\s+address|home\s+address|entered\s+in\s+box\s+8|box\s+is\s+checked)\b/i.test(s)) return false;
       if (looksLikeStreetLine(s)) return true;
       return !rule.isIssuerSide && /[\p{L}]{2,}/u.test(s) && (STREET_SUFFIX_RE.test(s) || !isTaxFormBoilerplate(s));
     };
@@ -771,8 +772,8 @@ function resolveAnchorValue(
     }
     const candidates = findSegmentsBelow(anchor, allSegments, rule.multiRowColumn === true ? 15 : 1, false);
     for (const c of candidates) {
-      // Collect all plausible account tokens (handles grouped account numbers like "1234 5678 9012 3456"!)
       const joinedClean = c.tokens.map((t) => t.str).join(' ');
+      if (/:/.test(joinedClean) || /\b(?:form\s+(?:w-?2|1099|1098|1095|1040)|rev\.?\s*(?:\d|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|www\.irs\.gov|cat\.?\s*no|salary|wages|bonus|income|interest|dividends|compensation|withheld|total|balance|amount)\b/i.test(joinedClean)) break;
       const groupedDigitTokens = c.tokens.filter((t) => /^[0-9*•●#X-]+$/i.test(t.str) && /\d/.test(t.str));
       if (groupedDigitTokens.length >= 2 && isPlausibleAccountValue(joinedClean)) {
         addSpatialSpan(out, counter, anchor.page, 'ACCOUNT_NUMBER', groupedDigitTokens, 0.94, rule.id);
@@ -1127,7 +1128,7 @@ function collectPositiveIssuerBlockSegments(
         headerSkips = 1;
         continue;
       }
-      if (/:|\b(?:ssn|tin)\b/i.test(t) || NON_ISSUER_LABEL_WORD_RE.test(t)) {
+      if (/:|\b(?:ssn|tin)\b/i.test(t) || NON_ISSUER_LABEL_WORD_RE.test(t) || (!isCorporateEntityText(t) && findMatchedFinancialBrandPhrase(t) === null)) {
         break;
       }
       kept.push(child);
@@ -1332,7 +1333,7 @@ export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
   for (const seg of segments) {
     if (isNumericOrTabularSegment(seg)) continue;
     const matches = matchAllAnchorRulesInSegment(seg, page.ocrUsed);
-    const payeeMatch = /\b(?:pay(?:able)?\s+to(?:\s+the\s+order\s+of)?|prepared\s+for)\s+([A-Z][a-zA-Z'’-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z'’-]+)(?=\s+(?:by|for|on|at|—|-|,)|$)/i.exec(seg.text);
+    const payeeMatch = /\b(?:pay(?:able)?\s+to(?:\s+the\s+order\s+of)?|payee|prepared\s+for)\s*[:#–—-]?\s+([A-Z][a-zA-Z'’-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z'’-]+)(?=\s*(?:$|\$|\d|,|;|\||—|-|\s+(?:by|for|on|at|amount)\b))/i.exec(seg.text);
     if (payeeMatch?.[1] && !isCorporateEntityText(payeeMatch[1])) {
       const nameStart = (payeeMatch.index ?? 0) + payeeMatch[0].lastIndexOf(payeeMatch[1]);
       const nameEnd = nameStart + payeeMatch[1].length;
@@ -1355,7 +1356,7 @@ export function inspectSpatialFields(page: PageData, options: SpatialOptions) {
     }
 
     for (const matched of matches) {
-      if (matched.rule.id === 'recipient_address' && /\bif\s+address(?:\s+or\s+description)?\s+of\s+property\s+securing\s+mortgage\b|\bis\s+the\s+same\s+as\b|\bthe\s+box\s+is\s+checked\b|\bentered\s+in\s+box\s+8\b/i.test(seg.text)) continue;
+      if (matched.rule.id === 'recipient_address' && (/\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+name\b/i.test(seg.text) || /\bif\s+address(?:\s+or\s+description)?\s+of\s+property\s+securing\s+mortgage\b|\bis\s+the\s+same\s+as\b|\bthe\s+box\s+is\s+checked\b|\bentered\s+in\s+box\s+8\b/i.test(seg.text))) continue;
       if (matched.rule.isIssuerSide) {
         if (matched.rule.id === 'issuer_ein' && options.redactEin) continue;
         issuerOwnedSegments.add(matched.subSegment);

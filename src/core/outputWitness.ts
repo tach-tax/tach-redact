@@ -2,7 +2,7 @@ import {
   hasLegalEntitySuffixSimple,
   isRedactedMarker,
 } from './captions.ts';
-import { bboxFromToken, groupTokensIntoLines, maskCoverage, type RasterBBox } from './geometry.ts';
+import { bboxFromToken, groupTokensIntoLines, splitLineIntoSegments, maskCoverage, type RasterBBox } from './geometry.ts';
 import type { LumaImage } from './types.ts';
 import { pixelImage, validOrientation, type OcrEngine, type OcrResult } from './ocrEngine.ts';
 import { isDollarGlyphInPixels, ocrWordToToken } from './ocrText.ts';
@@ -105,21 +105,23 @@ async function runIndependentOutputNer(
   const lines = groupTokensIntoLines(page.tokens);
   const chunks: { readonly text: string; readonly ranges: readonly TextRange[] }[] = [];
   for (const line of lines) {
-    const nonDollar = line.tokens.filter(
-      (t) => !issuerTokens.has(t.tokenIndex) && !/^\(?[-+]?\$\d/.test(t.str) && !isRedactedMarker(t.str),
-    );
-    if (nonDollar.length === 0) continue;
-    let built = '';
-    const lineRanges: TextRange[] = [];
-    for (let i = 0; i < nonDollar.length; i += 1) {
-      const tok = nonDollar[i]!;
-      if (i > 0) built += ' ';
-      const start = built.length;
-      built += tok.str;
-      lineRanges.push({ tokenIndex: tok.tokenIndex, start, end: built.length });
+    for (const seg of splitLineIntoSegments(line)) {
+      const nonDollar = seg.filter(
+        (t) => !issuerTokens.has(t.tokenIndex) && !/^\(?[-+]?\$\d/.test(t.str) && !isRedactedMarker(t.str),
+      );
+      if (nonDollar.length === 0) continue;
+      let built = '';
+      const lineRanges: TextRange[] = [];
+      for (let i = 0; i < nonDollar.length; i += 1) {
+        const tok = nonDollar[i]!;
+        if (i > 0) built += ' ';
+        const start = built.length;
+        built += tok.str;
+        lineRanges.push({ tokenIndex: tok.tokenIndex, start, end: built.length });
+      }
+      if (!/\p{L}{2}/u.test(built)) continue;
+      chunks.push({ text: titleCaseAllCapsLinePreserveLength(built), ranges: lineRanges });
     }
-    if (!/\p{L}{2}/u.test(built)) continue;
-    chunks.push({ text: titleCaseAllCapsLinePreserveLength(built), ranges: lineRanges });
   }
 
   // Mozilla smart-pii-redactor-v1-onnx label groups:
@@ -149,10 +151,11 @@ async function runIndependentOutputNer(
     // For STREET_ADDRESS, require street-level evidence (house/box number + letters or street designator) so
     // tax-relevant City/State tokens ("SAN FRANCISCO", Box 15 "CA") are not misread as street addresses.
     const hasStreetDesignator = /\b(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|way|place|pl|parkway|pkwy|circle|cir|terrace|ter|trail|trl|highway|hwy|broadway|turnpike|pike|plaza|alley|p\.?\s*o\.?\s*box)\b/i.test(val);
-    const isNumberedBoxCaption = !hasStreetDesignator && /^\d{1,2}[a-g]?\.?\s+(?:wages|tips|federal|social|medicare|state|local|interest|dividends|ordinary|qualified|nonemployee|mortgage|other|total|foreign)\b/i.test(val);
+    const fullTokVal = hitRanges.map((r) => page.tokens.find((t) => t.tokenIndex === r.tokenIndex)?.str ?? '').join(' ');
+    const isNumberedBoxCaption = !hasStreetDesignator && (/^\d{1,2}[a-g]?\.?\s+(?:wages|tips|federal|social|medicare|state|local|interest|dividends|ordinary|qualified|nonemployee|mortgage|other|total|foreign)\b/i.test(val) || /^\d{1,2}[a-g]?\.?\s+(?:wages|tips|federal|social|medicare|state|local|interest|dividends|ordinary|qualified|nonemployee|mortgage|other|total|foreign)\b/i.test(fullTokVal));
     const isStreetLevel =
       !isNumberedBoxCaption &&
-      ((/\d/.test(val) && /\p{L}{2}/u.test(val) && !/^[A-Za-z][A-Za-z.\s-]{1,28},?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$/.test(val)) ||
+      ((/\d/.test(val) && /\p{L}{2}/u.test(val) && !/^(?:[A-Za-z][A-Za-z.\s-]{1,28},?\s+)?[A-Z]{2}\s+\d{5}(?:-\d{4})?$/.test(val)) ||
         hasStreetDesignator);
     const valid =
       val.length >= 2 &&

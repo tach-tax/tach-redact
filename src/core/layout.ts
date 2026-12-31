@@ -110,11 +110,18 @@ function line(tokens: readonly SurvivingToken[], bounds = bboxUnion(tokens.map(t
 
 function rowsOf(tokens: readonly SurvivingToken[]): SurvivingToken[][] {
   const mid = (t: SurvivingToken) => t.rect.y + t.rect.h / 2;
+  const isDetachedSign = (t: SurvivingToken) => /^[-−–—()\[\]]$/.test(t.text.trim());
   const rows: SurvivingToken[][] = [];
   for (const t of [...tokens].sort((a, b) => mid(a) - mid(b) || a.id - b.id)) {
     const row = rows.at(-1);
     const anchor = row?.[0];
-    if (row && anchor && mid(t) - mid(anchor) <= Math.max(t.rect.h, anchor.rect.h) * 0.5) row.push(t);
+    const maxH = anchor ? Math.max(t.rect.h, anchor.rect.h) : t.rect.h;
+    const nearSign =
+      row !== undefined &&
+      (isDetachedSign(t) || row.every(isDetachedSign)) &&
+      mid(t) - mid(anchor!) <= maxH * 0.65 &&
+      row.some((r) => Math.max(t.rect.x - (r.rect.x + r.rect.w), r.rect.x - (t.rect.x + t.rect.w)) <= Math.max(maxH * 3.0, 28));
+    if (row && anchor && (mid(t) - mid(anchor) <= maxH * 0.5 || nearSign)) row.push(t);
     else rows.push([t]);
   }
   for (const row of rows) row.sort((a, b) => a.rect.x - b.rect.x || a.id - b.id);

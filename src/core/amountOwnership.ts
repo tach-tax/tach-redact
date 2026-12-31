@@ -29,6 +29,8 @@ export interface ResolvedExpression {
 
 const DETACHED_CLOSE_PAREN_RE = /^\)$/;
 const LEADING_ACCT_WORD_RE = /^(?:[([<]\s*[-−]\s*[)\]>]|(?:[([<]\s*)?(?:c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)(?:\s*[)\]>])?\.?)$/i;
+const GLUED_DOLLAR_ACCT_RE = /^\$\s*(?:[([<]\s*(?:[-−]|c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?)[)\]>]|(?:c\s*\.?\s*r\.?|d\s*\.?\s*r\.?))$/i;
+const CAPTION_PRECEDER_RE = /\b(?:tax|income|child|foreign|earned|education|adoption|energy|premium|savers|dependent|business|capital|ordinary|passive|rental|farming|schedule|state|local|federal|gain|gains|profit|profits|or|and)$/i;
 const TRAILING_PAREN_CUE_RE = /^[([<]\s*(?:[-−]|c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?|(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)\.?\s*[)\]>]\.?$/i;
 const TRAILING_ABBR_CUE_RE = /^(?:c\s*\.?\s*r\.?|d\s*\.?\s*r\.?|d\s*\.?\s*b\.?|crd\.?)$/i;
 const TRAILING_WORD_CUE_RE = /^(?:(?:net\s+)?loss|(?:credit|debit)(?:\s+(?:balance|memo))?|deficit|neg(?:ative)?|minus|overpayment|reversal|refund)\.?$/i;
@@ -306,6 +308,15 @@ export function resolveAccountingExpression(
     }
   }
 
+  // Glued currency + accounting cue (`$(-) 1,250.00`, `$[-] 1,250.00`, `$ (-) 1,250.00`) BEFORE requiresCurrencyPrefix!
+  if (prefixSign === 'none' && parsed.inlineSign === 'none' && !ambiguousSignMark && p1 !== undefined && gap1 >= -2 && gap1 <= maxWideDollarGap) {
+    for (let gl = Math.min(3, i); gl >= 1 && !ambiguousSignMark; gl -= 1) {
+      const sl = frags.slice(i - gl, i);
+      if (sl.some((f) => isFragConsumed(f, consumed)) || hasVerticalRuleBetween(sl[0]!.bbox, frag.bbox, rules)) continue;
+      if (sl.slice(1).some((f, k) => f.bbox.x - (sl[k]!.bbox.x + sl[k]!.bbox.w) > Math.max(tSize * 2.0, 20))) continue;
+      if (GLUED_DOLLAR_ACCT_RE.test(sl.map((f) => f.text.trim()).join(' '))) { prefixFrags.unshift(...sl); hasDetachedDollar = true; ambiguousSignMark = true; ambiguousZone = sl[0]!.bbox; }
+    }
+  }
   if (requiresCurrencyPrefix && !hasDetachedDollar) return null;
 
   const glyphFrags: LexedLineFragment[] = [...prefixFrags, frag];
@@ -347,34 +358,27 @@ export function resolveAccountingExpression(
     ambiguousZone = frag.bbox;
   }
 
-  // Accounting cue between currency symbol and digits (`$ (-) 1,250.00`, `$ (CR) 1,250.00`) -> unresolvedSign
-  if (signKind === 'none' && !ambiguousSignMark && p1 !== undefined && LEADING_ACCT_WORD_RE.test(p1.text.trim()) && gap1 >= -2 && gap1 <= maxSignGap) {
-    glyphFrags.unshift(p1);
-    if (p2 !== undefined && pk2 === 'dollar' && gap2 >= -2 && gap2 <= maxSignGap) { glyphFrags.unshift(p2); hasDetachedDollar = true; }
-    ambiguousSignMark = true;
-    ambiguousZone = p1.bbox;
-  }
-
-  // Leading accounting-word / paren cues (CR $1,250.00, (-) $1,250.00, C R $1,250.00, (loss) $1,250.00, minus $1,250.00) -> unresolvedSign
+  // Leading accounting-word / paren cues (symmetrical 1..4 fragments & unruled short-cue gap, excluding IRS tax-line noun captions)
   if (signKind === 'none' && !ambiguousSignMark) {
     const leadIdx = prefixFrags.length > 0 ? frags.indexOf(prefixFrags[0]!) : i;
     const leadBox = prefixFrags.length > 0 ? prefixFrags[0]!.bbox : frag.bbox;
-    const maxLeadGap = cellX.enclosed ? Math.max(maxSignGap, leadBox.x - (cellX.left ?? 0)) : Math.max(maxSignGap, 40);
-    for (let len = 3; len >= 1 && !ambiguousSignMark; len -= 1) {
+    const cellLeftRoom = cellX.enclosed && cellX.left !== undefined ? Math.max(0, leadBox.x - cellX.left) : 0;
+    const maxShortLeadGap = cellX.enclosed ? Math.max(SIGN_GEOMETRY.trailingAccountingCueGap(tSize), cellLeftRoom) : Math.max(SIGN_GEOMETRY.trailingAccountingCueGap(tSize), 140);
+    const maxWordLeadGap = cellX.enclosed ? Math.max(40, cellLeftRoom) : Math.max(tSize * 3.5, 38);
+    for (let len = 4; len >= 1 && !ambiguousSignMark; len -= 1) {
       const sIdx = leadIdx - len;
       if (sIdx < 0) continue;
       const slice = frags.slice(sIdx, leadIdx);
-      if (slice.some((f) => isFragConsumed(f, consumed))) continue;
-      if (hasVerticalRuleBetween(slice[0]!.bbox, leadBox, rules)) continue;
-      let contiguous = true;
-      for (let k = 1; k < slice.length; k += 1) {
-        if (slice[k]!.bbox.x - (slice[k - 1]!.bbox.x + slice[k - 1]!.bbox.w) > Math.max(tSize * 2.0, 20)) { contiguous = false; break; }
-      }
-      if (!contiguous) continue;
+      if (slice.some((f) => isFragConsumed(f, consumed)) || hasVerticalRuleBetween(slice[0]!.bbox, leadBox, rules)) continue;
+      if (slice.slice(1).some((f, k) => f.bbox.x - (slice[k]!.bbox.x + slice[k]!.bbox.w) > Math.max(tSize * 2.0, 20))) continue;
       const gapToLead = leadBox.x - (slice[slice.length - 1]!.bbox.x + slice[slice.length - 1]!.bbox.w);
-      if (gapToLead < -2 || gapToLead > maxLeadGap) continue;
       const joined = slice.map((f) => f.text.trim()).join(' ');
-      if (LEADING_ACCT_WORD_RE.test(joined) && (slice.length > 1 || !/^(?:credit|debit|loss)$/i.test(joined) || gapToLead <= Math.max(tSize * 2.5, 24) || cellX.enclosed)) {
+      if (!LEADING_ACCT_WORD_RE.test(joined)) continue;
+      const isShortSym = TRAILING_PAREN_CUE_RE.test(joined) || TRAILING_ABBR_CUE_RE.test(joined);
+      const prevF = sIdx > 0 ? frags[sIdx - 1] : undefined;
+      const tightPrev = prevF !== undefined && slice[0]!.bbox.x - (prevF.bbox.x + prevF.bbox.w) <= Math.max(tSize * 2.0, 20);
+      if (tightPrev && /^(?:credit|refund|\(?loss\)?)$/i.test(joined) && CAPTION_PRECEDER_RE.test(prevF!.text.trim())) continue;
+      if (gapToLead >= -2 && gapToLead <= (isShortSym ? maxShortLeadGap : maxWordLeadGap)) {
         glyphFrags.unshift(...slice);
         ambiguousSignMark = true;
         ambiguousZone = slice[0]!.bbox;

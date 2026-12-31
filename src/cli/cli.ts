@@ -396,6 +396,33 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       layouts.set(job, path);
     }
   }
+  if (parsed.previewOut !== undefined) {
+    if (jobs.length !== 1) {
+      io.writeErr(`Error: --preview-out is only supported for a single PDF input (found ${jobs.length} PDF(s)).\n`);
+      return 2;
+    }
+    const onlyJob = jobs[0]!;
+    const absPreview = resolve(parsed.previewOut);
+    const absOutRoot = resolve(parsed.out);
+    const inputIsDir = statSync(parsed.input).isDirectory();
+    validateOutputDestination(absPreview, onlyJob.inputPath, parsed.force, 'preview PDF');
+    if (isSameRealPathOrInode(absPreview, absOutRoot) || (inputIsDir && isPathInsideOrSameDir(absOutRoot, absPreview))) {
+      throw new OutputPathError('Refusing to write colliding paths: --preview-out must be distinct from and outside --out.');
+    }
+    if (isSameRealPathOrInode(absPreview, onlyJob.outputPath)) {
+      throw new OutputPathError('Refusing to write colliding paths: --preview-out must differ from output PDF path.');
+    }
+    if (onlyJob.textOutPath !== undefined && isSameRealPathOrInode(absPreview, onlyJob.textOutPath)) {
+      throw new OutputPathError('Refusing to write colliding paths: --preview-out must differ from text output path.');
+    }
+    if (parsed.textOut !== undefined && inputIsDir && isPathInsideOrSameDir(resolve(parsed.textOut), absPreview)) {
+      throw new OutputPathError('Refusing to write colliding paths: --preview-out must be outside --text-out.');
+    }
+    const onlyLayout = layouts.get(onlyJob);
+    if (onlyLayout !== undefined && isSameRealPathOrInode(absPreview, onlyLayout)) {
+      throw new OutputPathError('Refusing to write colliding paths: --preview-out must differ from --layout-json path.');
+    }
+  }
   const layoutOptions = parsed.layoutProvider ? { layoutProvider: new StdioLayoutProvider(parsed.layoutProvider) } : {};
   let managed: ManagedNodeAdapters;
   try {

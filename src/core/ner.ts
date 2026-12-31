@@ -244,6 +244,8 @@ function isValidNerSpan(category: 'NAME' | 'STREET_ADDRESS', rawValue: string): 
   const digitCount = (trimmed.match(/\d/g) ?? []).length;
   if (alphaCount < 3 || digitCount > alphaCount * 1.5) return false;
 
+  if (category === 'STREET_ADDRESS' && /^[A-Za-z][A-Za-z .'-]{1,28},?\s+[A-Z]{2}(?:\s+\d{1,5}(?:-\d{1,4})?)?$/.test(trimmed)) return false;
+
   if (category === 'NAME') {
     if (digitCount > 0) return false;
     if (isCorporateEntityText(trimmed)) return false;

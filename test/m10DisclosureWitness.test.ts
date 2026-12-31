@@ -697,8 +697,9 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
           { str: '12-3456789', x: 212, y: 100, w: 54, h: 10, fontSize: 10, page: 0, tokenIndex: 4 },
         ],
       };
-      expect(classifyPageTokens(clientEmpEinPg, { redactEin: false }).find((c) => c.text === '12-3456789')?.tokenClass).toBe('structural');
-      expect(scanOutputPageIndependently(clientEmpEinPg, { redactEin: false }).findings).toHaveLength(0);
+      // v0.5.0 (Opus P0-2 / Astra P0-04): Person-qualified "Client employer identification number" MUST stay identifier even under redactEin=false!
+      expect(classifyPageTokens(clientEmpEinPg, { redactEin: false }).find((c) => c.text === '12-3456789')?.tokenClass).toBe('identifier');
+      expect(scanOutputPageIndependently(clientEmpEinPg, { redactEin: false }).findings.some((f) => f.token.str === '12-3456789')).toBe(true);
 
       // Account: above a 6-digit two-decimal account suffix ("482139.01") MUST stay identifier (not exempted as a balance)!
       const acct6DecPg: PageData = {

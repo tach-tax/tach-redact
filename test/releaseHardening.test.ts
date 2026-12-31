@@ -809,7 +809,7 @@ describe('Release hardening regressions (v0.3.0)', () => {
     }
     expect(burned1040.redactedText).toContain('125,000.');
     expect(burned1040.redactedText).toContain('2,310.');
-    expect(burned1040.redactedText).toContain('12-3456789');
+    expect(burned1040.redactedText).not.toContain('12-3456789');
 
     // 2. Stacked W-2 + bare 1099-INT on the SAME page MUST trigger EXPECTED_IDENTIFIER_MISSING
     const docStacked = await PDFDocument.create();

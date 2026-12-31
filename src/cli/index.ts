@@ -3,7 +3,7 @@ import type { PaddleVariant } from '../core/assets.ts';
 import { MissingPaddleAssetError, readPaddleAssets } from './paddleAssets.ts';
 import { PaddleOcrEngine } from '../core/paddle.ts';
 import { nodeOrtRuntime } from './ortRuntime.ts';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { redactPdf } from '../core/pipeline.ts';
 import type { AuditedDocument } from '../core/document.ts';
 import type { OcrMode, PipelineAdapters, RedactResult } from '../core/types.ts';
@@ -134,6 +134,7 @@ export interface RedactPdfFileOutcome {
   readonly result: RedactResult;
   readonly written: boolean;
   readonly writtenFiles: readonly string[];
+  readonly staleOutputPresent?: boolean;
   readonly layoutBuilt?: unknown;
 }
 
@@ -189,6 +190,9 @@ export async function redactPdfFile(
     if (options.textOutPath !== undefined && isSameRealPathOrInode(options.textOutPath, layoutPath)) {
       throw new Error('Refusing to write colliding paths: JSON output path must differ from text output path.');
     }
+    if (options.previewOutPath !== undefined && isSameRealPathOrInode(options.previewOutPath, layoutPath)) {
+      throw new Error('Refusing to write colliding paths: preview PDF path must differ from JSON output path.');
+    }
   }
 
   const raw = readFileSync(inputPath);
@@ -208,7 +212,8 @@ export async function redactPdfFile(
 
   // Sealed release gate: NEVER publish shareable PDF, text, or layout on `blocked` or `privacyUncertain: true` review!
   if (result.verdict === 'blocked' || (result.verdict === 'review' && result.privacyUncertain)) {
-    return { result, written: false, writtenFiles: [] };
+    const staleOutputPresent = existsSync(outputPath);
+    return { result, written: false, writtenFiles: [], ...(staleOutputPresent ? { staleOutputPresent: true } : {}) };
   }
 
   const writtenFiles: string[] = [];
@@ -253,7 +258,8 @@ export async function redactPdfFile(
   if (options.previewOutPath !== undefined) {
     commit(options.previewOutPath, result.previewPdf, { label: 'preview PDF' });
   }
-  return { result, written: false, writtenFiles };
+  const staleOutputPresent = existsSync(outputPath);
+  return { result, written: false, writtenFiles, ...(staleOutputPresent ? { staleOutputPresent: true } : {}) };
 }
 
 export { NodeCanvasAdapter, NodeCanvasSurface } from './canvasAdapter.ts';

@@ -362,7 +362,7 @@ export function buildAgentExport(
     verdict: 'verified',
     filename,
     pdf: pdfCopy,
-    pageCount: result.report.pageCount,
+    pageCount: AuditedDocument.pagesOf(sealed.audited).length,
     ...(options.includeText === true ? { auditedText: sealed.auditedText } : {}),
   });
 }

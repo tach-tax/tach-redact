@@ -15,8 +15,8 @@ const LAST4_SSN_RE = /\b(?:ssn|social\s+security(?:\s+number)?|tin)\s+(?:ending\
 /** OCR-tolerant anchored SSN/TIN matcher (handles extra-digit OCR slips like "SSN: 000-004-1004"). */
 const OCR_ANCHORED_SSN_RE = /\b(?:ssn|tin|social\s+security(?:\s+number)?)\s*[:#-]?\s*(\d{2,4}[-.\s]\d{2,3}[-.\s]\d{3,5}|\d{9})\b/gi;
 const RECIPIENT_TIN_EIN_SHAPE_RE = /\b(?:recipient(?:['’]s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:['’]s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?)|taxpayer\s+id(?:entification)?(?:\s+(?:number|no\.?))?)\s*[:#-]?\s*(\d{2}-\d{7})\b/gi;
-const PAT_PERSON_ROLE_RE = /\b(?:employee|recipient|taxpayer|contractor|partner|shareholder|patient|participant|beneficiary|borrower|student|dependent|spouse|worker|member|client|customer|subscriber|debtor|winner|policyholder|transferor|donor|insured)(?:['’]s|s)?\b/i;
-const PAT_ISSUER_EIN_PREFIX_RE = /\b(?:employer|payer|filer|lender|issuer|partnership|corporation|company|business|firm)(?:['’]s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|ein|id(?:entification)?(?:\s*(?:number|no\.?|#))?(?:\s*\(\s*ein\s*\))?)\s*[:#]?\s*$/i;
+const PAT_PERSON_ROLE_RE = /\b(?:employee|recipient|taxpayer|contractor|partner|shareholder|patient|participant|beneficiary|borrower|student|dependent|spouse|worker|member|client|customer|subscriber|debtor|winner|policyholder|transferor|donor|insured|owner|trustee|proprietor|grantor|fiduciary|payee|individual)(?:['’]s|s)?\b/i;
+const PAT_ISSUER_EIN_PREFIX_RE = /\b(?:employer|payer|filer|lender|issuer|partnership|corporation|withholding\s+agent|plan\s+administrator|mortgagee|creditor)(?:['’]s|s)?\s+(?:fed(?:eral)?\s+)?(?:tin|ein|id(?:entification)?(?:\s*(?:number|no\.?|#))?(?:\s*\(\s*ein\s*\))?)\s*[:#]?\s*$/i;
 const PAT_STRUCTURAL_NO_PREFIX_RE = /\b(?:omb|cat\.?|form|page|copy|box|line|part|schedule|section|sec\.?|cusip|isin)\s*$/i;
 const PAT_COUNT_OF_RE = /\b(?:total\s+)?(?:number|no\.?|num\.?)\s+of\b/i;
 const LABELLED_NON_EMPLOYER_ID_RE = /(?:^|\s)((?:[A-Za-z][A-Za-z.'’-]{0,20}\s+){0,2}(?:(?:employee|participant|worker|member|client|patient|student|subscriber|beneficiary|contractor|partner|shareholder|user|staff|personnel|customer|account|acct|emp|cust|part|payroll|badge|clock|taxpayer|recipient|borrower|vendor)id\b|id(?:entification(?:\s*(?:number|no\.?|#))?|entifier)?(?:\s*\(\s*ein\s*\))?|ein|tin|ssn|itin|no\.?|nbr\.?|num(?:ber)?|badge|clock|code)|\b(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#))\s*[:#]?\s*([-+]?(?:\d{2}-\d{7}|\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?[-+]?|\d{2,8}\.\d{2,6}[-+]?))(?=\s|$|[,;.)])/gi;
@@ -142,9 +142,10 @@ export function isPlausibleAccountValue(val: string): boolean {
   if (NON_ACCOUNT_WORDS.has(lower)) return false;
   // Never treat a bare 4-digit year ("2025", "2025:") or currency/decimal amount ("$1,250.00") as an account number.
   if (/^(?:19|20)\d{2}$/.test(trimmed)) return false;
-  if (/^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d{1,4})?%?\)?$/.test(trimmed) && (trimmed.includes('$') || trimmed.includes('.') || trimmed.includes(','))) {
+  if (/^\(?[-+]?\$?\d+(?:,\d{3})*(?:\.\d{1,4})?%?\)?$/.test(trimmed) && (trimmed.includes('$') || trimmed.includes('.') || trimmed.includes(','))) {
     return false;
   }
+  if (/^(?:0?[1-9]|1[0-2])[-/](?:19|20)\d{2}$/.test(trimmed)) return false;
   if (/^\$/.test(trimmed)) return false;
   if (/^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$/.test(trimmed) || /^\d{4}[/-]\d{1,2}[/-]\d{1,2}$/.test(trimmed)) return false;
   const norm = normalizeForPatternDetection(trimmed);
@@ -443,17 +444,13 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       const valIsEinShape = /^\d{2}-\d{7}$/.test(val);
       if (PAT_COUNT_OF_RE.test(prefixBeforeVal) || PAT_COUNT_OF_RE.test(lbl)) continue;
       if (/\bcode\s*$/i.test(lbl) && !PAT_PERSON_ROLE_RE.test(lbl) && !/\b(?:payroll|staff|personnel|badge|clock|pin|user|vendor)\b/i.test(lbl)) continue;
-      const hasPersonEntity = /\b(?:employee|recipient|taxpayer|contractor|partner|shareholder|patient|participant|beneficiary|borrower|student|dependent|spouse|worker|member|client|customer|subscriber)(?:['’]s|s)?\s+(?:company|business|firm)\b/i.test(prefixBeforeVal);
-      const hasPersonRole = PAT_PERSON_ROLE_RE.test(prefixBeforeVal);
-      if (valIsEinShape && !hasPersonEntity && PAT_ISSUER_EIN_PREFIX_RE.test(prefixBeforeVal)) continue;
-      if (valIsEinShape && !hasPersonRole && /^(?:(?:box\s+)?[a-f][.:]?\s+)?(?:fed(?:eral)?\s*(?:id|ein)|ein)\s*[:#]?$/i.test(lbl)) {
-        const firstValTok = tokensForCharRange(line, start, start + val.length)[0];
-        const aboveLbl = firstValTok ? columnCaptionAbove(lines, li, firstValTok) : '';
-        if (!PAT_PERSON_ROLE_RE.test(aboveLbl)) continue;
-      }
+      const firstValTok = tokensForCharRange(line, start, start + val.length)[0];
+      const aboveLbl = firstValTok ? columnCaptionAbove(lines, li, firstValTok) : '';
+      const hasPersonRole = PAT_PERSON_ROLE_RE.test(prefixBeforeVal) || PAT_PERSON_ROLE_RE.test(aboveLbl);
+      if (valIsEinShape && !hasPersonRole && PAT_ISSUER_EIN_PREFIX_RE.test(prefixBeforeVal)) continue;
       if (/^(?:no\.?|nbr\.?|num(?:ber)?)$/i.test(lbl) && PAT_STRUCTURAL_NO_PREFIX_RE.test(normText.slice(Math.max(0, mStart - 16), mStart))) continue;
       if (/\b(?:omb|cat\.?|form|page|copy|box|line|part|schedule|cusip|isin)\s+(?:no\.?|number|id)\b/i.test(lbl)) continue;
-      if (valIsEinShape && !hasPersonEntity && /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+(?:state\s+)?(?:id|tin|ein)/i.test(lbl)) continue;
+      if (valIsEinShape && !hasPersonRole && /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+(?:state\s+)?(?:id|tin|ein)/i.test(lbl)) continue;
       const toks = tokensForCharRange(line, start, start + val.length);
       if (toks.length === 0 || !tokensInSameSegment(toks)) continue;
       const labelToks = tokensForCharRange(line, mStart, start);

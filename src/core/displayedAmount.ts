@@ -306,7 +306,7 @@ export function extractPageAmountReads(
   return Object.freeze(reads);
 }
 
-/** Canonical signed amount extraction over surviving audited tokens (shared by prepare.ts — single sign parser!). */
+/** Canonical signed amount extraction over surviving audited tokens (single sign parser). */
 export function extractSurvivingAmountReads(
   tokens: readonly SurvivingToken[],
   pageIndex: number,

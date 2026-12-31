@@ -338,6 +338,162 @@ describe('@tach-tax/redact v0.5.0 Redaction-First Acceptance Matrix', () => {
     }
   }, 180_000);
 
+  it('Round 1 Remediation (Astra P0-01..10, P1-01..12 & Opus P0-1..2, P1-1..7): payee variants, person EINs, captions, wrapped 1098, broker, household W-2, CLI preview isolation', async () => {
+    const node = await createNodeAdapters({ ocrEngine: 'paddle', variant: 'tiny', enableNer: true, ocrMode: 'auto' });
+    try {
+      // Payee variants (Opus P0-1, Astra P0-03)
+      for (const extra of [
+        [{ text: 'Pay to the order of: Hope Banks', x: 40, y: 240 }],
+        [{ text: 'Pay to the order of Hope Banks $1,250.00', x: 40, y: 240 }],
+        [{ text: 'Pay to the order of', x: 40, y: 240 }, { text: 'Hope Banks', x: 40, y: 254 }],
+        [{ text: 'Pay to the order of', x: 40, y: 240 }, { text: 'Hope Banks', x: 200, y: 240 }, { text: '$2,400.00', x: 340, y: 240 }],
+        [{ text: 'Payee Bill Payne', x: 40, y: 240 }],
+      ]) {
+        const res = await redactPdf(await buildPdf([...W2_BASE, ...extra]), node.adapters, { verifyOutputPixels: true });
+        if (res.verdict === 'verified') {
+          expect(res.auditedText).not.toMatch(/Hope Banks|Bill Payne/);
+        }
+      }
+
+      // Person-owned EINs under --keep-ein (Opus P0-2, Astra P0-04)
+      for (const extra of [
+        [{ text: "Owner's business EIN 22-3344556", x: 40, y: 240 }],
+        [{ text: "Partner's employer identification number (EIN): 22-3344556", x: 40, y: 240 }],
+        [{ text: "Trustee's employer identification number 22-3344556", x: 40, y: 240 }],
+        [{ text: 'Employer identification number of partner 22-3344556', x: 40, y: 240 }],
+        [{ text: 'Partner', x: 40, y: 240 }, { text: 'Employer identification number', x: 40, y: 252 }, { text: '22-3344556', x: 40, y: 266 }],
+        [{ text: 'Business EIN 22-3344556', x: 40, y: 240 }],
+      ]) {
+        const res = await redactPdf(await buildPdf([...W2_BASE, ...extra]), node.adapters, { verifyOutputPixels: true, redactEin: false });
+        if (res.verdict === 'verified') expect(res.auditedText).not.toContain('22-3344556');
+      }
+
+      // Empty Account number above Annual salary (Astra P0-02) + payroll words (Opus P1-7) + Pay period (Astra P1-05) + Box d (Opus P1-2)
+      const payrollOk = await redactPdf(
+        await buildPdf([
+          ...W2_BASE,
+          { text: 'd Control number', x: 40, y: 185, size: 7 },
+          { text: '001234', x: 40, y: 198 },
+          { text: 'Account number:', x: 40, y: 225 },
+          { text: 'Annual salary: 85000.00', x: 40, y: 240 },
+          { text: 'Pay period: 01/01/2025 - 01/15/2025', x: 40, y: 260 },
+          { text: 'Retro 1,500', x: 40, y: 280 },
+          { text: 'Incentive 2,500', x: 40, y: 296 },
+          { text: 'Per diem 2,500', x: 40, y: 312 },
+        ]),
+        node.adapters,
+        { verifyOutputPixels: true },
+      );
+      expect(payrollOk.verdict, JSON.stringify(payrollOk.report.assurance)).toBe('verified');
+      if (payrollOk.verdict === 'verified') {
+        expect(payrollOk.auditedText).toContain('85000.00');
+        expect(payrollOk.auditedText).not.toContain('001234');
+      }
+
+      // Ordinary tax-line captions never treated as negative signs (Opus P1-6)
+      const captionsOk = await redactPdf(
+        await buildPdf([
+          ...W2_BASE,
+          { text: 'Child tax credit $2,000.00', x: 40, y: 220 },
+          { text: 'Foreign tax credit $120.00', x: 40, y: 238 },
+          { text: 'State income tax refund $432.00', x: 40, y: 256 },
+          { text: '1 Ordinary business income (loss) $12,000.00', x: 40, y: 274 },
+        ]),
+        node.adapters,
+        { verifyOutputPixels: true },
+      );
+      expect(captionsOk.verdict, JSON.stringify(captionsOk.report.assurance)).toBe('verified');
+
+      // Glued $(-) and $[-] + spaced leading (-) never verify as positive (Opus P1-1, Astra P0-09)
+      for (const extra of [
+        [{ text: '$(-) 1,250.00', x: 200, y: 200 }],
+        [{ text: '$[-] 1,250.00', x: 200, y: 200 }],
+        [{ text: '(-)', x: 140, y: 200 }, { text: '$1,250.00', x: 200, y: 200 }],
+      ]) {
+        const res = await redactPdf(await buildPdf([...W2_BASE, ...extra]), node.adapters, { verifyOutputPixels: true });
+        expect(res.verdict).toBe('review');
+        expect(res.report.assurance.reasons.some((r) => r.code === 'UNRESOLVED_AMOUNT_SIGN')).toBe(true);
+      }
+
+      // Two-line Form 1098 Box 8 + wrapped Box 7 (Opus P1-3, Astra P1-07)
+      const f1098Ok = await redactPdf(
+        await buildPdf([
+          { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 40, size: 11 },
+          { text: "RECIPIENT'S/LENDER'S name, street address", x: 40, y: 65, size: 7 },
+          { text: 'FIRST REPUBLIC BANK INC', x: 40, y: 78, size: 9 },
+          { text: '111 PINE ST', x: 40, y: 90, size: 9 },
+          { text: 'SAN FRANCISCO, CA 94111', x: 40, y: 102, size: 9 },
+          { text: "PAYER'S/BORROWER'S TIN", x: 40, y: 120, size: 7 },
+          { text: '900-00-1234', x: 40, y: 133, size: 9 },
+          { text: "PAYER'S/BORROWER'S name", x: 40, y: 155, size: 7 },
+          { text: 'JORDAN RIVERA', x: 40, y: 168, size: 9 },
+          { text: 'Street address (including apt. no.)', x: 40, y: 185, size: 7 },
+          { text: '418 CEDAR CREEK ROAD', x: 40, y: 198, size: 9 },
+          { text: 'City or town, state or province, country, and ZIP', x: 40, y: 215, size: 7 },
+          { text: 'AUSTIN, TX 78701', x: 40, y: 228, size: 9 },
+          { text: '1 Mortgage interest received from payer(s)/borrower(s)', x: 300, y: 65, size: 8 },
+          { text: '$14,200.00', x: 300, y: 80, size: 10 },
+          { text: '7 If address of property securing mortgage is', x: 40, y: 260, size: 7 },
+          { text: "the same as PAYER'S/BORROWER'S address, the box", x: 40, y: 271, size: 7 },
+          { text: 'is checked, or the address or description is entered', x: 40, y: 282, size: 7 },
+          { text: 'in box 8.', x: 40, y: 293, size: 7 },
+          { text: '8 Address or description of property securing mortgage (see instructions)', x: 300, y: 150, size: 8 },
+          { text: '77 Lombard Street', x: 300, y: 165, size: 9 },
+          { text: 'San Francisco, CA 94111', x: 300, y: 178, size: 9 },
+        ]),
+        node.adapters,
+        { verifyOutputPixels: true },
+      );
+      expect(f1098Ok.verdict, JSON.stringify(f1098Ok.report.assurance)).toBe('verified');
+
+      // Household employer W-2 (Opus P1-5) + Consolidated broker Title -> Identity -> 1099-DIV (Opus P1-4, Astra P1-04)
+      const hhW2 = await redactPdf(
+        await buildPdf([
+          { text: 'Form W-2 Wage and Tax Statement 2025', x: 40, y: 40, size: 11 },
+          { text: "a Employee's social security number", x: 40, y: 65, size: 7 },
+          { text: '900-00-1234', x: 40, y: 78, size: 9 },
+          { text: 'b Employer identification number (EIN)', x: 180, y: 65, size: 7 },
+          { text: '12-3456789', x: 180, y: 78, size: 9 },
+          { text: "c Employer's name, address, and ZIP code", x: 40, y: 100, size: 7 },
+          { text: 'Robert Miller', x: 40, y: 113, size: 9 },
+          { text: '900 Oak Avenue', x: 40, y: 125, size: 9 },
+          { text: 'Denver, CO 80202', x: 40, y: 137, size: 9 },
+          { text: "e Employee's name", x: 40, y: 160, size: 7 },
+          { text: 'JORDAN RIVERA', x: 40, y: 173, size: 9 },
+          { text: '418 CEDAR CREEK ROAD', x: 40, y: 185, size: 9 },
+          { text: 'AUSTIN, TX 78701', x: 40, y: 197, size: 9 },
+          { text: '1 Wages, tips, other compensation', x: 300, y: 160, size: 8 },
+          { text: '$32,000.00', x: 300, y: 175, size: 10 },
+        ]),
+        node.adapters,
+        { verifyOutputPixels: true },
+      );
+      expect(hhW2.verdict, JSON.stringify(hhW2.report.assurance)).toBe('verified');
+
+      const brokerStacked = await redactPdf(
+        await buildPdf([
+          { text: 'Consolidated Tax Statement 2025', x: 40, y: 40, size: 12 },
+          { text: "PAYER'S name: Fidelity Brokerage Services LLC", x: 40, y: 74 },
+          { text: "PAYER'S TIN: 04-3523567", x: 40, y: 90 },
+          { text: "RECIPIENT'S name: JORDAN RIVERA", x: 40, y: 114 },
+          { text: "RECIPIENT'S TIN: 900-00-1234", x: 40, y: 130 },
+          { text: '742 EVERGREEN TERRACE', x: 40, y: 146 },
+          { text: 'AUSTIN, TX 78701', x: 40, y: 162 },
+          { text: 'Form 1099-DIV Dividends and Distributions', x: 40, y: 204, size: 11 },
+          { text: '1a Total ordinary dividends $4,120.50', x: 40, y: 224 },
+        ]),
+        node.adapters,
+        { verifyOutputPixels: true },
+      );
+      expect(brokerStacked.verdict, JSON.stringify(brokerStacked.report.assurance)).toBe('verified');
+      // Sealed pageCount (Opus P2-5): mutating report.pageCount cannot corrupt buildAgentExport
+      (brokerStacked.report as { pageCount: number }).pageCount = 999;
+      expect(buildAgentExport(brokerStacked).pageCount).toBe(1);
+    } finally {
+      await node.dispose();
+    }
+  }, 180_000);
+
   it('Export Isolation (Work Package 4): CLI --out NEVER receives an unverified fidelity preview and flags stale pre-existing files on rerun', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tach-v050-out-'));
     dirs.push(dir);

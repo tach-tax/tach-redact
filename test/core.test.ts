@@ -138,7 +138,7 @@ describe('patterns.ts deterministic recognizers (incl. RC-5 OCR tolerances)', ()
 
     const page = makePageFromLines([
       { text: 'SSN 000-12-3456 and 666-34-5678 and 900-00-1234 and XXX-XX-7890', x: 40, y: 40 },
-      { text: 'ITIN 900-70-4321 EIN 12-3456789', x: 40, y: 60 },
+      { text: 'ITIN 900-70-4321 Employer EIN 12-3456789', x: 40, y: 60 },
       { text: 'DOB: 04/12/1988 Trade Date: 01/15/2025', x: 40, y: 80 },
       { text: 'Routing: 021000021 Account Number: 8421-9034 Account: XXXX-4821', x: 40, y: 100 },
       { text: 'PE-8008-RSU CHK-407-0101 MIF-407-0202', x: 40, y: 120 },
