@@ -1,4 +1,4 @@
-import { DEPENDENT_GRID_NAME_ROW_RE, EMPLOYER_STATE_ID_LINE_RE, EXPLICIT_PAYEE_ANCHOR_RE, STREET_SUFFIX_WORD_RE, extractLeadingPayeeNamePrefix, extractPayeeOrPreparedNameRange, isPureCityStateZip } from './captions.ts';
+import { DEPENDENT_GRID_NAME_ROW_RE, EMPLOYER_STATE_ID_LINE_RE, EXPLICIT_NAME_COL_HDR_RE, EXPLICIT_PAYEE_ANCHOR_RE, STREET_SUFFIX_WORD_RE, extractLeadingPayeeNamePrefix, extractPayeeOrPreparedNameRange, isAnchoredAccountCodeToken, isPureCityStateZip } from './captions.ts';
 import { intersectRanges, selection, wholeToken } from './textGeometry.ts';
 import {
   bboxFromToken,
@@ -176,12 +176,13 @@ export function looksLikePersonName(text: string, isRecipientAnchored = false, a
   return alphaWords.length >= 2;
 }
 
-function isValidSingleWordName(text: string, isRecipientAnchored: boolean): boolean {
+function isValidSingleWordName(text: string, isRecipientAnchored: boolean, allowSingleLetter = false): boolean {
   const raw = text.trim();
   // A field label ending in ':' or '#' (e.g. "SSN:", "DOB:", "Name:") is never a person's name.
   if (/[:#]$/.test(raw)) return false;
   const cleaned = raw.replace(/^[,.:;]+|[,.:;]+$/g, '');
-  if (!/^[\p{L}][\p{L}'-]{1,35}$/u.test(cleaned)) return false;
+  const re = allowSingleLetter ? /^[\p{L}](?:[\p{L}'-]{0,35})?$/u : /^[\p{L}][\p{L}'-]{1,35}$/u;
+  if (!re.test(cleaned)) return false;
   if (isCorporateEntityText(cleaned, true)) return false;
   if (!isRecipientAnchored && isTaxFormBoilerplate(cleaned)) return false;
   // Reject ONLY unmistakable non-surname form artifacts (OCR-joined headings & tax ID acronyms),
@@ -195,7 +196,7 @@ function isValidSingleWordName(text: string, isRecipientAnchored: boolean): bool
 const ISSUER_ROLE_NAME_EXCL_RE =
   /\b(?:employer|payer|filer|lender|issuer|broker|company|corporation|bank|firm|plan|fund|institution|trust|estate|partnership|form|state|city|file|user|domain|host|account|street|property)(?:['’]s|s)?\s+name\b/i;
 const STANDALONE_PERSON_ROLE_SEG_RE =
-  /^(?:(?:box\s+)?[a-z0-9]{1,2}[.:]?\s+)?(?:(?:employee|recipient|taxpayer|borrower|participant|payee|student|partner|shareholder|beneficiary|spouse|dependent|patient|subscriber|member|customer|client|contractor|worker|preparer|co-?borrower|co-?applicant|debtor|winner|policyholder|transferor|donor|insured)(?:['’]s|s)?(?:\s+name)?|(?:full\s+|legal\s+|first\s+|last\s+)?name|(?:pay(?:able)?\s+)?to\s+the\s+order\s+of|pay(?:able)?\s+to|[A-Za-z][A-Za-z-]{2,20}(?:['’]s)\s+name)(?:\s*[:#])?$/i;
+  /^(?:(?:box\s+)?[a-z0-9]{1,2}[.:]?\s+)?(?:(?:employee|recipient|taxpayer|borrower|participant|payee|student|partner|shareholder|beneficiary|spouse|dependent|patient|subscriber|member|customer|client|contractor|worker|preparer|co-?borrower|co-?applicant|debtor|winner|policyholder|transferor|donor|insured)(?:['’]s|s)?(?:\s+name)?|(?:full\s+|legal\s+|first\s+|last\s+)?name|(?:pay(?:able)?\s+)?to\s+the\s+order\s+of|order\s+of|pay(?:able)?\s+to|[A-Za-z][A-Za-z-]{2,20}(?:['’]s)\s+name)(?:\s*[:#])?$/i;
 
 const STANDALONE_PERSON_ROLE_RULE: AnchorRule = {
   id: 'standalone_person_role',
@@ -655,10 +656,14 @@ function resolveAnchorValue(
       /^(?:and\b|or\b|of\b|street\b|address\b|zip\b|code\b|initial\b|middle\b|first\s*name|last\s*name|see\s+instructions|instructions\b|including\b|tin\b|ssn\b|ein\b|number\b|city\b|town\b|state\b|province\b|country\b|foreign\b|telephone\b|if\s+different|if\s+joint|social\s+security|\()/i.test(
         cleanInlineText,
       );
+    const isExplicitNameCol =
+      rule.id === 'recipient_first_name' ||
+      rule.id === 'recipient_last_name' ||
+      (rule.id === 'recipient_name' && EXPLICIT_NAME_COL_HDR_RE.test(anchor.text));
     if (
       cleanInline.length > 0 &&
       !isColonLessBoilerplateContinuation &&
-      (looksLikePersonName(cleanInlineText, isRecip) || (rule.allowSingleWordName === true && isValidSingleWordName(cleanInlineText, isRecip)))
+      (looksLikePersonName(cleanInlineText, isRecip) || ((rule.allowSingleWordName === true || isExplicitNameCol) && isValidSingleWordName(cleanInlineText, isRecip, isExplicitNameCol)))
     ) {
       addSpatialSpan(out, counter, anchor.page, 'NAME', cleanInline, 0.94, rule.id);
       return;
@@ -670,7 +675,7 @@ function resolveAnchorValue(
           if (/^\[REDACTED/i.test(rightSeg.text.trim()) || CITY_STATE_ZIP_RE.test(rightSeg.text.trim())) continue;
           const rightClean = stripTrailingNonNameTokens(rightSeg.tokens);
           const rightText = rightClean.map((t) => t.str).join(' ');
-          if (rightClean.length > 0 && (looksLikePersonName(rightText, true) || isValidSingleWordName(rightText, true))) {
+          if (rightClean.length > 0 && (looksLikePersonName(rightText, true) || isValidSingleWordName(rightText, true, true))) {
             addSpatialSpan(out, counter, anchor.page, 'NAME', rightClean, 0.94, `${rule.id}_dep_grid`);
             foundAny = true;
           }
@@ -694,6 +699,7 @@ function resolveAnchorValue(
     const allowMixedAmountRow = rule.id === 'recipient_name' || rule.id === 'standalone_person_role';
     const below = findSegmentsBelow(anchor, allSegments, maxRows, !allowMixedAmountRow);
     let nameCount = 0;
+    let firstNameRowY: number | undefined;
 
     for (const b of below) {
       const trimmedB = b.text.trim();
@@ -740,7 +746,7 @@ function resolveAnchorValue(
 
       const matchesMultiWord = looksLikePersonName(bNameText, isRecip, ocrUsed);
       const matchesSingleWord =
-        rule.allowSingleWordName === true && isValidSingleWordName(bNameText, isRecip);
+        (rule.allowSingleWordName === true || isExplicitNameCol) && isValidSingleWordName(bNameText, isRecip, isExplicitNameCol);
 
       if (rule.multiRowColumn === true && !rule.allowAddressBelow) {
         if (bNameTokens.length > 0 && (matchesMultiWord || matchesSingleWord)) {
@@ -752,8 +758,23 @@ function resolveAnchorValue(
         continue;
       }
 
-      if (nameCount === 0 && bNameTokens.length > 0 && (matchesMultiWord || matchesSingleWord)) {
+      const allowSameRowInitial = isExplicitNameCol && firstNameRowY !== undefined && Math.abs(b.y - firstNameRowY) <= 4 && matchesSingleWord;
+      const isCleanSecondNameLine =
+        bNameTokens.length === b.tokens.length &&
+        bNameTokens.length >= 2 &&
+        bNameTokens.length <= 6 &&
+        bNameTokens.every((t) => /^(?:&|and|or|c\/o|dba|de|la|del|van|von|jr\.?|sr\.?|ii|iii|iv)$/i.test(t.str.trim()) || /^\p{Lu}/u.test(t.str.trim())) &&
+        !/\b(?:before|after|whether|check|below|above|received|broker|statement|substitute|instructions|return|attach|enter|column|report|you|your|this|that|these|must|may|should|see|use)\b/i.test(bNameText);
+      const allowSecondRecipLine =
+        rule.allowAddressBelow === true &&
+        nameCount === 1 &&
+        !looksLikeStreetLine(b.text) &&
+        !isTaxFormBoilerplate(bNameText) &&
+        isCleanSecondNameLine &&
+        matchesMultiWord;
+      if ((nameCount === 0 || allowSameRowInitial || allowSecondRecipLine) && bNameTokens.length > 0 && (matchesMultiWord || ((nameCount === 0 || allowSameRowInitial) && matchesSingleWord))) {
         addSpatialSpan(out, counter, anchor.page, 'NAME', bNameTokens, 0.93, rule.id);
+        if (firstNameRowY === undefined) firstNameRowY = b.y;
         nameCount += 1;
       } else if (rule.allowAddressBelow && isCareOfLine(b.text)) {
         addSpatialSpan(out, counter, anchor.page, 'NAME', b.tokens, 0.9, `${rule.id}_co`);
@@ -905,7 +926,7 @@ function resolveAnchorValue(
         if (rule.multiRowColumn !== true) return;
         continue;
       }
-      const plausible = c.tokens.filter((t) => isPlausibleAccountValue(t.str));
+      const plausible = c.tokens.filter((t) => isPlausibleAccountValue(t.str) || (rule.id === 'account_number' && isAnchoredAccountCodeToken(t.str, c.tokens.length === 1)));
       if (plausible.length > 0) {
         addSpatialSpan(out, counter, anchor.page, 'ACCOUNT_NUMBER', plausible, 0.94, rule.id);
         if (rule.multiRowColumn !== true) return;
@@ -1452,6 +1473,14 @@ export function inspectSpatialFields(page: PageData) {
     const payeeHit = extractPayeeOrPreparedNameRange(seg.text);
     if (payeeHit !== null && !isCorporateEntityText(payeeHit.value, true)) {
       addSpatialSpan(out, counter, seg.page, 'NAME', seg.tokens, 0.94, 'payee_name', { index: payeeHit.start, 0: payeeHit.value });
+      if (EXPLICIT_PAYEE_ANCHOR_RE.test(seg.text) && /(?:\b(?:or|and)|&)\s*$/i.test(seg.text.trim())) {
+        for (const nb of findSegmentsBelow(seg, segments, 1, false)) {
+          const cont = extractLeadingPayeeNamePrefix(nb.text, true);
+          if (cont !== null && !isCorporateEntityText(cont.value, true)) {
+            addSpatialSpan(out, counter, nb.page, 'NAME', nb.tokens, 0.94, 'payee_name_cont', { index: cont.start, 0: cont.value });
+          }
+        }
+      }
     }
     if (isNumericOrTabularSegment(seg)) continue;
     const matches = matchAllAnchorRulesInSegment(seg, page.ocrUsed);

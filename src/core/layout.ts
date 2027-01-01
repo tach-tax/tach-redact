@@ -1,5 +1,6 @@
-import { hasVerticalRuleBetween } from './amountOwnership.ts';
+import { classifyPrefix, hasVerticalRuleBetween } from './amountOwnership.ts';
 import { extractSurvivingAmountReads } from './displayedAmount.ts';
+import { normalizeMoneySignText } from './moneySyntax.ts';
 import type { SurvivingPage, SurvivingToken } from './document.ts';
 import { AuditedDocument } from './finalize.ts';
 import { asRasterBBox, bboxUnion, rotateBBoxToUpright } from './geometry.ts';
@@ -125,7 +126,12 @@ function hasHorizontalRuleBetween(a: BBox, b: BBox, rules?: readonly RuleSegment
 function rowsOf(page: SurvivingPage): SurvivingToken[][] {
   const { tokens, ruleSegments } = page;
   const mid = (t: SurvivingToken) => t.rect.y + t.rect.h / 2;
-  const isDetachedSign = (t: SurvivingToken) => /^[-−–—()\[\]]$/.test(t.text.trim());
+  const isDetachedSign = (t: SurvivingToken): boolean => {
+    const s = t.text.trim();
+    if (/^[-−–—+()\[\]]$/.test(s)) return true;
+    const pk = classifyPrefix(normalizeMoneySignText(s));
+    return pk !== null && pk !== 'dollar';
+  };
   const nonSigns = tokens.filter((t) => !isDetachedSign(t)).sort((a, b) => mid(a) - mid(b) || a.id - b.id);
   const signs = tokens.filter(isDetachedSign).sort((a, b) => mid(a) - mid(b) || a.id - b.id);
   const rows: SurvivingToken[][] = [];
@@ -154,7 +160,8 @@ function rowsOf(page: SurvivingPage): SurvivingToken[][] {
       continue;
     }
     const sTrim = s.text.trim();
-    const isOpenSign = /^[-−–—(\[]$/.test(sTrim);
+    const sPrefix = classifyPrefix(normalizeMoneySignText(sTrim));
+    const isOpenSign = /^[-−–—+(\[]$/.test(sTrim) || (sPrefix !== null && sPrefix !== 'dollar');
     let bestRow: SurvivingToken[] | undefined;
     let bestScore = Infinity;
     for (const row of rows) {

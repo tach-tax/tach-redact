@@ -1,5 +1,5 @@
 import {
-  APT_NO_HDR_RE, EMPLOYER_STATE_ID_LINE_RE, EXPLICIT_NAME_COL_HDR_RE,
+  APT_NO_HDR_RE, EMPLOYER_STATE_ID_LINE_RE, EXPLICIT_ACCOUNT_BOX_HDR_RE, EXPLICIT_NAME_COL_HDR_RE,
   EXPLICIT_PAYEE_ANCHOR_RE, FILING_STATUS_NAME_CUE_RE, FILING_STATUS_STACKED_NAME_CUE_RE, FINANCIAL_DATE_ROW_RE, INLINE_ACCOUNT_RE, INLINE_DOB_RE,
   INLINE_NAME_RE, INLINE_PHONE_RE, INLINE_SSN_RE, IRS_FORM_TOKEN_RE, PIN_HDR_RE, extractFilingStatusNameRange, extractPayeeOrPreparedNameRange, isPureCityStateZip,
   MASKED_ALL_X_RE, MONTH_NAME_RE, NON_ACCOUNT_CODE_PREFIX_RE, NON_INLINE_ACCOUNT_WORDS,
@@ -7,7 +7,7 @@ import {
   RAW_MASK_GLYPH_RE, SEGMENT_IDENTIFIER_CUE_RE, STREET_DIRECTIONAL_RE, STREET_ORDINAL_RE,
   STREET_SUFFIX_WORD_RE, TAX_BOILERPLATE_WORDS, TAX_YEAR_RE, US_STATE_CODES, US_STATE_NAMES,
   OFFICIAL_IRS_PAGE_RE, PERSON_ROLE_WORD_RE, extractLeadingPayeeNamePrefix, hasLegalEntitySuffixSimple, hasRealBirthCue,
-  isAnchoredPinToken, isAptNoValueToken, isExplicitNameColToken, isOfficialIrsStructuralNum, isPlainProseOrIrsPunct, isRedactedMarker, isValidAbaRouting,
+  isAnchoredAccountCodeToken, isAnchoredPinToken, isAptNoValueToken, isExplicitNameColToken, isOfficialIrsStructuralNum, isPlainProseOrIrsPunct, isRedactedMarker, isValidAbaRouting,
   isValidCusip, isValidIban, isValidIsin, normalizeTextDashesAndMasks, trimInlineRoleNameRhs,
 } from './captions.ts';
 import { decide, type KeepProof, type Signal } from './disclosurePolicy.ts';
@@ -57,7 +57,7 @@ function lastMatchEnd(re: RegExp, text: string): number {
 }
 const ROLE_INLINE_NAME_RE = /\b(?:(?:employee|recipient|taxpayer|spouse|dependent|preparer|beneficiary|payee|borrower|participant|student|partner|shareholder|patient|subscriber|member|customer|client|contractor|owner|holder)(?:['’]s|s)?\s+name|spouse|preparer|beneficiary|dependent|borrower|participant|employee|recipient|taxpayer|payee)\s*[:#]\s*(.+)$/i;
 const ROLE_COLONLESS_NAME_RE = /\b(?:employee|recipient|taxpayer|spouse|dependent|preparer|beneficiary|payee|borrower|participant|student|partner|shareholder|owner|holder)(?:['’]s|s)?\s+name\s+([\p{L}][\p{L}'’-]+(?:\s+[\p{L}][\p{L}'’-]+){1,3})$/iu;
-const STANDALONE_PERSON_ROLE_RE = /^(?:(?:box\s+)?[a-z0-9]{1,2}[.:]?\s+)?(?:(?:employee|recipient|taxpayer|borrower|participant|payee|student|partner|shareholder|beneficiary|spouse|dependent|patient|subscriber|member|customer|client|contractor|worker|preparer|co-?borrower|co-?applicant|debtor|winner|policyholder|transferor|donor|insured|annuitant|owner|joint\s+owner|applicant|claimant|decedent|trustee|guardian|tenant|retiree|payer\/borrower)(?:['’]s|s)?(?:\s+(?:name|information|details))?|(?:full\s+|legal\s+)?name|(?:(?:payable|pay)\s+)?to\s+the\s+order\s+of|(?:payable|pay)\s+to|(?:issued|prepared)\s+(?:to|for)|to|[A-Za-z][A-Za-z-]{2,20}(?:['’]s)\s+name)(?:\s*[:#])?$/i;
+const STANDALONE_PERSON_ROLE_RE = /^(?:(?:box\s+)?[a-z0-9]{1,2}[.:]?\s+)?(?:(?:employee|recipient|taxpayer|borrower|participant|payee|student|partner|shareholder|beneficiary|spouse|dependent|patient|subscriber|member|customer|client|contractor|worker|preparer|co-?borrower|co-?applicant|debtor|winner|policyholder|transferor|donor|insured|annuitant|owner|joint\s+owner|applicant|claimant|decedent|trustee|guardian|tenant|retiree|payer\/borrower)(?:['’]s|s)?(?:\s+(?:name|information|details))?|(?:full\s+|legal\s+)?name|(?:(?:payable|pay)\s+)?to\s+the\s+order\s+of|order\s+of|(?:payable|pay)\s+to|(?:issued|prepared)\s+(?:to|for)|to|[A-Za-z][A-Za-z-]{2,20}(?:['’]s)\s+name)(?:\s*[:#])?$/i;
 const EXPLICIT_ADDR_LABEL_RE = /\b(?:address(?:\s+or\s+description)?\s+of\s+property(?:\s+securing(?:\s+mortgage)?)?|property\s+securing(?:\s+mortgage)?|home\s+address|street\s+address|mailing\s+address|residence\s+address|residential\s+address|residence\s*:)\b/i;
 const SALUTATION_NAME_RE = /(?:^|\s)(?:dear(?:\s+(?:mr\.?|mrs\.?|ms\.?|miss|dr\.?))?|attn\s*:|attention\s*:|hello)\s+([A-Z][\p{L}'’-]{1,28}(?:\s+[A-Z][\p{L}'’-]{1,28})?)/iu;
 const ISSUER_HEADER_RE = /\b(?:employer|payer|filer|lender)(?:['’]s|s)?\s+name\b/i;
@@ -342,10 +342,12 @@ function classifySingleToken(
   if (explicitAddrCue && /[A-Za-z]{2,}/.test(clean) && !DOLLAR_RE.test(raw) && !isRedactedMarker(raw) && !US_STATE_CODES.has(clean) && !EXPLICIT_ADDR_LABEL_RE.test(clean) && (STREET_SUFFIX_WORD_RE.test(clean) || segTokens.some((st) => STREET_SUFFIX_WORD_RE.test(stripEdgePunct(st.str))))) signals.push({ kind: 'label', role: 'address', reason: 'labelled_property_address' });
   if (!inIssuerBlock && !DOLLAR_RE.test(raw) && isAptNoValueToken(raw, clean, aboveCaption, isAddrCaptionInstr)) signals.push({ kind: 'label', role: 'address', reason: 'apt_no_value' });
   const isPayeeHdr = EXPLICIT_PAYEE_ANCHOR_RE.test(aboveCaption) || EXPLICIT_PAYEE_ANCHOR_RE.test(rowLeftCaption);
-  const underRoleHdr = !inIssuerBlock && (STANDALONE_PERSON_ROLE_RE.test(aboveCaption.trim()) || STANDALONE_PERSON_ROLE_RE.test(rowLeftCaption.trim()) || FILING_STATUS_STACKED_NAME_CUE_RE.test(aboveCaption) || FILING_STATUS_NAME_CUE_RE.test(rowLeftCaption)) && !STANDALONE_PERSON_ROLE_RE.test(segText.trim()) && !FILING_STATUS_NAME_CUE_RE.test(segText);
+  const isPayeeCont = EXPLICIT_PAYEE_ANCHOR_RE.test(aboveCaption) && /(?:\b(?:or|and)|&)\s*$/i.test(aboveCaption.trim());
+  const underRoleHdr = !inIssuerBlock && (STANDALONE_PERSON_ROLE_RE.test(aboveCaption.trim()) || STANDALONE_PERSON_ROLE_RE.test(rowLeftCaption.trim()) || isPayeeCont || FILING_STATUS_STACKED_NAME_CUE_RE.test(aboveCaption) || FILING_STATUS_NAME_CUE_RE.test(rowLeftCaption)) && !STANDALONE_PERSON_ROLE_RE.test(segText.trim()) && !FILING_STATUS_NAME_CUE_RE.test(segText);
   const leadPayeeHit = underRoleHdr ? extractLeadingPayeeNamePrefix(segText, isPayeeHdr) : null;
   if (leadPayeeHit !== null && !hasLegalEntitySuffixSimple(leadPayeeHit.value, true) && segTokStart + tok.str.length > leadPayeeHit.start && segTokStart < leadPayeeHit.end && !isRedactedMarker(raw) && !DOLLAR_RE.test(raw)) signals.push({ kind: 'label', role: 'person', reason: 'role_labelled_name' });
   if (!inIssuerBlock && isExplicitNameColToken({ raw, clean, segText, lineText: line.text, aboveCap: aboveCaption, isPastLineStart: tok.x > line.tokens[0]!.x + 40 })) signals.push({ kind: 'label', role: 'person', reason: 'explicit_name_col' });
+  if (!inIssuerBlock && EXPLICIT_ACCOUNT_BOX_HDR_RE.test(aboveCaption) && !EMPLOYER_STATE_ID_LINE_RE.test(aboveCaption) && segTokens.length <= 2 && isAnchoredAccountCodeToken(raw, segTokens.length === 1)) signals.push({ kind: 'shape', category: 'ACCOUNT_NUMBER', reason: 'anchored_account_code' });
   if (isAnchoredPinToken(clean, segTokens.map((t) => t.str), PIN_HDR_RE.test(aboveCaption) || PIN_HDR_RE.test(prefixText) || PIN_HDR_RE.test(rowLeftCaption), ambiguousRunReason === 'comb_digits')) signals.push({ kind: 'shape', category: 'ACCOUNT_NUMBER', reason: 'anchored_pin' });
   if (UNIT_ALNUM_RE.test(clean) && localIdx > 0 && PO_OR_UNIT_PREFIX_RE.test(stripEdgePunct(segTokens[localIdx - 1]!.str))) signals.push({ kind: 'streetRun', reason: 'street_unit_designator' });
   if (STREET_ORDINAL_RE.test(clean) && segTokens.slice(localIdx + 1).some((t) => STREET_SUFFIX_WORD_RE.test(stripEdgePunct(t.str)))) signals.push({ kind: 'streetRun', reason: 'street_ordinal' });

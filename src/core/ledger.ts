@@ -288,7 +288,7 @@ export function findFuzzyPixelLeaks(
       const boilerplate = isTaxFormBoilerplate(cand);
       let matched = false;
       for (const { category, raw: rv, parts, nameParts } of entries) {
-        if (category === 'EIN' && !/^\d{2}-\d{7}$/.test(cand) && isStateId(tok)) continue;
+        if (category === 'EIN' && !/^\d{2}-\d{7}$/.test(cand) && candDigits !== digitsOnly(rv) && isStateId(tok)) continue;
         // REDACT-S1: No word list may EVER exempt a capitalized burned-name part (kills "Dear May", "Dear Page", "Dear Bo", "Attn: Garcia", "Dear Ms. Kim", "Attn: Connor"!).
         if (nameParts.length > 0 && (startsCap || (cand.length >= 3 && !boilerplate)) && (nameParts.includes(cand) || candSubParts.some((sp) => nameParts.includes(sp) && (startsCap || (sp.length >= 3 && !isTaxFormBoilerplate(sp)))))) {
           matched = true;

@@ -132,7 +132,9 @@ export const TRAILING_LEGAL_ENTITY_TOKEN_RE =
   /^(?:l\.?\s*l\.?\s*c\.?|l\.?\s*l\.?\s*p\.?|p\.?\s*l\.?\s*l\.?\s*c\.?|inc\.?|incorporated|corp\.?|corporation|ltd\.?|limited|p\.?\s*l\.?\s*c\.?|f\.?\s*s\.?\s*b\.?|n\.\s*a\.|p\.\s*c\.|l\.\s*p\.|&\s*co\.?)$/i;
 
 export const EXPLICIT_PAYEE_ANCHOR_RE =
-  /\b(?:pay(?:able)?\s+to(?:\s+the\s+order\s+of)?|to\s+the\s+order\s+of|prepared\s+for|payee)\b/i;
+  /\b(?:pay(?:able)?\s+to(?:\s+the\s+order\s+of)?|to\s+the\s+order\s+of|prepared\s+for|payee)\b|^\s*order\s+of\b/i;
+export const EXPLICIT_ACCOUNT_BOX_HDR_RE =
+  /\b(?:account\s*(?:number|no\.?|id|#)|acct\.?\s*(?:number|no\.?|#)|a\/c\s*(?:no\.?|#)|control\s*(?:number|no\.?)|customer\s*(?:number|no\.?|id|#)|client\s*id|member\s*id|loan\s*(?:number|no\.?|#)|policy\s*(?:number|no\.?|#))\b/i;
 export const EXPLICIT_NAME_COL_HDR_RE =
   /\b(?:(?:your|spouse['’]?s?|employee['’]?s?|recipient['’]?s?|taxpayer['’]?s?|borrower['’]?s?)\s+)?(?:first\s+name(?:\s+and\s+(?:middle\s+)?initial)?|last\s+name|surname)\b/i;
 export const DEPENDENT_GRID_NAME_ROW_RE = /^\s*(?:\(see\s+instructions\)\s*)?\([12]\)\s*(?:first|last)\s+name\b/i;
@@ -257,8 +259,8 @@ export function isPureCityStateZip(text: string): boolean {
   return !cityPart.split(/\s+/).some((w) => STREET_SUFFIX_WORD_RE.test(w.replace(/[,.;]+$/, '')));
 }
 
-const PAYEE_LEAD_RE = /\b(?:prepared\s+for|pay(?:able)?\s+to(?:\s+the\s+order\s+of)?|to\s+the\s+order\s+of|payee)\s*[:#–—-]?\s+/gi;
-const PAYEE_TRAIL_STOP_RE = /(?:\s+(?:in\s+the\s+amount\s+of|for\s+the\s+sum\s+of|in|of|for|by|on|at|to|the|usd|us\$|total|amount|dollars?|check|memo|date|sum|balance|payment|exactly|only)\.?)+$/i;
+const PAYEE_LEAD_RE = /(?:\b(?:prepared\s+for|pay(?:able)?\s+to(?:\s+the\s+order\s+of)?|to\s+the\s+order\s+of|payee)|^\s*order\s+of)\s*[:#–—-]?\s+/gi;
+const PAYEE_TRAIL_STOP_RE = /(?:\s+(?:in\s+the\s+amount\s+of|for\s+the\s+sum\s+of|in|of|for|by|on|at|to|the|or|and|&|usd|us\$|total|amount|dollars?|check|memo|date|sum|balance|payment|exactly|only)\.?)+$/i;
 const PAYEE_BOILERPLATE_ONLY_RE = /^(?:n\/a|none|the\s+order\s+of|order\s+of|taxpayer|employee|recipient|your|instructions|see\s+instructions|information|record|official|internal|copy|irs|federal|state|local|tax|filing|total|amount|dollars?|usd|us\$|exactly|cash|bearer)$/i;
 const PAYEE_SPAN_BOUNDARY_RE = /(?:\s+(?:in\s+the\s+amount\s+of|for\s+the\s+sum\s+of)\b|\s+(?:usd|us\$)(?=\s|$|\d)|\s+(?:ssn|tin|ein|ptin|dob|phone|email|account|acct|amount|total)\s*[:#]|\s*[-−–—(]\s*(?=[\$\d]|usd\b|us\$)|[\$\d;|—]|\s*:\s*(?=[\$\d]))/i;
 
@@ -298,9 +300,24 @@ export function isExplicitNameColToken(args: {
   readonly isPastLineStart: boolean;
 }): boolean {
   const { raw, clean, segText, lineText, aboveCap, isPastLineStart } = args;
-  if (isRedactedMarker(raw) || !/^[\p{L}][\p{L}'’.-]+$/u.test(clean)) return false;
-  if (EXPLICIT_NAME_COL_HDR_RE.test(aboveCap) && !DEPENDENT_GRID_NAME_ROW_RE.test(aboveCap) && !EXPLICIT_NAME_COL_HDR_RE.test(segText) && !/^\d+\s+/.test(segText.trim()) && !/^(?:home\s+address|street\s+address|city|state|zip|if\s+joint|social\s+security|dependents?|suff\.?)/i.test(segText.trim())) return true;
+  if (isRedactedMarker(raw) || !/^[\p{L}](?:[\p{L}'’.-]*)?$/u.test(clean)) return false;
+  if (EXPLICIT_NAME_COL_HDR_RE.test(aboveCap) && !DEPENDENT_GRID_NAME_ROW_RE.test(aboveCap) && !EXPLICIT_NAME_COL_HDR_RE.test(segText) && !/^\d+\s+/.test(segText.trim()) && !/^[a-z]\s+(?:employee|control|employer)/i.test(segText.trim()) && !/^(?:home\s+address|street\s+address|city|state|zip|if\s+joint|social\s+security|dependents?|suff\.?)/i.test(segText.trim())) return true;
   return DEPENDENT_GRID_NAME_ROW_RE.test(lineText) && !DEPENDENT_GRID_NAME_ROW_RE.test(segText) && isPastLineStart;
+}
+
+/** Recognizes alphabetic-only or low-digit account codes directly below an explicit Account Number box. */
+export function isAnchoredAccountCodeToken(raw: string, allowMixedAlpha = false): boolean {
+  const trimmed = raw.trim().replace(/^[,;:()[\]]+|[,;:()[\]]+$/g, '');
+  if (trimmed.length < 4 || trimmed.length > 28 || isRedactedMarker(trimmed)) return false;
+  if (/^\(?[-−+]?\$/.test(trimmed) || /^(?:19|20)\d{2}$/.test(trimmed)) return false;
+  if (/^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$/.test(trimmed) || /^\d{4}[/-]\d{1,2}[/-]\d{1,2}$/.test(trimmed)) return false;
+  if (/^\(?[-−+]?\d{1,3}(?:,\d{3})+(?:\.\d{1,4})?%?\)?$/.test(trimmed) || /^\(?[-−+]?\d+\.\d{1,4}%?\)?$/.test(trimmed)) return false;
+  if (!/^[A-Z0-9*•●#X][A-Z0-9*•●#X/_-]{3,27}$/i.test(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  if (NON_INLINE_ACCOUNT_WORDS.has(lower) || TAX_BOILERPLATE_WORDS.has(lower) || US_STATE_CODES.has(trimmed) || IRS_FORM_TOKEN_RE.test(trimmed)) return false;
+  if (/^(?:form|copy|rev\.?|cat\.?|www\.|irs|dept|department|treasury|internal|revenue|service|keep|for|your|records|instructions|see|fatca|requirement|state|local|federal|tax|withheld|income|interest|dividends|bond|cusip|total|amount|checking|savings|individual|joint|primary|secondary|personal|business|corporate|direct|deposit)$/i.test(lower)) return false;
+  if (/[\d*•●#]/.test(trimmed)) return true;
+  return allowMixedAlpha ? /^[A-Za-z][A-Za-z_-]{3,27}$/.test(trimmed) : /^[A-Z][A-Z_-]{3,27}$/.test(trimmed);
 }
 
 export function isAptNoValueToken(raw: string, clean: string, aboveCap: string, isAddrCapInstr: boolean): boolean {
@@ -351,7 +368,10 @@ export function extractLeadingPayeeNamePrefix(
   const rawSlice = bIdx >= 0 ? trimmed.slice(0, bIdx) : trimmed;
   const value = trimPayeeCandidate(rawSlice);
   if (!isPlausiblePayeeValue(value, explicitPayeeAnchor)) return null;
-  if (!/^\p{Lu}/u.test(value) && !/^(?:de|la|del|van|von|di|da|mc|mac|o')\s+\p{Lu}/iu.test(value)) return null;
+  const headForCase = value.replace(/^(?:&|and|or|c\/o|dba)\s+/i, '');
+  if (explicitPayeeAnchor) {
+    if (!/^\p{L}/u.test(headForCase)) return null;
+  } else if (!/^\p{Lu}/u.test(headForCase) && !/^(?:de|la|del|van|von|di|da|mc|mac|o')\s+\p{Lu}/iu.test(headForCase)) return null;
   if (/[□☐☑]|[:#]/.test(value)) return null;
   if (explicitPayeeAnchor) {
     if (/^(?:see\s+instructions|home\s+address|street\s+address|social\s+security|mailing\s+address|city,?\s+town|zip\s+code|form\s+\d|box\s+\d|line\s+\d)/i.test(value)) return null;

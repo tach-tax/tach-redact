@@ -159,6 +159,7 @@ export const ANCHOR_RULES: readonly AnchorRule[] = [
       'name shown on return',
       'pay to the order of',
       'to the order of',
+      'order of',
       'payable to',
       'pay to',
       'payee',
