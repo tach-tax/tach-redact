@@ -1,3 +1,4 @@
+import { PERSON_ROLE_WORD_RE } from './captions.ts';
 import { intersectRanges, selection } from './textGeometry.ts';
 import { bboxFromToken, columnCaptionAbove, groupTokensIntoLines, readingGapBetweenTokens, type TextLine } from './geometry.ts';
 import { compactDigitRuns, confusableDigitView } from './ocrText.ts';
@@ -33,7 +34,7 @@ const ALPHA_PREFIX_ACCOUNT_RE = /\b([A-Z]{2,4}\d{5,12})\b/g;
 const SSN_FRAGMENT_RE = /\b(\d{3}-\d{2}-)(?=\s|$)/g;
 const IBAN_RE = /\b([A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{4}){2,7}(?:[\s-]?[A-Z0-9]{1,4})?)\b/g;
 const ROUTING_ANCHORED_RE = /\b(?:routing(?:\s*(?:number|no\.?|#))?|aba(?:\s*(?:number|no\.?|#))?|rtn)\s*[:#]?\s*([0123678]\d{8})\b/gi;
-const IP_PIN_ANCHORED_RE = /\b(?:identity\s+protection\s+pin|ip\s+pin)\s*[:#]?\s*(\d{6})\b/gi;
+const IP_PIN_ANCHORED_RE = /\b(?:identity\s+protection\s+pin|protection\s+pin|ip\s+pin|personal\s+identification\s+number\s*\(\s*pin\s*\)|number\s*\(\s*pin\s*\))\s*[:#]?\s*(\d{5,6})\b/gi;
 const PTIN_RE = /\bP\d{8}\b/g;
 
 /** 1:1 length-preserving normalization for pattern detection (Unicode dashes -> '-', mask glyphs -> 'X'). */
@@ -291,6 +292,15 @@ function detectSsnAndEinOnLine(
     pushMatch(out, counter, line, start, start + run.rawText.length, isItin ? 'ITIN' : 'SSN',
       0.93, ssnAnchored ? 'anchored_ssn' : undefined);
   }
+  for (const run of digitRuns) {
+    if (run.digits.length !== 9 || !isValidAbaRouting(run.digits)) continue;
+    const isComb = run.tokens.length >= 7 && run.tokens.every((t) => t.str.length <= 2);
+    if (!isComb) continue;
+    if (/\b(?:routing|aba|rtn)\b/i.test(rawText)) {
+      const start = line.tokenCharRanges[line.tokens.indexOf(run.tokens[0]!)]!.start;
+      pushMatch(out, counter, line, start, start + run.rawText.length, 'ACCOUNT_NUMBER', 0.95, 'routing');
+    }
+  }
 
   // Single-token bare 9-digit SSN/ITIN ONLY when positively anchored by a nearby SSN/TIN label
   // (e.g. Form 1040 spouse SSN "900001235" below "Spouse's social security number") and never in monetary/wage lines.
@@ -432,7 +442,7 @@ export function detectPatternSpans(page: PageData): RedactionSpan[] {
       const prefixBeforeVal = normText.slice(Math.max(0, mStart - 36), start);
       if (/^\d{2}-\d{7}$/.test(val)) continue;
       if (PAT_COUNT_OF_RE.test(prefixBeforeVal) || PAT_COUNT_OF_RE.test(lbl)) continue;
-      if (/\bcode\s*$/i.test(lbl) && !/\b(?:employee|recipient|taxpayer|contractor|partner|shareholder|patient|participant|beneficiary|borrower|student|dependent|spouse|worker|member|client|customer|subscriber|payroll|staff|personnel|badge|clock|pin|user|vendor)\b/i.test(lbl)) continue;
+      if (/\bcode\s*$/i.test(lbl) && !PERSON_ROLE_WORD_RE.test(lbl) && !/\b(?:payroll|staff|personnel|badge|clock|pin|user|vendor)\b/i.test(lbl)) continue;
       if (/^(?:no\.?|nbr\.?|num(?:ber)?)$/i.test(lbl) && PAT_STRUCTURAL_NO_PREFIX_RE.test(normText.slice(Math.max(0, mStart - 16), mStart))) continue;
       if (/\b(?:omb|cat\.?|form|page|copy|box|line|part|schedule|cusip|isin)\s+(?:no\.?|number|id)\b/i.test(lbl)) continue;
       const toks = tokensForCharRange(line, start, start + val.length);
@@ -523,6 +533,39 @@ export function detectPatternSpans(page: PageData): RedactionSpan[] {
       const val = m[1] ?? '';
       const start = (m.index ?? 0) + full.lastIndexOf(val);
       pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.95, 'ip_pin');
+    }
+    // Anchored 5-6 digit PIN below "Protection PIN, enter it here" or "Personal identification / number (PIN)" (single or comb-split)
+    {
+      const pinToks: PageToken[] = [];
+      const flushPin = (): void => {
+        const digits = pinToks.map((t) => t.str.trim()).join('');
+        if ((digits.length === 5 || digits.length === 6) && /^\d+$/.test(digits)) {
+          const first = pinToks[0]!;
+          const nearby = page.tokens
+            .filter((o) => !pinToks.includes(o) && ((o.y <= first.y + 4 && first.y - (o.y + o.h) <= 44 && Math.abs(o.x - first.x) <= 180) || (Math.abs(o.y - first.y) <= Math.max(first.h, 14) && o.x < first.x && first.x - (o.x + o.w) <= 180)))
+            .map((o) => o.str)
+            .join(' ');
+          if (/\b(?:protection\s+pin|personal\s+identification\s+number|\(pin\)|ip\s+pin)\b/i.test(nearby)) {
+            const sIdx = line.tokens.indexOf(first);
+            const eIdx = line.tokens.indexOf(pinToks[pinToks.length - 1]!);
+            if (sIdx >= 0 && eIdx >= sIdx) {
+              pushMatch(out, counter, line, line.tokenCharRanges[sIdx]!.start, line.tokenCharRanges[eIdx]!.end, 'ACCOUNT_NUMBER', 0.95, 'ip_pin');
+            }
+          }
+        }
+        pinToks.length = 0;
+      };
+      for (const tok of line.tokens) {
+        const tr = tok.str.trim();
+        const prev = pinToks[pinToks.length - 1];
+        if (/^\d{1,6}$/.test(tr) && (prev === undefined || readingGapBetweenTokens(prev, tok) <= Math.max(prev.fontSize * 2.5, 24))) {
+          pinToks.push(tok);
+        } else {
+          flushPin();
+          if (/^\d{1,6}$/.test(tr)) pinToks.push(tok);
+        }
+      }
+      flushPin();
     }
     for (const m of rawText.matchAll(PTIN_RE)) {
       const full = m[0];

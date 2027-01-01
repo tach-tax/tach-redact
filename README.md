@@ -62,7 +62,7 @@ Optionally pass `--layout-provider "/absolute/path/to/program --option"` to `--l
 
 The CLI uses `--ocr-engine paddle --variant tiny` for local OCR and post-burn pixel verification. Only `setup` downloads files. It verifies each detector, recognizer and configuration against a pinned SHA-256 digest before installing it. Setup and processing accept the same `--cache-dir <dir>` (default `$XDG_CACHE_HOME/tach-redact/ppocrv6`, normally `~/.cache/tach-redact/ppocrv6`).
 
-If a page needs OCR and the selected Paddle files are missing, the CLI stops with exit code 2. Run `tach-redact setup` or explicitly choose Tesseract with local language data. The CLI never switches engines automatically. Native PDFs that need no input OCR still produce output without a model download. Skipping post-burn pixel verification gives `PIXEL_VERIFY_SKIPPED` and requires review (exit 3, or 0 with `--accept-review`). Input OCR policy and post-burn verification remain independent. Both passes use the selected engine and may share recognition errors.
+If a page needs OCR and the selected Paddle files are missing, the CLI stops with exit code 2. Run `tach-redact setup` or explicitly choose Tesseract with local language data. The CLI never switches engines automatically. Native PDFs that need no input OCR still produce output without a model download. Skipping post-burn pixel verification gives `PIXEL_VERIFY_SKIPPED` (`privacyUncertain: true`) and withholds all outputs with exit code 3 even when `--accept-review` is passed. Input OCR policy and post-burn verification remain independent. Both passes use the selected engine and may share recognition errors.
 
 ```bash
 # Use Small instead of Tiny

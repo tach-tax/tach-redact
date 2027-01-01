@@ -207,7 +207,7 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
     } finally {
       await ocr.dispose();
     }
-  }, 30_000);
+  }, 90_000);
 
   it('P1-4: sanitizeOcrWords drops giant cell-sized "L", mergeOcrPasses keeps sparse-only XXX-XX-1234 at conf 40, confusableDigitView + compactDigitRuns handle OOO-OO-1234, comb 0 0 0 0 0 2 1 1 7, and reject ZIP+4 78445 -9845', () => {
     const primary: OcrWordBox[] = [

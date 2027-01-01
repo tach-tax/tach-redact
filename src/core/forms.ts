@@ -1,3 +1,5 @@
+import { normalizeTextDashesAndMasks } from './captions.ts';
+import { detect1040ExpectedPersonRows } from './form1040Rows.ts';
 import {
   EXPLICIT_CONTINUATION_RE,
   EXPLICIT_FORM_FOOTER_RE,
@@ -13,7 +15,6 @@ import {
 } from './formFooters.ts';
 import { groupTokensIntoLines, splitLineIntoSegments, type TextLine } from './geometry.ts';
 import type {
-  ExpectedPersonRow,
   FormFloorMiss,
   PageData,
   PageFormInstance,
@@ -27,7 +28,7 @@ export type FormType =
   | 'W-2' | '1099-B' | '1099-DIV' | '1099-INT' | '1099-NEC' | '1099-MISC'
   | '1099-R' | '1099-SA' | '1099-G' | '1099-K' | '1099-DA'
   | '1098' | '1098-T' | '1098-E' | '1095-A' | 'K-1'
-  | 'RSU supplement' | '1040' | 'BROKERAGE_STATEMENT';
+  | 'RSU supplement' | '1040' | '8949' | 'BROKERAGE_STATEMENT';
 export interface FormIdentifierFloor {
   readonly formType: FormType;
   readonly requireTin: boolean;
@@ -46,7 +47,7 @@ export const FORM_FLOORS: Readonly<Record<FormType, FormIdentifierFloor>> = {
   '1099-K': floorSpec('1099-K', false), '1099-DA': floorSpec('1099-DA', false), '1098': floorSpec('1098', true),
   '1098-T': floorSpec('1098-T', false), '1098-E': floorSpec('1098-E', false), '1095-A': floorSpec('1095-A', false),
   'K-1': floorSpec('K-1', false), 'RSU supplement': floorSpec('RSU supplement', true), '1040': floorSpec('1040', true),
-  'BROKERAGE_STATEMENT': floorSpec('BROKERAGE_STATEMENT', false),
+  '8949': floorSpec('8949', false), 'BROKERAGE_STATEMENT': floorSpec('BROKERAGE_STATEMENT', false),
 };
 
 function isKnownFormType(label: string): label is FormType {
@@ -56,11 +57,8 @@ function isKnownFormType(label: string): label is FormType {
 /** Detects form types over eligible non-reference lines so `See instructions for Form 1040` never leaks in (P1-16). */
 export function detectFormTypesForPage(page: PageData): FormType[] {
   const found = new Set<FormType>();
-  const eligibleLines = buildReferenceFilteredLines(groupTokensIntoLines(page.tokens));
-  const eligibleText = eligibleLines.map((l) => l.text).join(' ');
-  for (const sig of FORM_SIGNATURES) {
-    if (sig.re.test(eligibleText)) found.add(sig.label);
-  }
+  const eligibleText = buildReferenceFilteredLines(groupTokensIntoLines(page.tokens), page.ruleSegments, page.width).map((l) => l.text).join(' ');
+  for (const sig of FORM_SIGNATURES) if (sig.re.test(eligibleText)) found.add(sig.label);
   return [...found];
 }
 
@@ -70,105 +68,6 @@ export function detectFormTypes(pages: readonly PageData[]): FormType[] {
     for (const label of detectFormTypesForPage(page)) found.add(label);
   }
   return [...found];
-}
-
-function detect1040ExpectedPersonRows(
-  lines: readonly TextLine[],
-): { readonly rows: readonly ExpectedPersonRow[]; readonly isJoint: boolean } {
-  const rows: ExpectedPersonRow[] = [];
-  let isJoint = false;
-
-  const isPopulatedDataLine = (line: TextLine | undefined): boolean => {
-    if (line === undefined) return false;
-    const t = line.text.trim();
-    if (t.length < 2) return false;
-    if (
-      /\b(?:first\s*name|last\s*name|social\s+security|home\s+address|city,\s*town|dependents:|filing\s+status|wages,\s*salaries|total\s+income|digital\s+assets|attach\s+form|standard\s+deduction|sign\s+here|refund)\b/i.test(t) ||
-      /^\s*(?:income|deductions|tax\s+and\s+credits|payments|refund|amount\s+you\s+owe)\s*$/i.test(t)
-    ) {
-      return false;
-    }
-    return /[A-Za-z0-9]/.test(t);
-  };
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    const txt = line.text;
-
-    if (/\byour\s+first\s+name\b/i.test(txt)) {
-      const next = lines[i + 1];
-      if (isPopulatedDataLine(next)) {
-        rows.push({ role: 'taxpayer', yMin: next!.y - 2, yMax: next!.y + next!.h + 2, requireTin: true });
-      }
-    } else if (/\btaxpayer(?:['’]s|s)?\s+name\s*:/i.test(txt)) {
-      const nextLine = lines[i + 1];
-      const nextIsTaxpayerTin =
-        nextLine !== undefined &&
-        nextLine.y - (line.y + line.h) <= 28 &&
-        !/\b(?:spouse|dependent|home\s+address|1a\s+wages|wages)\b/i.test(nextLine.text) &&
-        /\b(?:ssn|social\s+security|tin)\b/i.test(nextLine.text);
-      const yMax = nextIsTaxpayerTin ? nextLine!.y + nextLine!.h + 2 : line.y + line.h + 2;
-      rows.push({ role: 'taxpayer', yMin: line.y - 2, yMax, requireTin: true });
-    }
-
-    if (/\bspouse(?:['’]s|s)?\s+(?:first\s+name|name)\b/i.test(txt)) {
-      if (/\bspouse(?:['’]s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
-        isJoint = true;
-        const nextLine = lines[i + 1];
-        const nextIsSpouseTin =
-          nextLine !== undefined &&
-          nextLine.y - (line.y + line.h) <= 28 &&
-          !/\b(?:dependent|taxpayer|home\s+address|1a\s+wages|wages)\b/i.test(nextLine.text) &&
-          (/\bspouse(?:['’]s|s)?\s+(?:ssn|social\s+security|tin)\b/i.test(nextLine.text) ||
-            /^\s*(?:ssn|social\s+security(?:\s+(?:no\.?|number))?|tin)\s*[:#]/i.test(nextLine.text));
-        let yMax = nextIsSpouseTin ? nextLine!.y + nextLine!.h + 2 : line.y + line.h + 2;
-        if (nextIsSpouseTin && !/\d{4,}/.test(nextLine!.text)) {
-          const valLine = lines[i + 2];
-          if (
-            valLine !== undefined &&
-            valLine.y - (nextLine!.y + nextLine!.h) <= 28 &&
-            !/\b(?:dependent|taxpayer|home\s+address|wages)\b/i.test(valLine.text) &&
-            /\d{4,}/.test(valLine.text)
-          ) {
-            yMax = valLine.y + valLine.h + 2;
-          }
-        }
-        rows.push({ role: 'spouse', yMin: line.y - 2, yMax, requireTin: true });
-      } else {
-        const next = lines[i + 1];
-        if (isPopulatedDataLine(next)) {
-          isJoint = true;
-          rows.push({ role: 'spouse', yMin: next!.y - 2, yMax: next!.y + next!.h + 2, requireTin: true });
-        }
-      }
-    }
-
-    if (
-      /\bfill?ing\s+status\s*:\s*married\s+filing\s+jointly\b/i.test(txt) ||
-      /\[[xX✓✔]\]\s*married\s+filing\s+jointly\b/i.test(txt) ||
-      /^\s*married\s+filing\s+jointly\s*$/i.test(txt)
-    ) {
-      isJoint = true;
-    }
-
-    if (/\bdependent(?:['’]s|s)?\s+(?:ssn|social\s+security(?:\s+(?:no\.?|number))?|tin)\s*[:#]/i.test(txt)) {
-      rows.push({ role: 'dependent', yMin: line.y - 2, yMax: line.y + line.h + 2, requireTin: false, requireName: false });
-    } else if (/\bdependents?\s*:/i.test(txt) || /\bdependent(?:['’]s|s)?\s+name\s*:/i.test(txt)) {
-      if (/\bdependent(?:['’]s|s)?\s+name\s*:\s*\S+/i.test(txt)) {
-        rows.push({ role: 'dependent', yMin: line.y - 2, yMax: line.y + line.h + 2, requireTin: false });
-      } else {
-        for (let k = i + 1; k < Math.min(lines.length, i + 6); k += 1) {
-          const cand = lines[k]!;
-          if (cand.y - lines[k - 1]!.y > Math.max(cand.h * 3, 30)) break;
-          if (!isPopulatedDataLine(cand)) break;
-          if (/^\s*\d{1,2}[a-z]?\s+[A-Za-z]/i.test(cand.text)) break;
-          rows.push({ role: 'dependent', yMin: cand.y - 2, yMax: cand.y + cand.h + 2, requireTin: false });
-        }
-      }
-    }
-  }
-
-  return { rows, isJoint };
 }
 
 interface HeaderOccurrence {
@@ -233,9 +132,8 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
 
   for (const page of pages) {
     const rawLines = groupTokensIntoLines(page.tokens);
-    const lines = buildReferenceFilteredLines(rawLines);
+    const lines = buildReferenceFilteredLines(rawLines, page.ruleSegments, page.width);
     const eligiblePageText = lines.map((l) => l.text).join(' ');
-    const has1040OnPage = FORM_SIGNATURES.some((s) => s.label === '1040' && s.re.test(eligiblePageText));
 
     const rawHits: HeaderOccurrence[] = [];
     const captionHits: HeaderOccurrence[] = [];
@@ -295,7 +193,7 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
               const dualPanelTin = betweenSsn.length >= 1 && aboveFirst.some((ml) => segInCol(ml, firstRef.x).some((t) => tinCapRe.test(t)));
               const bottomTitledCol = (!crossColSinglePage || firstRef.y > 120 || occ.x > firstRef.x + 120 || dualPanelTin) && (aboveFirst.length >= 2 || aboveFirst.some((ml) => segInCol(ml, firstRef.x).some((t) => FULL_FORM_START_HEADER_RE.test(t) || /\$\d|\b(?:ssn|tin|wages|employee|recipient|borrower)\b/i.test(t))));
               const betweenWages = inBetween.filter((ml) => segInCol(ml, occ.x).some((t) => /\b1[.:]?\s+wages\b/i.test(t)));
-              const ssnSplit = betweenSsn.length >= 2 && betweenSsn[betweenSsn.length - 1]!.y - betweenSsn[0]!.y >= 80;
+              const ssnSplit = occ.label !== '1040' && betweenSsn.length >= 2 && betweenSsn[betweenSsn.length - 1]!.y - betweenSsn[0]!.y >= 80;
               const wageSplit = betweenWages.length >= 2 && betweenWages[betweenWages.length - 1]!.y - betweenWages[0]!.y >= 80;
               const hasPanelContentBetween = inBetween.some((ml) => segInCol(ml, occ.x).some((t) => !isFooterBoilerplateSegment(t)));
               if ((!bottomTitledCol || !hasPanelContentBetween) && !ssnSplit && !wageSplit) continue;
@@ -318,8 +216,9 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
         if (Math.abs(o.y - h.y) <= 24 && (Math.abs(o.x - h.x) < 160 || Math.max(o.x - h.xEnd, h.x - o.xEnd) <= 80)) return true;
         if (!/^1099-/.test(o.label) || o.y < h.y - 6 || Math.abs(o.x - h.x) >= 220) return false;
         const hasDiv = (page.ruleSegments ?? []).some((r) => r.orientation === 'h' && r.pos > h.y + 8 && r.pos < o.y - 4 && r.end - r.start >= page.width * 0.7);
-        const tinRe = /\b(?:ssn|tin|itin|social\s+security|recipient['’]?s?\s+tin)\b|\b\d{3}-\d{2}-\d{4}\b/i;
-        return !hasDiv && !(lines.some((l) => l.y > h.y + 4 && l.y < o.y - 4 && tinRe.test(l.text)) && lines.some((l) => l.y >= o.y - 2 && tinRe.test(l.text)));
+        const tinRe = /\b(?:ssn|tin|itin|social\s+security|recipient['’]?s?\s+tin)\b|\b\d{3}[-.\s]\d{2}[-.\s]\d{4}\b|\b\d{2}-\d{7}\b|(?<![A-Za-z0-9])(?:X{3}[-.\s]?X{2}[-.\s]?X{0,3}\d{1,4}|X{5,8}\d{1,4})\b/i;
+        const hasTin = (l: TextLine) => tinRe.test(normalizeTextDashesAndMasks(l.text));
+        return !hasDiv && !(lines.some((l) => l.y >= h.y - 2 && l.y < o.y - 4 && hasTin(l)) && lines.some((l) => l.y >= o.y - 2 && hasTin(l)));
       });
     });
 
@@ -327,7 +226,6 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
     for (const label of detectFormTypesForPage(page)) {
       if (label === 'BROKERAGE_STATEMENT' && hits.some((h) => h.label !== 'BROKERAGE_STATEMENT')) continue;
       if (!hits.some((h) => h.label === label)) {
-        if (label === 'W-2' && has1040OnPage && /\bform\(s\)\s*w-?2\b/i.test(eligiblePageText) && !/\bwage\s+and\s+tax\s+statement\b/i.test(eligiblePageText)) continue;
         hits.push({ label, x: 0, xEnd: 0, y: 0, explicitCode: true });
       }
     }
@@ -348,12 +246,8 @@ export function detectPageFormInstances(pages: readonly PageData[]): PageFormIns
 
     const pageFormTypes = [...new Set(hits.map((h) => h.label))];
     const sharesPrevForm = pageFormTypes.length > 0 && pageFormTypes.every((f) => prevForms.has(f));
-    const isContinuationPage =
-      page.pageIndex > 0 &&
-      hits.length === 1 &&
-      sharesPrevForm &&
-      EXPLICIT_CONTINUATION_RE.test(eligiblePageText) &&
-      !FULL_FORM_START_HEADER_RE.test(eligiblePageText);
+    const is1040Page2 = hits.length === 1 && hits[0]!.label === '1040' && /\bform\s+1040(?:\s*\(\d{4}\))?\s+page\s+2\b/i.test(eligiblePageText) && !/\byour\s+first\s+name\b/i.test(eligiblePageText);
+    const isContinuationPage = is1040Page2 || (page.pageIndex > 0 && hits.length === 1 && sharesPrevForm && EXPLICIT_CONTINUATION_RE.test(eligiblePageText) && !FULL_FORM_START_HEADER_RE.test(eligiblePageText));
 
     const bandBounds = computeVerticalBandBounds(bands.map((b) => ({ yMin: b.yMin, ...(b.hits[0]?.bodyStartY !== undefined ? { bodyStartY: b.hits[0]!.bodyStartY } : {}) })), lines, page.height, page.width, page.ruleSegments);
 
@@ -455,9 +349,13 @@ export function evaluateFormMinimums(
           const missing: string[] = [];
           const minTins = rawType === '1040' && inst.minTins !== undefined ? inst.minTins : 1;
           const depRows = rawType === '1040' && inst.expectedPersonRows !== undefined ? inst.expectedPersonRows.filter((r) => r.role === 'dependent') : [];
-          const boxCenterInRow = (b: PublicRedactionBox, row: { readonly yMin: number; readonly yMax: number }): boolean => {
+          const boxCenterInRow = (b: PublicRedactionBox, row: { readonly yMin: number; readonly yMax: number; readonly xMin?: number; readonly xMax?: number }): boolean => {
+            const cx = b.bbox.x + b.bbox.w * 0.5;
             const cy = b.bbox.y + b.bbox.h * 0.5;
-            return cy >= row.yMin && cy <= row.yMax;
+            if (cy < row.yMin || cy > row.yMax) return false;
+            if (row.xMin !== undefined && cx < row.xMin) return false;
+            if (row.xMax !== undefined && cx > row.xMax) return false;
+            return true;
           };
           const effectiveTin = depRows.length > 0
             ? regionBoxes.filter((b) => (b.category === 'SSN' || b.category === 'ITIN') && !depRows.some((dr) => boxCenterInRow(b, dr))).length

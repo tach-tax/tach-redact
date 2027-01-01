@@ -364,7 +364,7 @@ export function resolveAccountingExpression(
     const cellLeftRoom = cellX.enclosed && cellX.left !== undefined ? Math.max(0, leadBox.x - cellX.left) : 0;
     const maxShortLeadGap = cellX.enclosed ? Math.max(SIGN_GEOMETRY.trailingAccountingCueGap(tSize), cellLeftRoom) : Math.max(SIGN_GEOMETRY.trailingAccountingCueGap(tSize), 140);
     const maxWordLeadGap = cellX.enclosed ? Math.max(40, cellLeftRoom) : Math.max(tSize * 3.5, 38);
-    for (let len = 4; len >= 1 && !ambiguousSignMark; len -= 1) {
+    for (let len = 6; len >= 1 && !ambiguousSignMark; len -= 1) {
       const sIdx = leadIdx - len;
       if (sIdx < 0) continue;
       const slice = frags.slice(sIdx, leadIdx);
@@ -414,9 +414,9 @@ export function resolveAccountingExpression(
       const maxWordCueGap = cellX.enclosed ? Math.max(40, cellRightRoom) : Math.max(tSize * 3.5, 38);
       const maxTrailDashGap = cellX.enclosed ? Math.max(SIGN_GEOMETRY.trailingAmbiguousGap(tSize), cellRightRoom) : SIGN_GEOMETRY.trailingAmbiguousGap(tSize);
 
-      // Unified 1..4-fragment trailing accounting phrase check
+      // Unified 1..6-fragment trailing accounting phrase check
       let matchedCue: LexedLineFragment[] | undefined;
-      for (let len = Math.min(4, frags.length - (i + 1)); len >= 1; len -= 1) {
+      for (let len = Math.min(6, frags.length - (i + 1)); len >= 1; len -= 1) {
         const slice = frags.slice(i + 1, i + 1 + len);
         if (slice.some((f) => isFragConsumed(f, consumed))) continue;
         if (hasVerticalRuleBetween(frag.bbox, slice[slice.length - 1]!.bbox, rules)) continue;

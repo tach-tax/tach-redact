@@ -585,14 +585,18 @@ describe('@tach-tax/redact v0.5.0 Redaction-First Acceptance Matrix', () => {
       );
       checkNoLeak(brokDiv, /Hope Banks/, 'Brokerage banner + 1099-DIV');
 
-      // 3. Opus P0-3 / Astra P0-1a & P0-1b / Opus P1-4 & P1-4b: inline & stacked payee names
-      for (const rows of [
-        [...W2_BASE, { text: 'Pay to the order of Hope Banks in the amount of $1,250.00', x: 40, y: 240 }],
-        [...W2_BASE, { text: 'Pay to the order of Hope Banks USD 1,250.00', x: 40, y: 240 }],
-        [...W2_BASE, { text: 'Pay to the order of', x: 40, y: 240 }, { text: 'Hope Banks $1,250.00', x: 40, y: 256 }],
-      ]) {
+      // 3. Opus P0-3 / Astra P0-1a & P0-1b / Opus P1-4 & P1-4b / R3 P1-3 & Astra P1-02: inline & stacked payee names MUST verify with amounts preserved!
+      for (const [rows, expectedAmt] of [
+        [[...W2_BASE, { text: 'Pay to the order of Hope Banks in the amount of $1,250.00', x: 40, y: 240 }], '$1,250.00'],
+        [[...W2_BASE, { text: 'Pay to the order of Hope Banks USD 1,250.00', x: 40, y: 240 }], 'USD 1,250.00'],
+        [[...W2_BASE, { text: 'Pay to the order of Hope Banks - $1,250.00', x: 40, y: 240 }], '- $1,250.00'],
+        [[...W2_BASE, { text: 'Pay to the order of', x: 40, y: 240 }, { text: 'Hope Banks $1,250.00', x: 40, y: 256 }], '$1,250.00'],
+      ] as const) {
         const res = await redactPdf(await buildPdf(rows), node.adapters, { verifyOutputPixels: true });
-        checkNoLeak(res, /Hope Banks/, 'payee');
+        expect(res.verdict, JSON.stringify(res.report.assurance)).toBe('verified');
+        const txt = buildAgentExport(res, { includeText: true }).auditedText;
+        expect(txt).not.toMatch(/Hope|Banks/);
+        expect(txt).toContain(expectedAmt);
       }
       const upperPayee = await redactPdf(
         await buildPdf([...W2_BASE, { text: 'PAY TO THE ORDER OF JORDAN RIVERA', x: 40, y: 240 }]),
@@ -749,4 +753,203 @@ describe('@tach-tax/redact v0.5.0 Redaction-First Acceptance Matrix', () => {
       await node.dispose();
     }
   }, 180_000);
+
+  it('Round 3 Option A regressions: personal role codes, whole-span payees, NER addresses, Box 8/9, brokerage masked TIN, divider wrap, raised minus & CLI isolation', async () => {
+    const node = await createNodeAdapters({ enableNer: true, ocrMode: 'auto', ocrEngine: 'paddle', variant: 'tiny' });
+    try {
+      // 1. Astra P0-01: Payee/Owner/Trustee/Insured/Debtor code decimal IDs scrubbed cleanly (never leak as amounts)
+      for (const [role, val] of [
+        ['Payee', '4821.93'], ['Owner', '4832.15'], ['Trustee', '1938.21'], ['Insured', '4812.19'], ['Debtor', '4821.93'],
+      ] as const) {
+        const res = await redactPdf(await buildPdf([...W2_BASE, { text: `${role} code: ${val}`, x: 40, y: 240 }]), node.adapters, { verifyOutputPixels: true });
+        expect(res.verdict, `${role} code`).toBe('verified');
+        expect(buildAgentExport(res, { includeText: true }).auditedText).not.toContain(val);
+      }
+
+      // 2. Opus P0-1, P0-2, Astra P0-02, P0-03: whole-span inline & stacked payees (joint, initials, single, particles, TO THE ORDER OF, bare amounts)
+      for (const [rows, leakRe, keep] of [
+        [[...W2_BASE, { text: 'Pay to the order of John & Mary Smith $1,250.00', x: 40, y: 240 }], /John|Mary|Smith/, '$1,250.00'],
+        [[...W2_BASE, { text: 'Pay to the order of R J Smith $1,250.00', x: 40, y: 240 }], /Smith/, '$1,250.00'],
+        [[...W2_BASE, { text: 'Pay to the order of Madonna $1,250.00', x: 40, y: 240 }], /Madonna/, '$1,250.00'],
+        [[...W2_BASE, { text: 'TO THE ORDER OF HOPE BANKS $1,250.00', x: 40, y: 240 }], /HOPE|BANKS/, '$1,250.00'],
+        [[...W2_BASE, { text: 'PAY EXACTLY $1,250.00 TO THE ORDER OF HOPE BANKS', x: 40, y: 240 }], /HOPE|BANKS/, '$1,250.00'],
+        [[...W2_BASE, { text: 'Pay to the order of Hope de la Cruz $1,250.00', x: 40, y: 240 }], /Hope|Cruz/, '$1,250.00'],
+        [[...W2_BASE, { text: 'Pay to the order of Hope Banks and Grace Fields $1,250.00', x: 40, y: 240 }], /Hope|Banks|Grace|Fields/, '$1,250.00'],
+        [[...W2_BASE, { text: 'PAY TO THE ORDER OF', x: 40, y: 240 }, { text: 'GRACE YOUNG 1,250.00', x: 40, y: 254 }], /GRACE|YOUNG/, '1,250.00'],
+      ] as const) {
+        const res = await redactPdf(await buildPdf(rows), node.adapters, { verifyOutputPixels: true });
+        expect(res.verdict, JSON.stringify(res.report.assurance)).toBe('verified');
+        const txt = buildAgentExport(res, { includeText: true }).auditedText;
+        expect(txt).not.toMatch(leakRe);
+        expect(txt).toContain(keep);
+      }
+
+      // 3. Opus P0-3: unnumbered NER & labelled street addresses scrubbed without false-blocking IRS headers
+      for (const [line, leakRe] of [
+        ['Residence: Lombard Street', /Lombard/],
+        ['He lives at Rosewood Manor Estates near Austin', /Rosewood/],
+        ['Rosewood Manor, Penthouse B', /Rosewood/],
+        ['Rural Route Two, Smithville', /Rural Route|Smithville/],
+      ] as const) {
+        const res = await redactPdf(await buildPdf([...W2_BASE, { text: line, x: 40, y: 240 }]), node.adapters, { verifyOutputPixels: true });
+        expect(res.verdict, line).toBe('verified');
+        expect(buildAgentExport(res, { includeText: true }).auditedText).not.toMatch(leakRe);
+      }
+
+      // 4. Astra P0-04 (unified USPS suffixes), Astra P1-01 (17 State Street), Opus P1-2 (Box 8 beside Box 3 + Box 9=1)
+      const m1098Base = [
+        { text: 'Form 1098 Mortgage Interest Statement 2025', x: 40, y: 42, size: 12 },
+        { text: "LENDER'S name: First Horizon Mortgage Corp", x: 40, y: 60 },
+        { text: "BORROWER'S TIN: 900-00-1234", x: 40, y: 80 },
+        { text: "BORROWER'S name: JORDAN RIVERA", x: 40, y: 96 },
+        { text: '742 EVERGREEN TERRACE', x: 40, y: 112 },
+        { text: 'AUSTIN, TX 78701', x: 40, y: 128 },
+        { text: '1 Mortgage interest received $18,450.00', x: 40, y: 190 },
+      ];
+      for (const suffix of ['Grove', 'Creek', 'Path', 'Springs', 'Brook']) {
+        const res = await redactPdf(
+          await buildPdf([
+            ...m1098Base,
+            { text: '8 Address or description of property', x: 40, y: 220, size: 8 },
+            { text: 'securing mortgage', x: 40, y: 230, size: 8 },
+            { text: `Lombard ${suffix}, CA 94111`, x: 40, y: 244 },
+          ]),
+          node.adapters,
+          { verifyOutputPixels: true },
+        );
+        expect(res.verdict, suffix).toBe('verified');
+        expect(buildAgentExport(res, { includeText: true }).auditedText).not.toContain('Lombard');
+      }
+      const stateSt = await redactPdf(
+        await buildPdf([
+          ...m1098Base,
+          { text: '8 Address or description of property', x: 40, y: 220, size: 8 },
+          { text: 'securing mortgage', x: 40, y: 230, size: 8 },
+          { text: '17 State Street', x: 40, y: 244 },
+          { text: 'BOSTON, MA 02109', x: 40, y: 258 },
+          { text: '3 Mortgage origination date', x: 40, y: 276, size: 8 },
+          { text: '06/15/2019', x: 40, y: 290 },
+        ]),
+        node.adapters,
+        { verifyOutputPixels: true },
+      );
+      expect(stateSt.verdict, JSON.stringify(stateSt.report.assurance)).toBe('verified');
+      const stateTxt = buildAgentExport(stateSt, { includeText: true }).auditedText;
+      expect(stateTxt).not.toContain('17 State');
+      expect(stateTxt).toContain('06/15/2019');
+
+      const box8BesideBox3 = await redactPdf(
+        await buildPdf([
+          ...m1098Base,
+          { text: '8 Address or description of property securing mortgage', x: 40, y: 220, size: 8 },
+          { text: '3 Mortgage origination date', x: 300, y: 220, size: 8 },
+          { text: '06/15/2019', x: 300, y: 234 },
+          { text: '9 Number of properties securing the mortgage', x: 40, y: 260, size: 8 },
+          { text: '1', x: 40, y: 274 },
+        ]),
+        node.adapters,
+        { verifyOutputPixels: true },
+      );
+      expect(box8BesideBox3.verdict, JSON.stringify(box8BesideBox3.report.assurance)).toBe('verified');
+      expect(buildAgentExport(box8BesideBox3, { includeText: true }).auditedText).toContain('06/15/2019');
+
+      // 5. Astra P0-05 (masked 2nd TIN brokerage), P0-06 (divider blocks See instructions for), P0-08 (( C . R . ))
+      const masked2ndTin = await redactPdf(
+        await buildPdf([
+          { text: 'Brokerage Statement 2025', x: 40, y: 42, size: 12 },
+          { text: "RECIPIENT'S TIN: 900-00-1234", x: 40, y: 60 },
+          { text: "RECIPIENT'S name: JORDAN RIVERA", x: 40, y: 76 },
+          { text: '742 EVERGREEN TERRACE', x: 40, y: 92 },
+          { text: 'AUSTIN, TX 78701', x: 40, y: 108 },
+          { text: 'Form 1099-DIV 2025', x: 40, y: 420 },
+          { text: 'XXX-XX-5678', x: 40, y: 440 },
+          { text: 'Hope Banks', x: 40, y: 456 },
+          { text: '1a Total ordinary dividends $900.00', x: 40, y: 490 },
+        ]),
+        node.adapters,
+        { verifyOutputPixels: true },
+      );
+      expect(masked2ndTin.verdict).toBe('review');
+      expect(() => buildAgentExport(masked2ndTin)).toThrow();
+
+      const divSeeInst = await redactPdf(
+        await buildPdf(
+          [
+            ...W2_BASE,
+            { text: 'See instructions for', x: 40, y: 398 },
+            { text: 'Form 1099-DIV 2025', x: 40, y: 420 },
+            { text: 'SSN: 900-00-5678', x: 40, y: 440 },
+            { text: 'Hope Banks', x: 40, y: 456 },
+            { text: '1a Total ordinary dividends $900.00', x: 40, y: 490 },
+          ],
+          [{ x: 40, y: 792 - 406, w: 530, h: 1 }],
+        ),
+        node.adapters,
+        { verifyOutputPixels: true },
+      );
+      expect(divSeeInst.verdict).toBe('review');
+      expect(() => buildAgentExport(divSeeInst)).toThrow();
+
+      for (const expr of ['( C . R . ) $1,250.00', '$1,250.00 ( C . R . )']) {
+        const cr = await redactPdf(
+          await buildPdf([...W2_BASE, { text: '1 Wages', x: 40, y: 180 }, { text: expr, x: 40, y: 200 }]),
+          node.adapters,
+          { verifyOutputPixels: true },
+        );
+        expect(cr.verdict, expr).toBe('review');
+        expect(cr.report.assurance.reasons.some((r) => r.code === 'UNRESOLVED_AMOUNT_SIGN')).toBe(true);
+      }
+
+      // 6. Astra P0-07: raised minus attaches to horizontally-adjacent $1,250.00 (NEVER preceding $800.00 row!)
+      const raisedWithPrev = await redactPdf(
+        await buildPdf([
+          { text: 'Form 8949 Sales and Other Dispositions of Capital Assets 2025', x: 40, y: 42, size: 11 },
+          { text: 'Taxpayer name: ALEXANDER J VANCE', x: 40, y: 74 },
+          { text: 'SSN: 900-00-1234', x: 340, y: 74 },
+          { text: '742 EVERGREEN TERRACE', x: 40, y: 96 },
+          { text: 'SAN FRANCISCO, CA 94105', x: 40, y: 112 },
+          { text: 'Cost or other basis', x: 298, y: 170, size: 9 },
+          { text: 'Gain or loss', x: 420, y: 170, size: 9 },
+          { text: '$800.00', x: 360, y: 182 },
+          { text: '-', x: 414, y: 186.5 },
+          { text: '$1,250.00', x: 420, y: 192 },
+        ]),
+        node.adapters,
+        { verifyOutputPixels: true },
+      );
+      expect(raisedWithPrev.verdict, JSON.stringify(raisedWithPrev.report.assurance)).toBe('verified');
+      const raisedTxt = buildAgentExport(raisedWithPrev, { includeText: true }).auditedText;
+      expect(raisedTxt).not.toContain('$800.00 -');
+      expect(raisedTxt).toContain('- $1,250.00');
+
+      // 7. Astra P1-03 & P1-04 & Opus P2-2: single-file --preview-out nesting refused + --accept-review exit code consistency
+      const dir = mkdtempSync(join(tmpdir(), 'tach-v050-r3cli-'));
+      dirs.push(dir);
+      const fidPdf = join(dir, 'fidelity.pdf');
+      writeFileSync(fidPdf, await buildPdf([...W2_BASE, { text: '1 Wages', x: 40, y: 180 }, { text: '(-) $1,250.00', x: 40, y: 200 }]));
+      const outP = join(dir, 'clean.pdf');
+      const layP = join(dir, 'layout.json');
+      const txtP = join(dir, 'clean.txt');
+      await expect(runCli([fidPdf, '--out', outP, '--preview-out', join(outP, 'local.pdf')], { writeOut: () => {}, writeErr: () => {} })).rejects.toThrow(/--out/i);
+      await expect(runCli([fidPdf, '--out', outP, '--layout-json', layP, '--preview-out', join(layP, 'local.pdf')], { writeOut: () => {}, writeErr: () => {} })).rejects.toThrow(/--layout-json/i);
+      await expect(runCli([fidPdf, '--out', outP, '--text-out', txtP, '--preview-out', join(txtP, 'local.pdf')], { writeOut: () => {}, writeErr: () => {} })).rejects.toThrow(/--text-out/i);
+      await expect(redactPdfFile(fidPdf, outP, { ocrEngine: 'paddle', variant: 'tiny', previewOutPath: join(outP, 'local.pdf') })).rejects.toThrow(/colliding paths/i);
+
+      // Consistent exit 0 with --accept-review on fidelity-only review across plain, --text-out, --layout-json, and --text-stdout
+      for (const extraArgs of [
+        ['--preview-out', join(dir, 'p1.pdf')],
+        ['--preview-out', join(dir, 'p2.pdf'), '--text-out', join(dir, 't2.txt')],
+        ['--preview-out', join(dir, 'p3.pdf'), '--layout-json', join(dir, 'l3.json')],
+        ['--preview-out', join(dir, 'p4.pdf'), '--text-stdout'],
+      ]) {
+        const code = await runCli([fidPdf, '--out', join(dir, 'never-out.pdf'), ...extraArgs, '--accept-review'], { writeOut: () => {}, writeErr: () => {} });
+        expect(code, extraArgs.join(' ')).toBe(0);
+      }
+      // Privacy-uncertain --no-pixel-verify ALWAYS exits 3 even with --accept-review (Astra P2-01)
+      const skipCode = await runCli([fidPdf, '--out', join(dir, 'never-skip.pdf'), '--no-pixel-verify', '--accept-review'], { writeOut: () => {}, writeErr: () => {} });
+      expect(skipCode).toBe(3);
+    } finally {
+      await node.dispose();
+    }
+  }, 240_000);
 });

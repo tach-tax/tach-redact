@@ -5,7 +5,7 @@ import { scanOutputPageIndependently } from './witnessChecks.ts';
 /**
  * Independent post-burn output document witness.
  * STRICT DATA & MODULE BOUNDARY:
- *  - Receives ONLY final output PDF bytes, `redactEin`, and `pdfAdapter`.
+ *  - Receives ONLY final output PDF bytes and `pdfAdapter`.
  *  - NEVER receives detector spans, redacted values, input protected tokens, or burner expectations.
  *  - NEVER imports `tokenClass.ts` or `disclosurePolicy.ts` (independent output scanner only!).
  */

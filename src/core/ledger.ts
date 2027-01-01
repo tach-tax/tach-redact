@@ -1,8 +1,8 @@
 import {
-  FUZZY_STREET_WORDS, NAME_GENERATIONAL_SUFFIXES, isTaxFormBoilerplate, normalizeTextDashesAndMasks,
+  EMPLOYER_STATE_ID_LINE_RE, FUZZY_STREET_WORDS, NAME_GENERATIONAL_SUFFIXES, isTaxFormBoilerplate, normalizeTextDashesAndMasks,
 } from './captions.ts';
 import { cloneAndFreezeAmountRead, extractPageAmountReads, reconcileDisplayedAmounts, type AmountRead, type OutputPageTransform } from './displayedAmount.ts';
-import { bboxFromToken, bboxIntersects, bboxOverlapArea } from './geometry.ts';
+import { bboxFromToken, bboxIntersects, bboxOverlapArea, columnCaptionAbove, groupTokensIntoLines } from './geometry.ts';
 import type { OutputDocumentInspection } from './outputAudit.ts';
 import { classifyPageTokens } from './tokenClass.ts';
 import type {
@@ -274,7 +274,8 @@ export function findFuzzyPixelLeaks(
   const issues: string[] = [];
   let counter = 0;
   for (const [pageIndex, tokens] of outputTokensByPage) {
-    const seen = new Set<string>();
+    const seen = new Set<string>(), pLines = groupTokensIntoLines(tokens);
+    const isStateId = (t: PageToken): boolean => { const li = pLines.findIndex((l) => l.tokens.some((lt) => lt.tokenIndex === t.tokenIndex)); return li >= 0 && (EMPLOYER_STATE_ID_LINE_RE.test(pLines[li]!.text) || EMPLOYER_STATE_ID_LINE_RE.test(columnCaptionAbove(pLines, li, t))); };
     for (const tok of tokens) {
       const rawCand = normalizeTextDashesAndMasks(tok.str.trim())
         .replace(/^[,;:()[\]"'‘’“”.]+|[,;:()[\]"'‘’“”.]+$/g, '')
@@ -287,6 +288,7 @@ export function findFuzzyPixelLeaks(
       const boilerplate = isTaxFormBoilerplate(cand);
       let matched = false;
       for (const { category, raw: rv, parts, nameParts } of entries) {
+        if (category === 'EIN' && !/^\d{2}-\d{7}$/.test(cand) && isStateId(tok)) continue;
         // REDACT-S1: No word list may EVER exempt a capitalized burned-name part (kills "Dear May", "Dear Page", "Dear Bo", "Attn: Garcia", "Dear Ms. Kim", "Attn: Connor"!).
         if (nameParts.length > 0 && (startsCap || (cand.length >= 3 && !boilerplate)) && (nameParts.includes(cand) || candSubParts.some((sp) => nameParts.includes(sp) && (startsCap || (sp.length >= 3 && !isTaxFormBoilerplate(sp)))))) {
           matched = true;

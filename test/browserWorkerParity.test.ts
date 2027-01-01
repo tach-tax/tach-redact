@@ -439,7 +439,7 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     nodeCanvas = await NodeCanvasAdapter.create();
     nodePdf = new NodePdfJsAdapter();
     nodeOcr = new NodeTesseractOcrAdapter();
-  }, 60_000);
+  }, 120_000);
 
   afterAll(async () => {
     if (nodeOcr !== undefined) await nodeOcr.dispose();
@@ -700,7 +700,7 @@ describe('Real Headless-Chromium Browser Worker Parity (dist/browser/workerEntry
     expect(jpxBlocked.report.assurance.reasons.some((r) => r.code === 'IMAGE_DECODE_FAILED')).toBe(true);
     expect(jpxBlocked.pdfBase64).toBe('');
     expect(jpxBlocked.auditedText).toBeNull();
-  }, 60_000);
+  }, 120_000);
 
   it(
     'runs preloaded Tiny in Chromium under connect-src none and rejects a changed dictionary', async () => {

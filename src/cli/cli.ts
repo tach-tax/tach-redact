@@ -396,29 +396,27 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     const onlyJob = jobs[0]!;
     const absPreview = resolve(parsed.previewOut);
     const absOutRoot = resolve(parsed.out);
-    const inputIsDir = statSync(parsed.input).isDirectory();
+    const absInputRoot = resolve(parsed.input);
+    const nestsWith = (a: string, b: string): boolean => isSameRealPathOrInode(a, b) || isPathInsideOrSameDir(a, b) || isPathInsideOrSameDir(b, a);
     validateOutputDestination(absPreview, onlyJob.inputPath, parsed.force, 'preview PDF');
-    if (inputIsDir && isPathInsideOrSameDir(resolve(parsed.input), absPreview)) {
-      throw new OutputPathError('Refusing to write preview inside input directory: --preview-out must be outside input directory.');
+    if (nestsWith(absInputRoot, absPreview)) {
+      throw new OutputPathError('Refusing to write preview inside input directory: --preview-out must be distinct from and outside input.');
     }
-    if (isSameRealPathOrInode(absPreview, absOutRoot) || (inputIsDir && isPathInsideOrSameDir(absOutRoot, absPreview))) {
+    if (nestsWith(absOutRoot, absPreview) || nestsWith(onlyJob.outputPath, absPreview)) {
       throw new OutputPathError('Refusing to write colliding paths: --preview-out must be distinct from and outside --out.');
     }
-    if (parsed.layoutJson !== undefined && (isSameRealPathOrInode(absPreview, resolve(parsed.layoutJson)) || (inputIsDir && isPathInsideOrSameDir(resolve(parsed.layoutJson), absPreview)))) {
+    if (parsed.layoutJson !== undefined && nestsWith(resolve(parsed.layoutJson), absPreview)) {
       throw new OutputPathError('Refusing to write colliding paths: --preview-out must be distinct from and outside --layout-json.');
     }
-    if (isSameRealPathOrInode(absPreview, onlyJob.outputPath)) {
-      throw new OutputPathError('Refusing to write colliding paths: --preview-out must differ from output PDF path.');
+    if (onlyJob.textOutPath !== undefined && nestsWith(onlyJob.textOutPath, absPreview)) {
+      throw new OutputPathError('Refusing to write colliding paths: --preview-out must be distinct from and outside --text-out.');
     }
-    if (onlyJob.textOutPath !== undefined && isSameRealPathOrInode(absPreview, onlyJob.textOutPath)) {
-      throw new OutputPathError('Refusing to write colliding paths: --preview-out must differ from text output path.');
-    }
-    if (parsed.textOut !== undefined && inputIsDir && isPathInsideOrSameDir(resolve(parsed.textOut), absPreview)) {
-      throw new OutputPathError('Refusing to write colliding paths: --preview-out must be outside --text-out.');
+    if (parsed.textOut !== undefined && nestsWith(resolve(parsed.textOut), absPreview)) {
+      throw new OutputPathError('Refusing to write colliding paths: --preview-out must be distinct from and outside --text-out.');
     }
     const onlyLayout = layouts.get(onlyJob);
-    if (onlyLayout !== undefined && isSameRealPathOrInode(absPreview, onlyLayout)) {
-      throw new OutputPathError('Refusing to write colliding paths: --preview-out must differ from --layout-json path.');
+    if (onlyLayout !== undefined && nestsWith(onlyLayout, absPreview)) {
+      throw new OutputPathError('Refusing to write colliding paths: --preview-out must be distinct from and outside --layout-json.');
     }
   }
   const layoutOptions = parsed.layoutProvider ? { layoutProvider: new StdioLayoutProvider(parsed.layoutProvider) } : {};
@@ -492,7 +490,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
               io.writeOut(layout.pages.map((page) => page.lines.map((line) => line.text).join('\n')).join('\n\n'));
             }
           } else {
-            withheld = true;
+            if (result.verdict === 'blocked' || assurance.privacyUncertain || !parsed.acceptReview) {
+              withheld = true;
+            }
             io.writeErr(
               `Audited output withheld for ${job.fileId}.` +
                 (layoutPath && existsSync(layoutPath) ? ' Existing layout was not updated.' : ''),

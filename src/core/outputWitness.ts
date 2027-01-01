@@ -1,11 +1,12 @@
 import {
+  TRAILING_LEGAL_ENTITY_TOKEN_RE,
   hasLegalEntitySuffixSimple,
   isRedactedMarker,
 } from './captions.ts';
 import { bboxFromToken, groupTokensIntoLines, splitLineIntoSegments, maskCoverage, type RasterBBox } from './geometry.ts';
 import type { LumaImage } from './types.ts';
 import { pixelImage, validOrientation, type OcrEngine, type OcrResult } from './ocrEngine.ts';
-import { isDollarGlyphInPixels, ocrWordToToken } from './ocrText.ts';
+import { hasNoInkOutsideVerifiedBars, isDollarGlyphInPixels, isEmptyOrHalftoneGridArtifactInPixels, ocrWordToToken } from './ocrText.ts';
 import { asOcrEngine } from './tesseractEngine.ts';
 import { intersectRanges, selection, type TextRange } from './textGeometry.ts';
 import type { UnigramTokenizer } from './tokenizer.ts';
@@ -106,7 +107,7 @@ async function runIndependentOutputNer(
   for (const line of lines) {
     for (const seg of splitLineIntoSegments(line)) {
       const nonDollar = seg.filter(
-        (t) => !issuerTokens.has(t.tokenIndex) && !/^\(?[-+]?\$\d/.test(t.str) && !isRedactedMarker(t.str),
+        (t) => !issuerTokens.has(t.tokenIndex) && !/^\(?[-−+]?(?:US)?\$\d/i.test(t.str) && !isRedactedMarker(t.str),
       );
       if (nonDollar.length === 0) continue;
       let built = '';
@@ -135,12 +136,17 @@ async function runIndependentOutputNer(
     cat: 'NAME' | 'STREET_ADDRESS',
     hitRanges: readonly TextRange[],
     confidence: number,
+    chunk?: { readonly text: string; readonly ranges: readonly TextRange[] },
   ): void => {
     if (hitRanges.length === 0) return;
     const loc = selection(page, hitRanges);
     const val = loc.value.trim();
     const normVal = val.toLowerCase().replace(/\s+/g, ' ');
     if (EXACT_IRS_CAPTION_PHRASES.has(normVal)) return;
+    const lastHitIdx = hitRanges[hitRanges.length - 1]!.tokenIndex;
+    const nextPos = chunk !== undefined ? chunk.ranges.findIndex((r) => r.tokenIndex === lastHitIdx) : -1;
+    const nextChunkTok = nextPos >= 0 && nextPos + 1 < chunk!.ranges.length ? chunk!.text.slice(chunk!.ranges[nextPos + 1]!.start, chunk!.ranges[nextPos + 1]!.end).trim().replace(/^,+|,+$/g, '') : '';
+    const followedByLegalEntitySuffix = cat === 'NAME' && nextChunkTok.length > 0 && TRAILING_LEGAL_ENTITY_TOKEN_RE.test(nextChunkTok);
     const alphaCount = (val.match(/\p{L}/gu) ?? []).length;
     const digitCount = (val.match(/\d/g) ?? []).length;
     const words = val.split(/\s+/).filter((w) => /\p{L}/u.test(w));
@@ -151,7 +157,7 @@ async function runIndependentOutputNer(
     // tax-relevant City/State tokens ("SAN FRANCISCO", Box 15 "CA") are not misread as street addresses.
     const hasStreetDesignator = /\b(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|way|place|pl|parkway|pkwy|circle|cir|terrace|ter|trail|trl|highway|hwy|broadway|turnpike|pike|plaza|alley|p\.?\s*o\.?\s*box)\b/i.test(val);
     const fullTokVal = hitRanges.map((r) => page.tokens.find((t) => t.tokenIndex === r.tokenIndex)?.str ?? '').join(' ');
-    const isNumberedBoxCaption = !hasStreetDesignator && (/^\d{1,2}[a-g]?\.?\s+(?:wages|tips|federal|social|medicare|state|local|interest|dividends|ordinary|qualified|nonemployee|mortgage|other|total|foreign)\b/i.test(val) || /^\d{1,2}[a-g]?\.?\s+(?:wages|tips|federal|social|medicare|state|local|interest|dividends|ordinary|qualified|nonemployee|mortgage|other|total|foreign)\b/i.test(fullTokVal));
+    const isNumberedBoxCaption = !hasStreetDesignator && (/^\d{1,2}[a-g]?\.?\s+(?:wages|tips|federal|social|medicare|state|local|interest|dividends|ordinary|qualified|nonemployee|mortgage|other|total|foreign|rollover|qcd|hfd|pso)\b/i.test(val) || /^\d{1,2}[a-g]?\.?\s+(?:wages|tips|federal|social|medicare|state|local|interest|dividends|ordinary|qualified|nonemployee|mortgage|other|total|foreign|rollover|qcd|hfd|pso)\b/i.test(fullTokVal));
     const isStreetLevel =
       !isNumberedBoxCaption &&
       ((/\d/.test(val) && /\p{L}{2}/u.test(val) && !/^(?:[A-Za-z][A-Za-z.\s-]{1,28},?\s+)?[A-Z]{2}\s+\d{5}(?:-\d{4})?$/.test(val)) ||
@@ -164,8 +170,10 @@ async function runIndependentOutputNer(
       (cat === 'STREET_ADDRESS'
         ? isStreetLevel
         : digitCount === 0 &&
+          !followedByLegalEntitySuffix &&
           !hasLegalEntitySuffixSimple(val) &&
-          (words.length >= 2 || (words.length === 1 && confidence >= 0.7)));
+          /\p{Lu}/u.test(val) &&
+          (words.length >= 2 || (words.length === 1 && confidence >= 0.7 && /^\p{Lu}/u.test(val))));
 
     if (!valid) return;
     const key = `${cat}:${Math.round(loc.bbox.x / 4)}:${Math.round(loc.bbox.y / 4)}`;
@@ -205,13 +213,8 @@ async function runIndependentOutputNer(
 
       const emit = (): void => {
         // Use peak subtoken confidence (not diluted subtoken average — kills F1 subtoken averaging bug!).
-        if (activeCat !== null && activeEnd > activeStart && maxSubProb >= 0.6) {
-          emitSpan(activeCat, intersectRanges(chunk.ranges, activeStart, activeEnd), maxSubProb);
-        }
-        activeCat = null;
-        activeStart = -1;
-        activeEnd = -1;
-        maxSubProb = 0;
+        if (activeCat !== null && activeEnd > activeStart && maxSubProb >= 0.6) emitSpan(activeCat, intersectRanges(chunk.ranges, activeStart, activeEnd), maxSubProb, chunk);
+        activeCat = null; activeStart = -1; activeEnd = -1; maxSubProb = 0;
       };
 
       for (let t = 0; t < res.seqLen; t += 1) {
@@ -278,9 +281,9 @@ async function runIndependentOutputNer(
     let runProbSum = 0;
     const flushWordRun = (): void => {
       if (runRanges.length >= 2) {
-        emitSpan('NAME', intersectRanges(chunk.ranges, runRanges[0]!.start, runRanges[runRanges.length - 1]!.end), runProbSum / runRanges.length);
+        emitSpan('NAME', intersectRanges(chunk.ranges, runRanges[0]!.start, runRanges[runRanges.length - 1]!.end), runProbSum / runRanges.length, chunk);
       } else if (runRanges.length === 1 && runProbSum >= 0.7) {
-        emitSpan('NAME', intersectRanges(chunk.ranges, runRanges[0]!.start, runRanges[0]!.end), runProbSum);
+        emitSpan('NAME', intersectRanges(chunk.ranges, runRanges[0]!.start, runRanges[0]!.end), runProbSum, chunk);
       }
       runRanges = [];
       runProbSum = 0;
@@ -376,10 +379,14 @@ export async function auditOutputPixels(
     let verifyLuma: LumaImage | undefined;
     for (const w of recognized.runs) {
       const angleDeg = w.angleDeg ?? -validOrientation(recognized.orientation);
-      const runText = /^(?:[0-9S$]|6[49]|5[49]|8[49])$/.test(w.text.trim()) && (w.x1 - w.x0) <= (w.y1 - w.y0) * 1.18 && ((verifyLuma ??= verifySurface.readLuma?.()) !== undefined && isDollarGlyphInPixels(verifyLuma, w.x0, w.y0, w.x1, w.y1)) ? '$' : w.text;
+      const wTrim = w.text.trim();
+      const isTinyNoise = wTrim.length >= 1 && wTrim.length <= 3 && !/^[A-Za-z]{2,}$/.test(wTrim);
+      if (isTinyNoise && (verifyLuma ??= verifySurface.readLuma?.()) !== undefined && isEmptyOrHalftoneGridArtifactInPixels(verifyLuma, w.x0, w.y0, w.x1, w.y1)) continue;
+      const isDollarCand = wTrim.length >= 1 && wTrim.length <= 3 && !/^[A-Za-z]{2,3}$/.test(wTrim) && !/^\d{3}$/.test(wTrim);
+      const runText = isDollarCand && (w.x1 - w.x0) <= (w.y1 - w.y0) * 1.45 && ((verifyLuma ??= verifySurface.readLuma?.()) !== undefined && isDollarGlyphInPixels(verifyLuma, w.x0, w.y0, w.x1, w.y1)) ? '$' : w.text;
       const token = ocrWordToToken({ ...w, text: runText, angleDeg }, bp.pageIndex, tokens.length, scaleToPtX, scaleToPtY);
       if (!token) continue;
-      if (pageBars && !/[0-9:@/-]/.test(token.str) && maskCoverage(token, pageBars) >= 1 - 1e-9) continue;
+      if (pageBars && !/[0-9:@/-]/.test(token.str) && (maskCoverage(token, pageBars) >= 1 - 1e-9 || (maskCoverage(token, pageBars) >= 0.5 && (verifyLuma ??= verifySurface.readLuma?.()) !== undefined && hasNoInkOutsideVerifiedBars(verifyLuma, w.x0, w.y0, w.x1, w.y1, pageBars, verifyWidth / bp.pageWidth, verifyHeight / bp.pageHeight)))) continue;
       tokens.push(token);
     }
     } finally {

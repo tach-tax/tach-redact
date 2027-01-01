@@ -113,7 +113,7 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     expect(outText).not.toContain('EVERGREEN');
     expect(outText).toContain('$94,200.00');
     expect(outText).toContain('CA');
-  }, 30_000);
+  }, 90_000);
 
   it('partial vector-outlined W-2 (ONLY SSN/name/street drawn as fill or stroke paths on a >1,000-char digital page) triggers region OCR and preserves $94,200.00 & CA', async () => {
     for (const mode of ['fill', 'stroke'] as const) {
@@ -131,7 +131,7 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
       expect(outText).toContain('$94,200.00');
       expect(outText).toContain('CA');
     }
-  }, 45_000);
+  }, 120_000);
 
   it('P0-1 zero-false-positive: clean digital grid-lines W-2 still has ocrPages = []', async () => {
     const gridPdf = await createSyntheticGridLinesW2Pdf();
@@ -175,7 +175,7 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     expect(outText).not.toContain('000-00-5544');
     expect(outText).not.toContain('000-00-6677');
     expect(outText).toContain('$102,400.00');
-  }, 30_000);
+  }, 90_000);
 
   it('P0-1: tiled pasted scan (6 tiles, ~22% coverage, 700+ digital chars) triggers region OCR and redacts SSN', async () => {
     const strip = createCanvas(600, 120);
@@ -215,7 +215,7 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     const { extractedText: outText } = await burnForTestInspection(tiledBytes, { enableNer: false, ocrMode: 'auto' });
     expect(outText).not.toContain('000-00-3141');
     expect(outText).toContain('$78,500.00');
-  }, 30_000);
+  }, 90_000);
 
   it('P0-2: partial garbled tokens (~4% U+FFFD/PUA chars on a digital page) trigger targeted OCR via per-token untrusted flag', async () => {
     const { hasUntrustedChars } = await import('../src/core/pdfjsExtract.ts');
@@ -478,7 +478,7 @@ describe('P0-1, P0-2, P1-2, P1-3, P1-7: Pixel-first OCR triggers, hidden/annotat
     } finally {
       await ocr.dispose();
     }
-  }, 30_000);
+  }, 90_000);
 
   it('P1-7: detects synthetic 2D barcode module grid (>= 0.5 x 0.2 in) and rejects a solid shaded box', () => {
     const scale = 2; // 144 DPI

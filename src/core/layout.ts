@@ -1,7 +1,9 @@
+import { hasVerticalRuleBetween } from './amountOwnership.ts';
+import { extractSurvivingAmountReads } from './displayedAmount.ts';
 import type { SurvivingPage, SurvivingToken } from './document.ts';
 import { AuditedDocument } from './finalize.ts';
 import { asRasterBBox, bboxUnion, rotateBBoxToUpright } from './geometry.ts';
-import type { BBox } from './types.ts';
+import type { BBox, RuleSegment } from './types.ts';
 
 export interface AuditedPageView {
   readonly pageIndex: number;
@@ -108,7 +110,20 @@ function line(tokens: readonly SurvivingToken[], bounds = bboxUnion(tokens.map(t
   return { bounds, tokenIds: tokens.map(t => t.id), text: tokens.map(t => t.text).join(' ') };
 }
 
-function rowsOf(tokens: readonly SurvivingToken[]): SurvivingToken[][] {
+function hasHorizontalRuleBetween(a: BBox, b: BBox, rules?: readonly RuleSegment[]): boolean {
+  if (!rules || rules.length === 0) return false;
+  const ya = a.y + a.h * 0.5;
+  const yb = b.y + b.h * 0.5;
+  const y0 = Math.min(ya, yb);
+  const y1 = Math.max(ya, yb);
+  if (y1 - y0 < 0.5) return false;
+  const xMin = Math.min(a.x, b.x);
+  const xMax = Math.max(a.x + a.w, b.x + b.w);
+  return rules.some((r) => r.orientation === 'h' && r.pos > y0 && r.pos < y1 && r.end >= xMin + 1 && r.start <= xMax - 1);
+}
+
+function rowsOf(page: SurvivingPage): SurvivingToken[][] {
+  const { tokens, ruleSegments } = page;
   const mid = (t: SurvivingToken) => t.rect.y + t.rect.h / 2;
   const isDetachedSign = (t: SurvivingToken) => /^[-−–—()\[\]]$/.test(t.text.trim());
   const nonSigns = tokens.filter((t) => !isDetachedSign(t)).sort((a, b) => mid(a) - mid(b) || a.id - b.id);
@@ -120,15 +135,41 @@ function rowsOf(tokens: readonly SurvivingToken[]): SurvivingToken[][] {
     if (row && anchor && mid(t) - mid(anchor) <= Math.max(t.rect.h, anchor.rect.h) * 0.5) row.push(t);
     else rows.push([t]);
   }
+  // Canonical monetary ownership from extractSurvivingAmountReads: preserve resolved sign-to-amount binding!
+  const rowByTokenId = new Map<number, SurvivingToken[]>();
+  for (const row of rows) for (const t of row) rowByTokenId.set(t.id, row);
+  const ownerRowBySignId = new Map<number, SurvivingToken[]>();
+  for (const entry of extractSurvivingAmountReads(tokens, page.pageIndex, page.width, page.height, page.ocrUsed, ruleSegments)) {
+    const core = entry.tokens.find((t) => !isDetachedSign(t) && /\d/.test(t.text));
+    const coreRow = core !== undefined ? rowByTokenId.get(core.id) : undefined;
+    if (coreRow === undefined) continue;
+    for (const et of entry.tokens) {
+      if (isDetachedSign(et)) ownerRowBySignId.set(et.id, coreRow);
+    }
+  }
   for (const s of signs) {
+    const ownedRow = ownerRowBySignId.get(s.id);
+    if (ownedRow !== undefined) {
+      ownedRow.push(s);
+      continue;
+    }
+    const sTrim = s.text.trim();
+    const isOpenSign = /^[-−–—(\[]$/.test(sTrim);
     let bestRow: SurvivingToken[] | undefined;
-    let bestDy = Infinity;
+    let bestScore = Infinity;
     for (const row of rows) {
       for (const r of row) {
+        if (hasVerticalRuleBetween(s.rect, r.rect, ruleSegments) || hasHorizontalRuleBetween(s.rect, r.rect, ruleSegments)) continue;
         const maxH = Math.max(s.rect.h, r.rect.h);
         const dy = Math.abs(mid(s) - mid(r));
-        const dx = Math.max(s.rect.x - (r.rect.x + r.rect.w), r.rect.x - (s.rect.x + s.rect.w));
-        if (dy <= maxH * 0.65 && dx <= Math.max(maxH * 3.0, 28) && dy < bestDy) { bestDy = dy; bestRow = row; }
+        const gapRight = r.rect.x - (s.rect.x + s.rect.w);
+        const gapLeft = s.rect.x - (r.rect.x + r.rect.w);
+        const dx = Math.max(gapLeft, gapRight);
+        if (dy > maxH * 0.65 || dx > Math.max(maxH * 3.0, 28)) continue;
+        const isNum = /[\d$]/.test(r.text);
+        const preferredSide = isOpenSign ? gapRight >= -2 && isNum : gapLeft >= -2 && isNum;
+        const score = (preferredSide ? 0 : 100) + Math.max(0, dx) * 2.5 + dy;
+        if (score < bestScore) { bestScore = score; bestRow = row; }
       }
     }
     if (bestRow) bestRow.push(s);
@@ -164,13 +205,13 @@ export function toUprightSurvivingPage(page: SurvivingPage): SurvivingPage {
 export function formatAuditedText(doc: AuditedDocument): string {
   return AuditedDocument.pagesOf(doc).map(rawPage => {
     const page = toUprightSurvivingPage(rawPage);
-    const lines = rowsOf(page.tokens).map(row => line(row).text);
+    const lines = rowsOf(page).map(row => line(row).text);
     return [`Page ${page.pageIndex + 1}`, ...lines].join('\n');
   }).join('\n\n');
 }
 
-// Split at gutters, then cluster aligned column starts across adjacent rows.
-function clusterTables(rows: SurvivingToken[][]): AuditedTable[] {
+// Split at gutters or drawn vertical rules, then cluster aligned column starts across adjacent rows.
+function clusterTables(rows: SurvivingToken[][], ruleSegments?: readonly RuleSegment[]): AuditedTable[] {
   const tables: AuditedTable[] = [];
   let group: AuditedLine[][] = [];
   const flush = () => {
@@ -193,8 +234,9 @@ function clusterTables(rows: SurvivingToken[][]): AuditedTable[] {
     const parts: SurvivingToken[][] = [];
     for (const t of row) {
       const part = parts.at(-1);
-      const prev = part?.at(-1)?.rect;
-      if (part && prev && t.rect.x - prev.x - prev.w < Math.max(prev.h, t.rect.h) * 1.5) part.push(t);
+      const prevTok = part?.at(-1);
+      const prev = prevTok?.rect;
+      if (part && prev && t.rect.x - prev.x - prev.w < Math.max(prev.h, t.rect.h) * 1.5 && !hasVerticalRuleBetween(prev, t.rect, ruleSegments)) part.push(t);
       else parts.push([t]);
     }
     const last = group.at(-1)?.[0]?.bounds;
@@ -233,10 +275,10 @@ export async function buildAuditedLayout(doc: AuditedDocument, options: LayoutOp
   const pages: AuditedLayoutPage[] = [];
   for (const rawPage of AuditedDocument.pagesOf(doc)) {
     const page = toUprightSurvivingPage(rawPage);
-    const rows = rowsOf(page.tokens);
+    const rows = rowsOf(page);
     const tables = options.layoutProvider
       ? await locateTables(page, rows.flat(), options.layoutProvider)
-      : clusterTables(rows);
+      : clusterTables(rows, page.ruleSegments);
     pages.push({ ...page, lines: rows.map(row => line(row)), tables });
   }
   return { pages };

@@ -33,6 +33,7 @@ export const FORM_SIGNATURES: readonly FormSignature[] = [
   { label: '1095-A', re: /\b1095-?a\b|health\s+insurance\s+marketplace\s+statement/i, explicitCodeRe: /\b1095-?a\b/i },
   { label: 'K-1', re: /\bschedule\s+k-?1\b/i, explicitCodeRe: /\bschedule\s+k-?1\b/i },
   { label: 'RSU supplement', re: /\b(?:rsu|restricted stock unit)\s+(?:tax\s+)?(?:supplement|statement)\b/i, explicitCodeRe: /\brsu\b/i },
+  { label: '8949', re: /\bform\s+8949\b|sales\s+and\s+other\s+dispositions\s+of\s+capital\s+assets/i, explicitCodeRe: /\bform\s+8949\b/i },
   { label: '1040', re: /\bform\s+1040\b|u\.?s\.?\s+individual\s+income\s+tax\s+return/i, explicitCodeRe: /\bform\s+1040\b/i },
   { label: 'BROKERAGE_STATEMENT', re: /\b(?:consolidated|composite)\s+(?:tax\s+)?statement\b|\bbrokerage\s+statement\b/i, explicitCodeRe: /\bbrokerage\s+statement\b/i },
 ];
@@ -46,9 +47,11 @@ const REF_FORM_TARGET =
 export const FORM_REFERENCE_CLAUSE_RE = new RegExp(
   `(?:\\(\\s*)?\\b(?:` +
   `attach(?:\\s+[a-z0-9'’-]+){0,6}\\s+to\\s+(?:your\\s+)?(?:(?:federal|state|local|income)\\s+)*(?:tax\\s+return|return|${REF_FORM_TARGET})` +
-  `|attach\\s+(?:copy\\s+[a-z0-9](?:\\s+of\\s+${REF_FORM_TARGET})?|${REF_FORM_TARGET})` +
+  `|attach\\s+(?:copy\\s+[a-z0-9](?:\\s+of\\s+${REF_FORM_TARGET})?|forms?\\s+(?:w-?2[cg]?|1099-[a-z]{1,4})(?:\\s+and\\s+(?:w-?2[cg]?|1099-[a-z]{1,4}))?|${REF_FORM_TARGET})` +
+  `|\\bw-?2\\s+here\\.?|\\b1099-r\\s+if\\s+tax\\b|\\bw-?2,\\s*see\\b` +
   `|retain\\s+copy\\s+[a-z0-9](?:\\s+of\\s+${REF_FORM_TARGET})?` +
-  `|form\\(s\\)\\s*w-?2` +
+  `|form\\(s\\)\\s*(?:w-?2[cg]?|1099-[a-z]{1,4})(?:,?\\s*(?:and|or)?\\s*form\\(s\\)\\s*1099-[a-z]{1,4})*` +
+  `|(?:received\\s+any|same\\s+information\\s+as|not\\s+reported(?:\\s+to\\s+you)?\\s+on|reported(?:\\s+to\\s+you)?\\s+on)\\s+${REF_FORM_TARGET}` +
   `|total\\s+amount\\s+from\\s+${REF_FORM_TARGET}` +
   `|(?:see\\s+(?:the\\s+)?)?instructions\\s+for\\s+${REF_FORM_TARGET}` +
   `|see\\s+(?:your\\s+)?${REF_FORM_TARGET}(?:\\s+for\\s+[^.;|]+)?` +
@@ -59,7 +62,7 @@ export const FORM_REFERENCE_CLAUSE_RE = new RegExp(
   `|(?:for\\s+use|send)\\s+with\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
   `|use(?:\\s+[a-z0-9,'’"-]+){0,6}\\s+(?:on|with)\\s+(?:your\\s+)?${REF_FORM_TARGET}` +
   `|(?:you\\s+must\\s+|must\\s+|please\\s+)?file(?:\\s+(?:this|your|a)\\s+(?:copy|return|form))?(?:\\s+with(?:\\s+your)?)?\\s+${REF_FORM_TARGET}` +
-  `|use\\s+${REF_FORM_TARGET}` +
+  `|(?:use|complete(?:\\s+a)?(?:\\s+separate)?)\\s+${REF_FORM_TARGET}` +
   `|${REF_FORM_TARGET}\\s*,?\\s*(?:line|box)\\s+[0-9a-z-]+` +
   `|\\(\\s*${REF_FORM_CODE}\\s*\\)\\s*,?\\s*schedule\\s+[a-z0-9-]+` +
   `|(?:line|box)\\s+[0-9a-z-]+\\s+of\\s+${REF_FORM_TARGET}` +
@@ -120,7 +123,7 @@ export function isAffirmativeFormBodySegment(segmentText: string): boolean {
  * `See instructions for` / `Form 1040`), preserving real form headers in other columns
  * on the same visual row (fixes Opus P0-2, Astra P0-14, Astra P1-11).
  */
-export function buildReferenceFilteredLines(lines: readonly TextLine[]): readonly TextLine[] {
+export function buildReferenceFilteredLines(lines: readonly TextLine[], ruleSegments?: readonly RuleSegment[], pageWidth = 612): readonly TextLine[] {
   const lineSegsList = lines.map((l) => splitLineIntoSegments(l));
   const out: TextLine[] = [];
 
@@ -155,10 +158,11 @@ export function buildReferenceFilteredLines(lines: readonly TextLine[]): readonl
         activeSeg = filteredSeg;
       }
       const activeText = activeSeg.map((t) => t.str).join(' ');
-      // Check wrapped cross-line reference lead-in directly above this segment
-      const wrapMatch =
-        prevLine !== undefined &&
-        line.y - (prevLine.y + prevLine.h) <= Math.max(line.h * 2.5, 24) &&
+      const segLeft = activeSeg[0]!.x;
+      const segRight = activeSeg[activeSeg.length - 1]!.x + activeSeg[activeSeg.length - 1]!.w;
+      const dividerBlocksWrap = prevLine !== undefined && (ruleSegments ?? []).some((r) => r.orientation === 'h' && r.pos > prevLine.y + prevLine.h - 2 && r.pos < line.y + 2 && (r.end - r.start >= pageWidth * 0.5 || (r.start <= segLeft + 8 && r.end >= segRight - 8 && r.end - r.start >= Math.max(80, (segRight - segLeft) * 1.1))));
+      const headingHasIndependentBody = /\b(?:19|20)\d{2}\b/.test(activeText) && lines.slice(li + 1, li + 6).some((nl) => nl.y - line.y <= 90 && Math.abs(nl.x - segLeft) <= 48 && /\b(?:ssn|tin|itin|social\s+security|recipient|employee|borrower)\b|\b\d{3}-\d{2}-\d{4}\b|\b1[a]?[.:]?\s+(?:wages|interest|ordinary\s+dividends|non[- ]?employee)\b/i.test(nl.text));
+      const wrapMatch = prevLine !== undefined && !dividerBlocksWrap && !headingHasIndependentBody && line.y - (prevLine.y + prevLine.h) <= Math.max(line.h * 2.5, 24) &&
         prevSegs.some((ps) => {
           if (Math.abs(ps[0]!.x - activeSeg[0]!.x) > 28) return false;
           const pt = ps.map((t) => t.str).join(' ');

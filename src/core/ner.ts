@@ -1,7 +1,7 @@
 import { intersectRanges, selection, type TextRange } from './textGeometry.ts';
 import { groupTokensIntoLines, readingGapBetweenTokens } from './geometry.ts';
 import { hasLegalEntitySuffix, isFinancialInstitutionText, isTaxFormBoilerplate } from './protect.ts';
-import { STREET_SUFFIX_WORD_RE } from './captions.ts';
+import { STREET_SUFFIX_WORD_RE, isPureCityStateZip } from './captions.ts';
 import { isCorporateEntityText, splitLinesIntoSegments, type LineSegment } from './spatial.ts';
 import { UnigramTokenizer } from './tokenizer.ts';
 import type { OnnxNerAdapter, PageData, PageToken, RedactionCategory, RedactionSpan } from './types.ts';
@@ -12,7 +12,7 @@ const LABEL_B_STREET_ADDRESS = 3;
 const LABEL_I_STREET_ADDRESS = 4;
 
 const MIN_NER_CONFIDENCE = 0.55;
-const NUMERIC_OR_DOLLAR_TOKEN_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$/;
+const NUMERIC_OR_DOLLAR_TOKEN_RE = /^\(?[-−+]?(?:US)?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?\)?$/i;
 const DATE_TOKEN_RE = /^(?:\d{1,2}\/\d{1,2}\/\d{2,4}|\d{4}-\d{2}-\d{2})$/;
 
 interface RawEntitySpan {
@@ -65,7 +65,7 @@ function isPureTabularRow(seg: LineSegment): boolean {
   let dateCount = 0;
   let alphaWordCount = 0;
   for (const tok of seg.tokens) {
-    if (/^\(?[-+]?\$/.test(tok.str)) dollarCount += 1;
+    if (/^\(?[-−+]?(?:US)?\$/i.test(tok.str)) dollarCount += 1;
     if (NUMERIC_OR_DOLLAR_TOKEN_RE.test(tok.str)) numCount += 1;
     else if (DATE_TOKEN_RE.test(tok.str)) dateCount += 1;
     else if (/^[\p{L}]{2,}$/u.test(tok.str.replace(/^[,.:;]+|[,.:;]+$/g, ''))) alphaWordCount += 1;
@@ -106,7 +106,7 @@ function buildNonTabularSegmentBlocks(
     const subRuns: PageToken[][] = [];
     let cur: PageToken[] = [];
     for (const tok of seg.tokens) {
-      if (tok.str === '|' || /^\(?[-+]?\$\d/.test(tok.str)) {
+      if (tok.str === '|' || /^\(?[-−+]?(?:US)?\$\d/i.test(tok.str)) {
         if (cur.length > 0) subRuns.push(cur);
         cur = [];
       } else {
@@ -236,7 +236,7 @@ function decodeWindowEntities(
   return spans;
 }
 
-function isValidNerSpan(category: 'NAME' | 'STREET_ADDRESS', rawValue: string): boolean {
+function isValidNerSpan(category: 'NAME' | 'STREET_ADDRESS', rawValue: string, segContext = ''): boolean {
   const trimmed = rawValue.trim();
   if (trimmed.length < 3) return false;
   if (isFinancialInstitutionText(trimmed)) return false;
@@ -247,9 +247,15 @@ function isValidNerSpan(category: 'NAME' | 'STREET_ADDRESS', rawValue: string): 
 
   if (category === 'STREET_ADDRESS') {
     if (isTaxFormBoilerplate(trimmed)) return false;
+    if (/\b(?:city(?:\s+or|,)?\s+town|state\s+or\s+province|foreign\s+postal\s+code|address\s+and\s+zip|number\s+and\s+street|apt\.?\s*no|post\s+office)\b/i.test(trimmed)) return false;
     const hasStreetSuffix = trimmed.split(/\s+/).some((w) => STREET_SUFFIX_WORD_RE.test(w.replace(/[,.;]+$/, '')));
     if (!hasStreetSuffix && /^[A-Za-z][A-Za-z .'-]{1,28},?\s+[A-Z]{2}(?:\s+\d{1,5}(?:-\d{1,4})?)?$/.test(trimmed)) return false;
-    if (digitCount === 0 && !hasStreetSuffix) return false;
+    const words = trimmed.split(/\s+/).filter((w) => /\p{L}/u.test(w));
+    if (digitCount === 0 && !hasStreetSuffix && words.length === 1) {
+      if (segContext.length > 0 && isPureCityStateZip(segContext)) return false;
+      const segHasAddrCue = segContext.split(/\s+/).some((w) => STREET_SUFFIX_WORD_RE.test(w.replace(/[,.;:]+$/, ''))) || /\b(?:residence|address|street|road|avenue|route|manor|estates?|penthouse)\b/i.test(segContext);
+      if (!segHasAddrCue) return false;
+    }
   }
 
   if (category === 'NAME') {
@@ -379,10 +385,11 @@ export async function detectNerSpans(
             }
             return { ...r, start, end };
           }));
-          const located = isValidNerSpan(ent.category, widened.value)
+          const ctxLine = block.nerInputText.slice(Math.max(0, ent.start - 40), Math.min(block.nerInputText.length, ent.end + 40)).split('\n').find((l) => l.includes(widened.value.trim()) || l.includes(block.nerInputText.slice(ent.start, ent.end).trim())) ?? '';
+          const located = isValidNerSpan(ent.category, widened.value, ctxLine)
             ? widened
             : selection(page, ranges);
-          if (!isValidNerSpan(ent.category, located.value)) continue;
+          if (!isValidNerSpan(ent.category, located.value, ctxLine)) continue;
           const dedupKey = `${ent.category}:${JSON.stringify(located.textRange)}`;
           if (seenSpanKeys.has(dedupKey)) continue;
           seenSpanKeys.add(dedupKey);

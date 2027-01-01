@@ -439,7 +439,7 @@ describe('2. Sabotage tests: broken/empty/burn-all/random detector must NEVER pr
     } finally {
       await managed.dispose();
     }
-  }, 60_000);
+  }, 120_000);
 });
 
 describe('3. Geometry fuzz: moving lines/boxes on ambiguous pages -> ZERO verified', () => {

@@ -10,6 +10,7 @@ import type { OcrMode, PipelineAdapters, RedactResult } from '../core/types.ts';
 import { NodeCanvasAdapter } from './canvasAdapter.ts';
 import {
   PublishPartialError,
+  isPathInsideOrSameDir,
   isSameRealPathOrInode,
   publishFileAtomic,
   validateOutputDestination,
@@ -170,26 +171,30 @@ export async function redactPdfFile(
       throw new Error('Refusing to write colliding paths: text output path must differ from output PDF path.');
     }
   }
+  const conflicts = (a: string, b: string): boolean => isSameRealPathOrInode(a, b) || isPathInsideOrSameDir(a, b) || isPathInsideOrSameDir(b, a);
   if (options.previewOutPath !== undefined) {
     validateOutputDestination(options.previewOutPath, inputPath, force, 'preview PDF');
-    if (isSameRealPathOrInode(outputPath, options.previewOutPath)) {
-      throw new Error('Refusing to write colliding paths: preview PDF path must differ from output PDF path.');
+    if (conflicts(inputPath, options.previewOutPath)) {
+      throw new Error('Refusing to write colliding paths: preview PDF path must be distinct from and outside input path.');
     }
-    if (options.textOutPath !== undefined && isSameRealPathOrInode(options.textOutPath, options.previewOutPath)) {
-      throw new Error('Refusing to write colliding paths: preview PDF path must differ from text output path.');
+    if (conflicts(outputPath, options.previewOutPath)) {
+      throw new Error('Refusing to write colliding paths: preview PDF path must be distinct from and outside output PDF path.');
+    }
+    if (options.textOutPath !== undefined && conflicts(options.textOutPath, options.previewOutPath)) {
+      throw new Error('Refusing to write colliding paths: preview PDF path must be distinct from and outside text output path.');
     }
   }
   const layoutPath = options.layoutJson?.path;
   if (layoutPath !== undefined) {
     validateOutputDestination(layoutPath, inputPath, force, 'JSON output');
-    if (isSameRealPathOrInode(outputPath, layoutPath)) {
-      throw new Error('Refusing to write colliding paths: JSON output path must differ from output PDF path.');
+    if (conflicts(outputPath, layoutPath)) {
+      throw new Error('Refusing to write colliding paths: JSON output path must be distinct from and outside output PDF path.');
     }
-    if (options.textOutPath !== undefined && isSameRealPathOrInode(options.textOutPath, layoutPath)) {
-      throw new Error('Refusing to write colliding paths: JSON output path must differ from text output path.');
+    if (options.textOutPath !== undefined && conflicts(options.textOutPath, layoutPath)) {
+      throw new Error('Refusing to write colliding paths: JSON output path must be distinct from and outside text output path.');
     }
-    if (options.previewOutPath !== undefined && isSameRealPathOrInode(options.previewOutPath, layoutPath)) {
-      throw new Error('Refusing to write colliding paths: preview PDF path must differ from JSON output path.');
+    if (options.previewOutPath !== undefined && conflicts(options.previewOutPath, layoutPath)) {
+      throw new Error('Refusing to write colliding paths: preview PDF path must be distinct from and outside JSON output path.');
     }
   }
 

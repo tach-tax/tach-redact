@@ -3,7 +3,8 @@ import { resolve } from 'node:path';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
 import { createNodeAdapters, NodePdfJsAdapter } from '../src/cli/index.ts';
-import { decide, type Signal } from '../src/core/disclosurePolicy.ts';
+import { decide, type KeepProof, type Signal } from '../src/core/disclosurePolicy.ts';
+import { splitBurnedNameParts } from '../src/core/ledger.ts';
 import { redactPdf } from '../src/core/pipeline.ts';
 import { classifyPageTokens } from '../src/core/tokenClass.ts';
 import type { PageData } from '../src/core/types.ts';
@@ -235,6 +236,21 @@ describe('M10 Fuzzer 1 (REDACT-S1): Positive disclosure authority, label x shape
       [{ kind: 'issuerBlock', label: 'employer' }],
     );
     expect(einDec.kind).toBe('identifier');
+
+    // A burnedNamePart signal overrides EVERY KeepProof!
+    const burnedOverride = decide(
+      [{ kind: 'burnedNamePart', spanId: 'sp1' }],
+      [{ kind: 'templateText', form: 'W-2', phrase: 'Page', at: { x: 0, y: 0, w: 20, h: 10 } } satisfies KeepProof],
+    );
+    expect(burnedOverride.kind).toBe('identifier');
+    expect(decide([], []).kind).toBe('unresolved');
+
+    // Burned-name splitting on space, hyphen, and apostrophe preserves tax-vocab surnames ("Grant", "Page", "May", "Bond").
+    expect(splitBurnedNameParts("Sean O'Connor")).toEqual(expect.arrayContaining(['sean', "o'connor", 'connor']));
+    expect(splitBurnedNameParts('Maria Garcia-Lopez')).toEqual(expect.arrayContaining(['maria', 'garcia-lopez', 'garcia', 'lopez']));
+    expect(splitBurnedNameParts('Grant Page')).toEqual(expect.arrayContaining(['grant', 'page']));
+    expect(splitBurnedNameParts('April May')).toEqual(expect.arrayContaining(['april', 'may']));
+    expect(splitBurnedNameParts('Li')).toEqual(expect.arrayContaining(['li']));
   });
 
   it('Round-1 regressions: lettered house numbers (12A Oak Street), Participant ID above EIN, Fidelity+Box 8 termination, and valid W-2 amounts', async () => {

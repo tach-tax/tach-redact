@@ -321,6 +321,8 @@ export interface ExpectedPersonRow {
   readonly role: 'taxpayer' | 'spouse' | 'dependent';
   readonly yMin: number;
   readonly yMax: number;
+  readonly xMin?: number;
+  readonly xMax?: number;
   readonly requireTin: boolean;
   readonly requireName?: boolean;
 }
