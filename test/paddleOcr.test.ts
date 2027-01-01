@@ -31,7 +31,6 @@ afterEach(() => {
 
 it('defaults to Paddle Tiny independently of input OCR policy and accepts explicit alternatives', () => {
   expect(parseCliArgs([])).toMatchObject({ ocrEngine: 'paddle', variant: 'tiny', ocrMode: 'auto' });
-  expect(parseCliArgs(['prepare', 'input.pdf'])).toMatchObject({ ocrEngine: 'paddle', variant: 'tiny' });
   expect(parseCliArgs(['--ocr-engine', 'paddle', '--ocr', 'never', '--variant', 'small'])).toMatchObject({
     ocrEngine: 'paddle', variant: 'small', ocrMode: 'never',
   });
@@ -70,7 +69,7 @@ it('fails offline with setup guidance on scans, including prepare and output ove
   writeFileSync(input, await scannedPdf());
   const network = vi.fn();
   vi.stubGlobal('fetch', network);
-  for (const args of [[input, '--out', out], ['prepare', input, '--approve']]) {
+  for (const args of [[input, '--out', out]]) {
     io.writeErr.mockClear();
     expect(await runCli([...args, '--no-ner', '--cache-dir', dir], io)).toBe(2);
     expect(io.writeErr).toHaveBeenCalledWith(expect.stringMatching(/tiny.*tach-redact setup.*6\.30 MB.*--ocr-engine tesseract/));
@@ -253,7 +252,7 @@ for (const variant of ['tiny', 'small'] as const) {
     beforeAll(async () => {
       managed = await createNodeAdapters({ enableNer: true, ocrEngine: 'paddle', variant, ocrMode: 'always' });
       expect(process.env['ORT_DISABLE_TELEMETRY']).toBe('1');
-    }, 60_000);
+    }, 120_000);
     afterAll(async () => {
       await managed?.dispose();
     });

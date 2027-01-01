@@ -1,4 +1,5 @@
 import type { PaddleAssets } from './assets.ts';
+import { sealRelease } from './finalize.ts';
 import type { AssuranceReason, OcrMode, RedactionReport, RedactResult } from './types.ts';
 
 export type { PaddleAssets, PaddleVariant } from './assets.ts';
@@ -22,7 +23,6 @@ export interface RedactPdfRequest {
   readonly jobId: string;
   readonly pdfBytes?: ArrayBuffer;
   readonly useSyntheticSample?: boolean;
-  readonly redactEin: boolean;
   readonly enableNer: boolean;
   readonly ocrMode?: OcrMode;
   readonly verifyOutputPixels?: boolean;
@@ -144,6 +144,8 @@ export function buildRedactWorkerResponse(
     readonly afterPreviewPngs?: readonly ArrayBuffer[];
   },
 ): { readonly message: RedactWorkerOutcomeResponse; readonly transferables: ArrayBuffer[] } {
+  // REDACT-S5: Enforce canonical PrivacyClear / auditedText / byte binding identically to sealRelease (P0-15).
+  const sealed = sealRelease(result);
   if (result.verdict === 'blocked') {
     const message: BlockedWorkerResponse = {
       type: 'blocked',
@@ -167,7 +169,8 @@ export function buildRedactWorkerResponse(
       };
       return { message, transferables: [] };
     }
-    const previewPdfBytes = toOwnedArrayBuffer(result.previewPdf);
+    if (sealed.verdict !== 'review') throw new TypeError('Invalid fidelity preview release.');
+    const previewPdfBytes = toOwnedArrayBuffer(sealed.preview);
     const afterPreviewPngs = previews.afterPreviewPngs ?? [];
     const message: FidelityReviewWorkerResponse = {
       type: 'review',
@@ -186,14 +189,15 @@ export function buildRedactWorkerResponse(
     };
   }
 
-  const pdfBytes = toOwnedArrayBuffer(result.pdf);
+  if (sealed.verdict !== 'verified') throw new TypeError('Invalid verified release.');
+  const pdfBytes = toOwnedArrayBuffer(sealed.pdf);
   const afterPreviewPngs = previews.afterPreviewPngs ?? [];
   const message: VerifiedWorkerResponse = {
     type: 'result',
     verdict: 'verified',
     jobId,
     pdfBytes,
-    auditedText: result.auditedText,
+    auditedText: sealed.auditedText,
     report: result.report,
     beforePreviewPngs: previews.beforePreviewPngs,
     afterPreviewPngs,

@@ -67,11 +67,22 @@ try {
   }
 
   // 4a. Strict TypeScript consumer check with DOM lib and skipLibCheck: false
+  // Confirm private handoff doc is NOT inside the packed tarball
+  const tarList = execFileSync('tar', ['-tzf', tarballPath], { encoding: 'utf8' });
+  const forbiddenTarEntries = ['redaction-first-epic', 'dist/core/prepare.', 'dist/core/formCells.', 'dist/core/formManifests.', 'dist/core/manifestAnchors.', 'dist/core/yearRoles.', 'dist/cli/prepare.'];
+  const leakedEntries = forbiddenTarEntries.filter((bad) => tarList.includes(bad));
+  if (leakedEntries.length > 0) {
+    throw new Error(`Forbidden or obsolete files leaked into packed tarball: ${leakedEntries.join(', ')}`);
+  }
+
   const consumerTs = [
-    "import { redactPdf, buildRedactWorkerResponse, computeAssurance } from '@tach-tax/redact';",
+    "import { redactPdf, buildAgentExport, buildRedactWorkerResponse, buildSafeOutputFilename, computeAssurance, REDACTION_CATEGORIES } from '@tach-tax/redact';",
+    "import type { OcrMode, RedactionReport, AssuranceLevel, AssuranceReason } from '@tach-tax/redact/types';",
+    "import type { WorkerRequest, WorkerResponse, WorkerStage } from '@tach-tax/redact/protocol';",
     "import { BrowserCanvasAdapter } from '@tach-tax/redact/browser';",
     "import { runCli, redactPdfBufferNode, redactPdfFile } from '@tach-tax/redact/cli';",
-    'export const refs = { redactPdf, buildRedactWorkerResponse, computeAssurance, BrowserCanvasAdapter, runCli, redactPdfBufferNode, redactPdfFile };',
+    'export type _Check = [OcrMode, RedactionReport, AssuranceLevel, AssuranceReason, WorkerRequest, WorkerResponse, WorkerStage];',
+    'export const refs = { redactPdf, buildAgentExport, buildRedactWorkerResponse, buildSafeOutputFilename, computeAssurance, REDACTION_CATEGORIES, BrowserCanvasAdapter, runCli, redactPdfBufferNode, redactPdfFile };',
     '',
   ].join('\n');
   writeFileSync(join(tmpDir, 'consumer.ts'), consumerTs, 'utf8');
@@ -101,9 +112,9 @@ try {
 
   // 4b. Strict non-DOM Node-only TypeScript consumer (no DOM lib, no @types/node) against core + cli declarations
   const nodeConsumerTs = [
-    "import { redactPdf, buildRedactWorkerResponse, computeAssurance } from '@tach-tax/redact';",
+    "import { redactPdf, buildAgentExport, buildRedactWorkerResponse, buildSafeOutputFilename, computeAssurance, REDACTION_CATEGORIES } from '@tach-tax/redact';",
     "import { runCli, redactPdfBufferNode, redactPdfFile } from '@tach-tax/redact/cli';",
-    'export const refs = { redactPdf, buildRedactWorkerResponse, computeAssurance, runCli, redactPdfBufferNode, redactPdfFile };',
+    'export const refs = { redactPdf, buildAgentExport, buildRedactWorkerResponse, buildSafeOutputFilename, computeAssurance, REDACTION_CATEGORIES, runCli, redactPdfBufferNode, redactPdfFile };',
     '',
   ].join('\n');
   writeFileSync(join(tmpDir, 'consumer-nodom.ts'), nodeConsumerTs, 'utf8');
@@ -149,6 +160,8 @@ try {
         p1.drawText("Form W-2 Wage and Tax Statement 2025", { x: 40, y: 740, size: 12, font: f });
         p1.drawText("a Employee's social security number", { x: 40, y: 716, size: 8, font: f });
         p1.drawText("900-00-1234", { x: 40, y: 700, size: 10, font: f });
+        p1.drawText("b Employer identification number (EIN)", { x: 180, y: 716, size: 8, font: f });
+        p1.drawText("12-3456789", { x: 180, y: 700, size: 10, font: f });
         p1.drawText("e Employee's name", { x: 40, y: 676, size: 8, font: f });
         p1.drawText("ALEXANDER J VANCE", { x: 40, y: 660, size: 10, font: f });
         p1.drawText("742 EVERGREEN TERRACE", { x: 40, y: 644, size: 10, font: f });
@@ -233,6 +246,18 @@ try {
   }
   if (!verifiedTxt.includes('$125,000.00')) {
     throw new Error('Wages lost in verified audited text');
+  }
+  if (verifiedTxt.includes('12-3456789')) {
+    throw new Error('EIN survived in verified audited text under v0.5.0 unconditional EIN redaction');
+  }
+  const keepEinRejected = runExpectStatus(
+    'npx',
+    ['--no-install', 'tach-redact', 'Alex_Example_W2.pdf', '--out', 'keep-ein.pdf', '--keep-ein'],
+    2,
+    { cwd: tmpDir },
+  );
+  if (!keepEinRejected.stderr.includes('Unknown CLI flag') || existsSync(join(tmpDir, 'keep-ein.pdf'))) {
+    throw new Error(`Expected --keep-ein to fail closed with exit 2: ${keepEinRejected.stderr}`);
   }
 
   // Missing Paddle models on scan exits 2 with clear setup guidance

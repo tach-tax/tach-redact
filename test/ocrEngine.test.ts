@@ -99,7 +99,7 @@ describe('Semantic OCR engine', () => {
       ], new Map(), 200);
       expect(results.map(r => r.words[0]?.x0)).toEqual([5, 95]);
       await auditOutputPixels([{ pageIndex: 0, surface, pageWidth: 180, pageHeight: 60,
-        scaleX: 1, scaleY: 1, dpi: 200 }], engine, { redactEin: false });
+        scaleX: 1, scaleY: 1, dpi: 200 }], engine);
       expect(scopes).toEqual(['region', 'region', 'sparse']);
     } finally {
       surface.dispose();
@@ -195,7 +195,7 @@ it('retains the uncertainty margin when turning OCR ranges into box-only finding
         return { orientation: 0, runs: [{ ...word, text: 'SSN:000-00-1234$85,000', x0: 14, x1: 146 }] };
       },
       async dispose() {},
-    }, { redactEin: false });
+    });
     const finding = result.findings.find(f => f.category === 'SSN')!;
     expect(finding.tokenIndices).toEqual([]);
     expect(finding.textRange).toBeUndefined();

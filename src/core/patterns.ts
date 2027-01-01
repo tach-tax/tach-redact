@@ -1,5 +1,6 @@
+import { PERSON_ROLE_WORD_RE } from './captions.ts';
 import { intersectRanges, selection } from './textGeometry.ts';
-import { bboxFromToken, groupTokensIntoLines, readingGapBetweenTokens, type TextLine } from './geometry.ts';
+import { bboxFromToken, columnCaptionAbove, groupTokensIntoLines, readingGapBetweenTokens, type TextLine } from './geometry.ts';
 import { compactDigitRuns, confusableDigitView } from './ocrText.ts';
 import type { PageData, PageToken, RedactionCategory, RedactionSpan } from './types.ts';
 
@@ -14,7 +15,10 @@ const GENERAL_MASKED_SSN_RE = /(?<![A-Za-z0-9])(X{3}[-.\s]?X{2}[-.\s]?(?:X{0,3}\
 const LAST4_SSN_RE = /\b(?:ssn|social\s+security(?:\s+number)?|tin)\s+(?:ending\s+in|last\s+4(?:\s+digits)?)\s*[:#-]?\s*(\d{4})\b/gi;
 /** OCR-tolerant anchored SSN/TIN matcher (handles extra-digit OCR slips like "SSN: 000-004-1004"). */
 const OCR_ANCHORED_SSN_RE = /\b(?:ssn|tin|social\s+security(?:\s+number)?)\s*[:#-]?\s*(\d{2,4}[-.\s]\d{2,3}[-.\s]\d{3,5}|\d{9})\b/gi;
-const RECIPIENT_TIN_EIN_SHAPE_RE = /\b(?:recipient(?:'s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:'s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?))\s*[:#-]?\s*(\d{2}-\d{7})\b/gi;
+const RECIPIENT_TIN_EIN_SHAPE_RE = /\b(?:recipient(?:['’]s|s)?\s+(?:tin|tax\s+id|identification\s+number)|employee(?:['’]s|s)?\s+(?:ssn|tin|social\s+security(?:\s+number)?)|taxpayer\s+id(?:entification)?(?:\s+(?:number|no\.?))?)\s*[:#-]?\s*(\d{2}-\d{7})\b/gi;
+const PAT_STRUCTURAL_NO_PREFIX_RE = /\b(?:omb|cat\.?|form|page|copy|box|line|part|schedule|section|sec\.?|cusip|isin)\s*$/i;
+const PAT_COUNT_OF_RE = /\b(?:total\s+)?(?:number|no\.?|num\.?)\s+of\b/i;
+const LABELLED_NON_EMPLOYER_ID_RE = /(?:^|\s)((?:[A-Za-z][A-Za-z.'’-]{0,20}\s+){0,2}(?:(?:employee|participant|worker|member|client|patient|student|subscriber|beneficiary|contractor|partner|shareholder|user|staff|personnel|customer|account|acct|emp|cust|part|payroll|badge|clock|taxpayer|recipient|borrower|vendor)id\b|id(?:entification(?:\s*(?:number|no\.?|#))?|entifier)?(?:\s*\(\s*ein\s*\))?|ein|tin|ssn|itin|no\.?|nbr\.?|num(?:ber)?|badge|clock|code)|\b(?:account|acct\.?|a\/c)\s*(?:id|number|no\.?|#))\s*[:#]?\s*([-+]?(?:\d{2}-\d{7}|\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?[-+]?|\d{2,8}\.\d{2,6}[-+]?))(?=\s|$|[,;.)])/gi;
 const EIN_RE = /\b(\d{2})-(\d{7})\b/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const PHONE_PAREN_RE = /(?:\+?1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}\b/g;
@@ -22,7 +26,7 @@ const PHONE_ANCHORED_RE = /\b(?:phone|tel|telephone|fax|mobile|cell|ph\.?)(?:\s*
 const PHONE_UNPAREN_RE = /(?<![A-Za-z0-9$-])(?:\+?1[-.\s])?[2-9]\d{2}[-.][2-9]\d{2}[-.]\d{4}(?![A-Za-z0-9])/g;
 const NON_ACCOUNT_CODE_PREFIX_RE = /^(?:W-?2|1099|1098|1040|FORM|BOX|LINE|IRS|SSA|FTB|CUSIP|ISIN|EIN|TIN|SSN|SCH|PART|IT|[A-Z]{2}-(?:1040|540|740|140|201|502|760|100|104|40|1))-|^([A-Z]{2})-(?:1040|540|203|1041|1065|1120)-/i;
 const DOB_ANCHORED_RE = /\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date|birthdate|birth|born)\s*[:#-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4})\b/gi;
-const ACCOUNT_ANCHORED_RE = /\b(?:account(?:\s*(?:number|no\.?|id|#))?|acct\.?\s*(?:number|no\.?|#)?|a\/c\s*(?:no\.?|#)?|checking(?:\s*(?:account|acct\.?|number|no\.?|#)|(?=\s*[:#])|(?=\s+[0-9X*•-]{6,}))|savings(?:\s*(?:account|acct\.?|number|no\.?|#)|(?=\s*[:#])|(?=\s+[0-9X*•-]{6,}))|customer\s*(?:number|no\.?|id|#)|control\s*(?:number|no\.?)|loan\s*(?:number|no\.?|#)|policy\s*(?:number|no\.?|#)|client\s*id|member\s*id|driver'?s?\s+licen[cs]e(?:\s*(?:number|no\.?|#|id))?(?:\s+[A-Z]{2})?|passport(?:\s*(?:number|no\.?|#|id))?|(?<!employer(?:'s|s)?\s+)state\s+id(?:\s*(?:number|no\.?|#))?)\s*[:#]?\s*([A-Z0-9*•X][A-Z0-9*•X-]{2,24}(?:\s+(?:(?=[0-9A-Z*•X-]*\d)[0-9A-Z*•X-]{1,12}|X{2,4}(?:-\d{1,4})?)){0,5})\b/gi;
+const ACCOUNT_ANCHORED_RE = /\b(?:account(?:\s*(?:number|no\.?|id|#))?|acct\.?\s*(?:number|no\.?|#)?|a\/c\s*(?:no\.?|#)?|checking(?:\s*(?:account|acct\.?|number|no\.?|#)|(?=\s*[:#])|(?=\s+[0-9X*•-]{6,}))|savings(?:\s*(?:account|acct\.?|number|no\.?|#)|(?=\s*[:#])|(?=\s+[0-9X*•-]{6,}))|customer\s*(?:number|no\.?|id|#)|control\s*(?:number|no\.?)|loan\s*(?:number|no\.?|#)|policy\s*(?:number|no\.?|#)|client\s*id|member\s*id|driver['’]?s?\s+licen[cs]e(?:\s*(?:number|no\.?|#|id))?(?:\s+[A-Z]{2})?|passport(?:\s*(?:number|no\.?|#|id))?|(?<!employer(?:['’]s|s)?\s+)state\s+id(?:\s*(?:number|no\.?|#))?)\s*[:#]?\s*([A-Z0-9*•X][A-Z0-9*•X-]{2,24}(?:\s+(?:(?=[0-9A-Z*•X-]*\d)[0-9A-Z*•X-]{1,12}|X{2,4}(?:-\d{1,4})?)){0,5})\b/gi;
 /** Structured brokerage/bank hyphenated account codes (e.g. CHK-407-0101, MIF-407-0202, PE-8008-RSU, SRB-1010-2025). */
 const STRUCTURED_ACCOUNT_CODE_RE = /\b([A-Za-z]{2,5}-\d{3,5}-[A-Za-z0-9]{2,6})\b/g;
 /** Unmistakable alpha-prefix account/ID shapes (e.g. AB7654321, CTL884129), excluding ISINs. */
@@ -30,7 +34,7 @@ const ALPHA_PREFIX_ACCOUNT_RE = /\b([A-Z]{2,4}\d{5,12})\b/g;
 const SSN_FRAGMENT_RE = /\b(\d{3}-\d{2}-)(?=\s|$)/g;
 const IBAN_RE = /\b([A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{4}){2,7}(?:[\s-]?[A-Z0-9]{1,4})?)\b/g;
 const ROUTING_ANCHORED_RE = /\b(?:routing(?:\s*(?:number|no\.?|#))?|aba(?:\s*(?:number|no\.?|#))?|rtn)\s*[:#]?\s*([0123678]\d{8})\b/gi;
-const IP_PIN_ANCHORED_RE = /\b(?:identity\s+protection\s+pin|ip\s+pin)\s*[:#]?\s*(\d{6})\b/gi;
+const IP_PIN_ANCHORED_RE = /\b(?:identity\s+protection\s+pin|protection\s+pin|ip\s+pin|personal\s+identification\s+number\s*\(\s*pin\s*\)|number\s*\(\s*pin\s*\))\s*[:#]?\s*(\d{5,6})\b/gi;
 const PTIN_RE = /\bP\d{8}\b/g;
 
 /** 1:1 length-preserving normalization for pattern detection (Unicode dashes -> '-', mask glyphs -> 'X'). */
@@ -137,9 +141,10 @@ export function isPlausibleAccountValue(val: string): boolean {
   if (NON_ACCOUNT_WORDS.has(lower)) return false;
   // Never treat a bare 4-digit year ("2025", "2025:") or currency/decimal amount ("$1,250.00") as an account number.
   if (/^(?:19|20)\d{2}$/.test(trimmed)) return false;
-  if (/^\(?[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d{1,4})?%?\)?$/.test(trimmed) && (trimmed.includes('$') || trimmed.includes('.') || trimmed.includes(','))) {
+  if (/^\(?[-+]?\$?\d+(?:,\d{3})*(?:\.\d{1,4})?%?\)?$/.test(trimmed) && (trimmed.includes('$') || trimmed.includes('.') || trimmed.includes(','))) {
     return false;
   }
+  if (/^(?:0?[1-9]|1[0-2])[-/](?:19|20)\d{2}$/.test(trimmed)) return false;
   if (/^\$/.test(trimmed)) return false;
   if (/^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$/.test(trimmed) || /^\d{4}[/-]\d{1,2}[/-]\d{1,2}$/.test(trimmed)) return false;
   const norm = normalizeForPatternDetection(trimmed);
@@ -148,9 +153,6 @@ export function isPlausibleAccountValue(val: string): boolean {
   return digits >= 2 && digitOrMask >= 4;
 }
 
-export interface PatternOptions {
-  readonly redactEin: boolean;
-}
 
 function hasNearbySsnLabelForTokens(page: PageData, toks: readonly PageToken[]): boolean {
   const first = toks[0];
@@ -196,7 +198,6 @@ function detectSsnAndEinOnLine(
   normText: string,
   confusableText: string,
   page: PageData,
-  options: PatternOptions,
   out: RedactionSpan[],
   counter: { n: number },
 ): void {
@@ -264,9 +265,6 @@ function detectSsnAndEinOnLine(
   for (const m of anchoredScanSrc.matchAll(OCR_ANCHORED_SSN_RE)) {
     const full = m[0];
     const val = m[1] ?? '';
-    const beforeLabel = normText.slice(Math.max(0, (m.index ?? 0) - 24), (m.index ?? 0) + full.length).toLowerCase();
-    const isPayerSide = /\b(?:payer|employer|filer|lender)\b/.test(beforeLabel);
-    if (!options.redactEin && isPayerSide && /^\d{2}-\d{7}$/.test(val)) continue;
     if (!page.ocrUsed && !/^\d{9}$/.test(val) && !/^\d{2}-\d{7}$/.test(val)) continue;
     const start = (m.index ?? 0) + full.lastIndexOf(val);
     const toks = tokensForCharRange(line, start, start + val.length);
@@ -294,6 +292,15 @@ function detectSsnAndEinOnLine(
     pushMatch(out, counter, line, start, start + run.rawText.length, isItin ? 'ITIN' : 'SSN',
       0.93, ssnAnchored ? 'anchored_ssn' : undefined);
   }
+  for (const run of digitRuns) {
+    if (run.digits.length !== 9 || !isValidAbaRouting(run.digits)) continue;
+    const isComb = run.tokens.length >= 7 && run.tokens.every((t) => t.str.length <= 2);
+    if (!isComb) continue;
+    if (/\b(?:routing|aba|rtn)\b/i.test(rawText)) {
+      const start = line.tokenCharRanges[line.tokens.indexOf(run.tokens[0]!)]!.start;
+      pushMatch(out, counter, line, start, start + run.rawText.length, 'ACCOUNT_NUMBER', 0.95, 'routing');
+    }
+  }
 
   // Single-token bare 9-digit SSN/ITIN ONLY when positively anchored by a nearby SSN/TIN label
   // (e.g. Form 1040 spouse SSN "900001235" below "Spouse's social security number") and never in monetary/wage lines.
@@ -308,14 +315,12 @@ function detectSsnAndEinOnLine(
       0.95, 'anchored_ssn');
   }
 
-  if (options.redactEin) {
-    for (const m of normText.matchAll(EIN_RE)) {
-      const full = m[0];
-      const idx = m.index ?? 0;
-      const prefix = m[1] ?? '';
-      const conf = INVALID_EIN_PREFIXES.has(prefix) ? 0.72 : 0.93;
-      pushMatch(out, counter, line, idx, idx + full.length, 'EIN', conf);
-    }
+  for (const m of normText.matchAll(EIN_RE)) {
+    const full = m[0];
+    const idx = m.index ?? 0;
+    const prefix = m[1] ?? '';
+    const conf = INVALID_EIN_PREFIXES.has(prefix) ? 0.72 : 0.93;
+    pushMatch(out, counter, line, idx, idx + full.length, 'EIN', conf);
   }
 }
 
@@ -355,7 +360,7 @@ function detectZipPlus4Suffixes(page: PageData, line: TextLine, out: RedactionSp
  * Layer 1: Pure-TS deterministic regex + checksum recognizers over page text lines.
  * Preserves synthetic SSNs (000/666/9xx); validity rules only adjust confidence score.
  */
-export function detectPatternSpans(page: PageData, options: PatternOptions): RedactionSpan[] {
+export function detectPatternSpans(page: PageData): RedactionSpan[] {
   const lines = groupTokensIntoLines(page.tokens);
   const out: RedactionSpan[] = [];
   const counter = { n: 0 };
@@ -378,12 +383,13 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
     }
   }
 
-  for (const line of lines) {
+  for (let li = 0; li < lines.length; li += 1) {
+    const line = lines[li]!;
     const rawText = line.text;
     const normText = normalizeForPatternDetection(rawText);
     const confusableText = buildConfusableLineView(line);
 
-    detectSsnAndEinOnLine(line, normText, confusableText, page, options, out, counter);
+    detectSsnAndEinOnLine(line, normText, confusableText, page, out, counter);
     detectZipPlus4Suffixes(page, line, out, counter);
 
     for (const m of rawText.matchAll(EMAIL_RE)) {
@@ -423,6 +429,38 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       if (!isValidAbaRouting(val)) continue;
       const start = (m.index ?? 0) + full.lastIndexOf(val);
       pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.96, 'routing');
+    }
+
+    // Positive-grammar labelled non-employer IDs (EIN/decimal/comma-grouped): allow wide same-row column gaps
+    // ONLY when the value has no non-ID column caption directly above it (fixes Astra P0-02, P1-04 & Opus P0-3, P1-4)!
+    for (const m of normText.matchAll(LABELLED_NON_EMPLOYER_ID_RE)) {
+      const full = m[0];
+      const lbl = (m[1] ?? '').trim();
+      const val = m[2] ?? '';
+      const mStart = m.index ?? 0;
+      const start = mStart + full.lastIndexOf(val);
+      const prefixBeforeVal = normText.slice(Math.max(0, mStart - 36), start);
+      if (/^\d{2}-\d{7}$/.test(val)) continue;
+      if (PAT_COUNT_OF_RE.test(prefixBeforeVal) || PAT_COUNT_OF_RE.test(lbl)) continue;
+      if (/\bcode\s*$/i.test(lbl) && !PERSON_ROLE_WORD_RE.test(lbl) && !/\b(?:payroll|staff|personnel|badge|clock|pin|user|vendor)\b/i.test(lbl)) continue;
+      if (/^(?:no\.?|nbr\.?|num(?:ber)?)$/i.test(lbl) && PAT_STRUCTURAL_NO_PREFIX_RE.test(normText.slice(Math.max(0, mStart - 16), mStart))) continue;
+      if (/\b(?:omb|cat\.?|form|page|copy|box|line|part|schedule|cusip|isin)\s+(?:no\.?|number|id)\b/i.test(lbl)) continue;
+      const toks = tokensForCharRange(line, start, start + val.length);
+      if (toks.length === 0 || !tokensInSameSegment(toks)) continue;
+      const labelToks = tokensForCharRange(line, mStart, start);
+      const lastLabel = labelToks[labelToks.length - 1];
+      const firstVal = toks[0]!;
+      if (lastLabel !== undefined) {
+        const kvGap = readingGapBetweenTokens(lastLabel, firstVal);
+        const sameSegGap = Math.max(Math.max(lastLabel.fontSize, firstVal.fontSize, 8) * 1.8, 16);
+        if (kvGap > sameSegGap) {
+          if (kvGap > 300) continue;
+          const aboveCap = columnCaptionAbove(lines, li, firstVal);
+          if (aboveCap.length > 0 && !/\b(?:id|ein|tin|ssn|itin|no\.|number|account|acct\.?|control|badge|clock)\b/i.test(aboveCap)) continue;
+        }
+      }
+      const isTin = /\b(?:ssn|tin|itin|taxpayer\s+id|social\s+security)\b/i.test(lbl);
+      pushMatch(out, counter, line, start, start + val.length, isTin ? 'SSN' : 'ACCOUNT_NUMBER', 0.96, 'labelled_id');
     }
 
     // Grouped account numbers ("Account 1234 5678 9012 3456") + OCR splits ("SRB-101 0-2025")
@@ -495,6 +533,39 @@ export function detectPatternSpans(page: PageData, options: PatternOptions): Red
       const val = m[1] ?? '';
       const start = (m.index ?? 0) + full.lastIndexOf(val);
       pushMatch(out, counter, line, start, start + val.length, 'ACCOUNT_NUMBER', 0.95, 'ip_pin');
+    }
+    // Anchored 5-6 digit PIN below "Protection PIN, enter it here" or "Personal identification / number (PIN)" (single or comb-split)
+    {
+      const pinToks: PageToken[] = [];
+      const flushPin = (): void => {
+        const digits = pinToks.map((t) => t.str.trim()).join('');
+        if ((digits.length === 5 || digits.length === 6) && /^\d+$/.test(digits)) {
+          const first = pinToks[0]!;
+          const nearby = page.tokens
+            .filter((o) => !pinToks.includes(o) && ((o.y <= first.y + 4 && first.y - (o.y + o.h) <= 44 && Math.abs(o.x - first.x) <= 180) || (Math.abs(o.y - first.y) <= Math.max(first.h, 14) && o.x < first.x && first.x - (o.x + o.w) <= 180)))
+            .map((o) => o.str)
+            .join(' ');
+          if (/\b(?:protection\s+pin|personal\s+identification\s+number|\(pin\)|ip\s+pin)\b/i.test(nearby)) {
+            const sIdx = line.tokens.indexOf(first);
+            const eIdx = line.tokens.indexOf(pinToks[pinToks.length - 1]!);
+            if (sIdx >= 0 && eIdx >= sIdx) {
+              pushMatch(out, counter, line, line.tokenCharRanges[sIdx]!.start, line.tokenCharRanges[eIdx]!.end, 'ACCOUNT_NUMBER', 0.95, 'ip_pin');
+            }
+          }
+        }
+        pinToks.length = 0;
+      };
+      for (const tok of line.tokens) {
+        const tr = tok.str.trim();
+        const prev = pinToks[pinToks.length - 1];
+        if (/^\d{1,6}$/.test(tr) && (prev === undefined || readingGapBetweenTokens(prev, tok) <= Math.max(prev.fontSize * 2.5, 24))) {
+          pinToks.push(tok);
+        } else {
+          flushPin();
+          if (/^\d{1,6}$/.test(tr)) pinToks.push(tok);
+        }
+      }
+      flushPin();
     }
     for (const m of rawText.matchAll(PTIN_RE)) {
       const full = m[0];

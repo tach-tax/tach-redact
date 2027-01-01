@@ -1,3 +1,4 @@
+import type { LumaImage } from './types.ts';
 import { readingGapBetweenTokens, type TextLine } from './geometry.ts';
 import { glyphUncertainty } from './textGeometry.ts';
 import type { OcrWordBox, PageToken } from './types.ts';
@@ -299,4 +300,175 @@ export function compactDigitRuns(
   }
   flush();
   return runs;
+}
+
+/**
+ * Pure output-pixel geometric proof that a low-confidence single-character OCR run (`9`/`S`/`5`/`8`)
+ * is actually a preprinted `$` glyph (thin centered top+bottom vertical stem protrusions flanking a wide S-body).
+ */
+export function isDollarGlyphInPixels(luma: LumaImage, x0: number, y0: number, x1: number, y1: number): boolean {
+  const lx0 = Math.max(0, Math.floor(x0) - 2);
+  const lx1 = Math.min(luma.width, Math.ceil(x1) + 2);
+  const ly0 = Math.max(0, Math.floor(y0) - 2);
+  const ly1 = Math.min(luma.height, Math.ceil(y1) + 2);
+  const rw = lx1 - lx0, rh = ly1 - ly0;
+  if (rw < 4 || rh < 9) return false;
+  // Build dark mask and erase full-span IRS box border lines (vertical/horizontal rules) before isolating the glyph.
+  const mask = new Uint8Array(rw * rh);
+  for (let y = 0; y < rh; y += 1) {
+    const off = (ly0 + y) * luma.width + lx0;
+    for (let x = 0; x < rw; x += 1) if ((luma.data[off + x] ?? 255) < 200) mask[y * rw + x] = 1;
+  }
+  const killCol = new Uint8Array(rw);
+  for (let x = 0; x < rw; x += 1) {
+    if (x >= 7 && x < rw - 7) continue;
+    let c = 0; for (let y = 0; y < rh; y += 1) c += mask[y * rw + x]!;
+    if (c >= rh * 0.55) killCol[x] = 1;
+  }
+  const killRow = new Uint8Array(rh);
+  for (let y = 0; y < rh; y += 1) {
+    if (y >= 6 && y < rh - 6) continue;
+    let c = 0; for (let x = 0; x < rw; x += 1) c += mask[y * rw + x]!;
+    if (c >= rw * 0.55) killRow[y] = 1;
+  }
+  for (let y = 0; y < rh; y += 1) for (let x = 0; x < rw; x += 1) if (killCol[x] || killRow[y]) mask[y * rw + x] = 0;
+  // Isolate the largest 8-connected dark component (eliminates detached dashed borders and corner ticks cleanly).
+  const compId = new Int32Array(rw * rh);
+  let bestId = 0, bestCount = 0, nextId = 0;
+  const q: number[] = [];
+  for (let i = 0; i < rw * rh; i += 1) {
+    if (mask[i] === 0 || compId[i] !== 0) continue;
+    nextId += 1;
+    let cnt = 0;
+    q.length = 0; q.push(i); compId[i] = nextId;
+    while (q.length > 0) {
+      const cur = q.pop()!; cnt += 1;
+      const cx = cur % rw, cy = (cur - cx) / rw;
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const ny = cy + dy; if (ny < 0 || ny >= rh) continue;
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const nx = cx + dx; if (nx < 0 || nx >= rw) continue;
+          const ni = ny * rw + nx;
+          if (mask[ni] === 1 && compId[ni] === 0) { compId[ni] = nextId; q.push(ni); }
+        }
+      }
+    }
+    if (cnt > bestCount) { bestCount = cnt; bestId = nextId; }
+  }
+  if (bestId === 0 || bestCount < 16) return false;
+  let minX = rw, maxX = -1, minY = rh, maxY = -1;
+  for (let y = 0; y < rh; y += 1) {
+    for (let x = 0; x < rw; x += 1) {
+      if (compId[y * rw + x] !== bestId) continue;
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+  }
+  const gw = maxX - minX + 1, gh = maxY - minY + 1;
+  if (gw < 4 || gh < 9 || gh / gw < 1.2 || gh / gw > 3.2) return false;
+  const span = (py: number) => {
+    let l = maxX + 1, r = minX - 1;
+    for (let px = minX; px <= maxX; px += 1) if (compId[py * rw + px] === bestId) { if (px < l) l = px; if (px > r) r = px; }
+    return { s: r >= l ? r - l + 1 : 0, m: r >= l ? (l + r) * 0.5 - minX : -1 };
+  };
+  const top = span(minY), bot = span(maxY);
+  const m1 = span(minY + Math.floor(gh * 0.3)), m2 = span(minY + Math.floor(gh * 0.7));
+  if (!(top.s > 0 && top.s <= gw * 0.42 && top.m >= gw * 0.28 && top.m <= gw * 0.72 && bot.s > 0 && bot.s <= gw * 0.42 && bot.m >= gw * 0.28 && bot.m <= gw * 0.72 && Math.abs(top.m - bot.m) <= Math.max(2, gw * 0.22) && Math.max(m1.s, m2.s) >= gw * 0.72)) {
+    return false;
+  }
+  let ctr = 0, lt = 0, rb = 0;
+  for (let py = minY; py <= maxY; py += 1) {
+    const ry = (py - minY) / gh;
+    for (let px = minX; px <= maxX; px += 1) {
+      if (compId[py * rw + px] !== bestId) continue;
+      const rx = (px - minX) / gw;
+      if (ry >= 0.4 && ry <= 0.6 && rx >= 0.35 && rx <= 0.65) ctr += 1;
+      if (ry >= 0.18 && ry <= 0.45 && rx <= 0.25) lt += 1;
+      if (ry >= 0.55 && ry <= 0.82 && rx >= 0.75) rb += 1;
+    }
+  }
+  return ctr >= 2 && lt >= 2 && rb >= 2;
+}
+
+/**
+ * Pure pixel-physics proof that a tiny 1..3 char non-word OCR noise token is an empty box,
+ * stippled/halftone IRS grid line (>= 40% completely blank scanlines inside its vertical ink span),
+ * or flat horizontal edge border strip — never a real printed digit or letter.
+ */
+export function isEmptyOrHalftoneGridArtifactInPixels(luma: LumaImage, x0: number, y0: number, x1: number, y1: number): boolean {
+  const lx0 = Math.max(0, Math.floor(x0));
+  const lx1 = Math.min(luma.width, Math.ceil(x1));
+  const ly0 = Math.max(0, Math.floor(y0));
+  const ly1 = Math.min(luma.height, Math.ceil(y1));
+  if (lx1 <= lx0 || ly1 <= ly0) return true;
+  let darkCount = 0, minX = lx1, maxX = lx0 - 1, minY = ly1, maxY = ly0 - 1;
+  const rowHasDark: boolean[] = [];
+  for (let py = ly0; py < ly1; py += 1) {
+    const off = py * luma.width;
+    let has = false;
+    for (let px = lx0; px < lx1; px += 1) {
+      if ((luma.data[off + px] ?? 255) < 200) {
+        darkCount += 1;
+        has = true;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+    }
+    rowHasDark.push(has);
+  }
+  if (darkCount < 4) return true;
+  const gw = maxX - minX + 1;
+  const gh = maxY - minY + 1;
+  if (gh >= 12) {
+    let emptyRows = 0;
+    for (let py = minY; py <= maxY; py += 1) if (!rowHasDark[py - ly0]) emptyRows += 1;
+    if (emptyRows / gh >= 0.4) return true;
+  }
+  if (ly1 - ly0 >= 20 && gh <= 8 && gw >= (lx1 - lx0) * 0.75) return true;
+  return false;
+}
+
+/**
+ * Pure pixel-physics proof that an OCR run overlapping verified opaque black bars has
+ * ZERO dark ink pixels outside those bars (pure OCR bar-edge hallucination, e.g. Tesseract reading
+ * the left edge of stacked redaction bars as "PL").
+ */
+export function hasNoInkOutsideVerifiedBars(
+  luma: LumaImage,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  barsPt: readonly { readonly x: number; readonly y: number; readonly w: number; readonly h: number }[],
+  scaleX: number,
+  scaleY: number,
+): boolean {
+  const lx0 = Math.max(0, Math.floor(x0));
+  const lx1 = Math.min(luma.width, Math.ceil(x1));
+  const ly0 = Math.max(0, Math.floor(y0));
+  const ly1 = Math.min(luma.height, Math.ceil(y1));
+  if (lx1 <= lx0 || ly1 <= ly0) return true;
+  const pxBars = barsPt.map((b) => ({
+    x0: b.x * scaleX - 1.5,
+    y0: b.y * scaleY - 1.5,
+    x1: (b.x + b.w) * scaleX + 1.5,
+    y1: (b.y + b.h) * scaleY + 1.5,
+  }));
+  let insideDark = 0;
+  let outsideDark = 0;
+  for (let py = ly0; py < ly1; py += 1) {
+    const off = py * luma.width;
+    for (let px = lx0; px < lx1; px += 1) {
+      if ((luma.data[off + px] ?? 255) >= 200) continue;
+      if (pxBars.some((b) => px >= b.x0 && px <= b.x1 && py >= b.y0 && py <= b.y1)) {
+        insideDark += 1;
+        continue;
+      }
+      outsideDark += 1;
+      if (outsideDark >= 4) return false;
+    }
+  }
+  return insideDark >= 20;
 }

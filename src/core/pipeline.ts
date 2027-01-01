@@ -123,7 +123,6 @@ async function verifyCandidate(
   ocr: OcrEngine,
   pages: readonly PageData[],
   spans: readonly RedactionSpan[],
-  redactEin: boolean,
   outputNer?: { readonly adapter: OnnxNerAdapter; readonly tokenizer: UnigramTokenizer },
 ) {
   let barsVerified = candidate.visualBarsVerified;
@@ -166,7 +165,6 @@ async function verifyCandidate(
 
   // Output witness receives ONLY final output raster surfaces + verified bar positions (zero detector spans/values!).
   const closure = await auditOutputPixels(encodedPages(), ocr, {
-    redactEin,
     expectedPageCount: pages.length,
     ...(outputNer !== undefined ? { ner: outputNer } : {}),
   });
@@ -203,10 +201,12 @@ export async function redactPdf(
   adapters: PipelineAdapters,
   options: RedactOptions = {},
 ): Promise<RedactResult> {
-  const redactEin = options.redactEin ?? false;
   const ocrMode = options.ocrMode ?? 'auto';
   const enableNer = options.enableNer ?? true;
-  const checkInk = options.checkInk ?? true;
+  // Compulsory ink checking: deleted from public RedactOptions; even an untyped runtime override
+  // `{ checkInk: false }` can never disable burn ink checking or mint PrivacyClear (kills P1-06).
+  const runtimeCheckInk = (options as { readonly checkInk?: unknown }).checkInk;
+  const checkInkPassed = runtimeCheckInk !== false;
   const shouldVerifyPixels = options.verifyOutputPixels ?? true;
 
   const engine = adapters.ocrEngine ?? (adapters.ocr && asOcrEngine(adapters.ocr));
@@ -232,23 +232,24 @@ export async function redactPdf(
   }
 
   // Freeze immutable preservation obligations BEFORE any detector or burner runs.
-  const obligations = freezePreservationObligations(pages, { redactEin });
+  const obligations = freezePreservationObligations(pages);
 
   const allProtected: ProtectedSpan[] = [];
   const pageTokensByPage = new Map<number, readonly PageToken[]>();
   const issuerTokensByPage = new Map<number, ReadonlySet<number>>();
   for (const page of pages) {
     pageTokensByPage.set(page.pageIndex, page.tokens);
-    issuerTokensByPage.set(page.pageIndex, collectIssuerOwnedTokenIndices(page, redactEin));
+    issuerTokensByPage.set(page.pageIndex, collectIssuerOwnedTokenIndices(page));
     for (const ps of detectProtectedSpans(page)) allProtected.push(ps);
   }
 
+  options.onProgress?.('detect', 'Scanning identifiers and freezing financial preservation obligations...');
   const rawCandidates: RedactionSpan[] = [];
   const ambiguousPages = new Set<number>();
   let barcodeCounter = 0;
   for (const page of pages) {
-    for (const s of detectPatternSpans(page, { redactEin })) rawCandidates.push(s);
-    const spatial = inspectSpatialFields(page, { redactEin });
+    for (const s of detectPatternSpans(page)) rawCandidates.push(s);
+    const spatial = inspectSpatialFields(page);
     rawCandidates.push(...spatial.spans);
     if (spatial.ambiguous) ambiguousPages.add(page.pageIndex);
     for (const bb of page.barcodeBoxes ?? []) {
@@ -326,6 +327,7 @@ export async function redactPdf(
   let rejectedFindings: RedactionSpan[] = [];
 
   for (let attempt = 0; attempt <= 1; attempt += 1) {
+    if (attempt === 0) options.onProgress?.('burn', 'Rasterizing candidate pages and applying redaction masks...');
     burned = await burnAndRebuildPdf(
       sourcePdfBytes,
       pages,
@@ -333,13 +335,13 @@ export async function redactPdf(
       allProtected,
       adapters.pdf,
       adapters.canvas,
-      checkInk,
+      true,
       obligations.frozenValueKeys,
     );
     postEncodeBarsVerified = burned.visualBarsVerified;
     if (!ocr) break;
 
-    const closure = await verifyCandidate(burned, adapters, ocr, pages, finalSpans, redactEin, outputNer);
+    const closure = await verifyCandidate(burned, adapters, ocr, pages, finalSpans, outputNer);
     postEncodeBarsVerified = closure.barsVerified;
     pixelIssues = closure.issues;
     unverifiedPixelPages = closure.unverifiedPages;
@@ -377,8 +379,9 @@ export async function redactPdf(
   }
   if (!burned) throw new Error('Missing burn result.');
 
+  options.onProgress?.('audit', 'Running independent post-burn output audit...');
   // Pure output-only document witness (zero detector/input/burner inputs).
-  const docInspection = await inspectOutputDocument(burned.pdfBytes, redactEin, adapters.pdf);
+  const docInspection = await inspectOutputDocument(burned.pdfBytes, adapters.pdf, pages.length);
   const burnedKeys = collectBurnedTokenKeys(pages, finalSpans, burned.visuallyOccludedProtectedTokens);
   // Reconcile ledger & preservation strictly against IMMUTABLE frozen obligations + actual final output survival.
   const ledger = reconcileLedger(obligations, burnedKeys, docInspection.outPages);
@@ -397,6 +400,12 @@ export async function redactPdf(
     ambiguousOcrPages,
     ...(inspectedPixelPages !== undefined ? { inspectedPixelPages } : {}),
     visuallyOccludedProtectedTokens: burned.visuallyOccludedProtectedTokens,
+    inputAmountReads: obligations.amountReads,
+    burnedTokenKeys: burnedKeys,
+    pageTransforms: burned.pageTransforms,
+    emittedTokenBoxes: burned.emittedTokenBoxes,
+    pageRuleSegmentsByPage: new Map(pages.filter((p) => (p.ruleSegments?.length ?? 0) > 0).map((p) => [p.pageIndex, p.ruleSegments!])),
+    ocrPages: new Set(ocrOutcome.ocrPages),
   });
 
   const counts = emptyCountsByCategory();
@@ -432,7 +441,7 @@ export async function redactPdf(
     imageOnlyUnscannedPages: ocrOutcome.imageOnlyUnscannedPages,
     nerUsed,
     nerStatus,
-    redactEin,
+    redactEin: true,
     formTypesDetected,
     formsByPage,
     formFloorMisses,
@@ -452,6 +461,6 @@ export async function redactPdf(
     imageDecodeErrorPages: mergedDecodeErrorPages,
     documentInspectFailed,
     hasXfa,
-    checkInk,
+    checkInk: checkInkPassed,
   });
 }

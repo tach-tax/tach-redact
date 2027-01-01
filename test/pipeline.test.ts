@@ -45,16 +45,14 @@ describe('End-to-end Zero-Leak + Tax-Preservation redaction pipeline', () => {
       expect(outRaw).not.toContain(secret);
     }
 
-    for (const preserved of ['$185,400.00', '$38,210.50', '$23,000.00', '$14,200.00', '$42,500.00', '$1,601.60', '$14,890.00', 'RSU', 'CASDI', 'CA', '12-3456789']) {
+    for (const preserved of ['$185,400.00', '$38,210.50', '$23,000.00', '$14,200.00', '$42,500.00', '$1,601.60', '$14,890.00', 'RSU', 'CASDI', 'CA']) {
       expect(outText).toContain(preserved);
     }
+    expect(outText).not.toContain('12-3456789');
+    expect(res.report.countsByCategory.EIN).toBeGreaterThanOrEqual(1);
 
-    const resWithEin = await redactPdfBufferNode(input, { redactEin: true, ocrMode: 'never' });
-    expect(resWithEin.report.countsByCategory.EIN).toBeGreaterThanOrEqual(1);
-    expect(resWithEin.report.selfAudit.leakedValueCount).toBe(0);
-    const { extractedText: outWithEin } = await burnForTestInspection(input, { redactEin: true, ocrMode: 'never' });
-    expect(outWithEin).not.toContain('12-3456789');
-    expect(outWithEin).toContain('$185,400.00');
+    expect(res.report.redactEin).toBe(true);
+    expect(outText).toContain('$185,400.00');
   });
 
   it('Multi-page 1099-B with unlabelled all-digit CUSIPs goes to honest privacyUncertain review and withholds export', async () => {

@@ -72,7 +72,7 @@ describe('Empirically verified financial brand allowlist & two-tier legal-entity
       { text: 'JOHN A SMITH REVOCABLE TRUST', x: 40, y: 86 },
       { text: 'Recipient: William Blair   SSN: 000-44-5566', x: 40, y: 120 },
     ]);
-    const spatial = detectSpatialSpans(page, { redactEin: false });
+    const spatial = detectSpatialSpans(page);
     const prot = detectProtectedSpans(page);
     const enforced = enforceZeroCorruption(spatial, prot, new Map([[0, page.tokens]]));
     const names = enforced.accepted.filter((s) => s.category === 'NAME').map((s) => s.value);

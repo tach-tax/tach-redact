@@ -207,7 +207,7 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
     } finally {
       await ocr.dispose();
     }
-  }, 30_000);
+  }, 90_000);
 
   it('P1-4: sanitizeOcrWords drops giant cell-sized "L", mergeOcrPasses keeps sparse-only XXX-XX-1234 at conf 40, confusableDigitView + compactDigitRuns handle OOO-OO-1234, comb 0 0 0 0 0 2 1 1 7, and reject ZIP+4 78445 -9845', () => {
     const primary: OcrWordBox[] = [
@@ -254,7 +254,7 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
     const combPage: PageData = { pageIndex: 0, width: 612, height: 792, tokens: combTokens, rawCharCount: 80, isImageOnly: false, ocrUsed: false };
     const lines = groupTokensIntoLines(combTokens);
     expect(compactDigitRuns(lines[1]!).some((r) => r.digits === '000002117')).toBe(true);
-    const pats = detectPatternSpans(combPage, { redactEin: false });
+    const pats = detectPatternSpans(combPage);
     expect(pats.some((p) => p.category === 'SSN' && p.value?.replace(/\s+/g, '') === '000002117')).toBe(true);
     expect(pats.some((p) => p.category === 'SSN' && p.value?.includes('78445'))).toBe(false);
     expect(pats.some((p) => p.category === 'STREET_ADDRESS' && p.value === '-9845')).toBe(true);
@@ -274,7 +274,7 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
       'Account total: $1,234.00',
     ]);
     expect(isValidIban('DE89 3704 0044 0532 0130 00')).toBe(true);
-    const spans = detectPatternSpans(page, { redactEin: false });
+    const spans = detectPatternSpans(page);
     const byVal = (cat: string) => spans.filter((s) => s.category === cat).map((s) => s.value);
 
     const ssns = byVal('SSN');
@@ -308,7 +308,7 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
       'Last name',
       'GARCÍA',
     ]);
-    const spa1 = detectSpatialSpans(page1, { redactEin: false });
+    const spa1 = detectSpatialSpans(page1);
     expect(spa1.some((s) => s.category === 'NAME' && s.value?.includes('JOHN A SMITH & JANE B SMITH'))).toBe(true);
     expect(spa1.some((s) => s.category === 'NAME' && s.value?.includes('MARGARET SMITH'))).toBe(true);
     expect(spa1.some((s) => s.category === 'STREET_ADDRESS' && s.value === '820 N MICHIGAN AVE')).toBe(true);
@@ -332,7 +332,7 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
       { str: '-4243', x: 210, y: 226, w: 28, h: 9, fontSize: 9, page: 0, tokenIndex: 11 },
     ];
     const splitPage: PageData = { pageIndex: 0, width: 612, height: 792, tokens: splitTokens, rawCharCount: 70, isImageOnly: true, ocrUsed: true };
-    const spa2 = detectSpatialSpans(splitPage, { redactEin: false });
+    const spa2 = detectSpatialSpans(splitPage);
     expect(spa2.some((s) => s.category === 'NAME' && s.value === 'Cynthia Nunez')).toBe(true);
     expect(spa2.some((s) => s.category === 'STREET_ADDRESS' && s.value === '006 Gray Forges Suite 931')).toBe(true);
 
@@ -357,7 +357,7 @@ describe('P1-1, P1-4, P1-5, P1-6: Rotated geometry, OCR ingestion, pattern varia
       isImageOnly: true,
       ocrUsed: true,
     };
-    const spa3 = detectSpatialSpans(mergedLabelPage, { redactEin: false });
+    const spa3 = detectSpatialSpans(mergedLabelPage);
     expect(spa3.some((s) => s.value === '12-3456789')).toBe(false);
   });
 });

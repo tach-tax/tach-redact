@@ -51,6 +51,15 @@ function collectPropagationTargets(seedSpans: readonly RedactionSpan[]): Propaga
       continue;
     }
 
+    if (span.category === 'EIN') {
+      const d9 = span.value.replace(/\D/g, '');
+      if (d9.length === 9) {
+        addTarget('EIN', [`${d9.slice(0, 2)}-${d9.slice(2)}`]);
+        targets.push({ category: 'EIN', pattern: new RegExp(String.raw`(?<![\p{L}\d$,.])${d9}(?![\p{L}\d,.])`, 'gu') });
+      }
+      continue;
+    }
+
     if (span.category === 'ACCOUNT_NUMBER') {
       const compact = rawWords.join('');
       const digits = (compact.match(/\d/g) ?? []).length;

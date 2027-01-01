@@ -240,12 +240,3 @@ export function collectPdfPaths(root: string): string[] {
 export function checkJsonOutput(target: string, input: string, force: boolean): void {
   validateOutputDestination(target, input, force, 'JSON output');
 }
-
-export function writeJsonOutput(target: string, input: string, force: boolean, value: unknown): void {
-  checkJsonOutput(target, input, force);
-  publishFileAtomic(resolve(target), JSON.stringify(value, null, 2) + '\n', {
-    encoding: 'utf8',
-    force,
-    label: 'JSON output',
-  });
-}

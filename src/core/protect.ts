@@ -120,7 +120,7 @@ const KNOWN_TICKERS = new Set<string>([
   'UBER', 'ABNB', 'PLTR', 'SNOW', 'COIN', 'SQ', 'SHOP', 'PYPL', 'COST', 'WMT', 'DIS', 'NKE',
 ]);
 
-const DOLLAR_RE = /^\(?[-+]?\$?\d{1,3}(?:,\d{3})+(?:\.\d{2,4})?\)?$|^\(?[-+]?\$\d+(?:\.\d{1,4})?\)?$|^\(?[-+]?\d+\.\d{2}\)?$/;
+const DOLLAR_RE = /^\(?[-−+]?(?:US)?\$?\d{1,3}(?:,\d{3})+(?:\.\d{2,4})?\)?$|^\(?[-−+]?(?:US)?\$\d+(?:\.\d{1,4})?\)?$|^\(?[-−+]?\d+\.\d{2}\)?$/i;
 const DECIMAL_QTY_RE = /^[-+]?\d{1,3}(?:,\d{3})*\.\d{1,8}$|^\d+\.\d{3,8}$/;
 const PERCENT_RE = /^[-+]?\d+(?:\.\d+)?%$/;
 const DATE_NUMERIC_RE = /^(?:0?[1-9]|1[0-2])[/-](?:0?[1-9]|[12]\d|3[01])[/-](?:\d{2}|\d{4})$|^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
@@ -628,7 +628,7 @@ export function detectProtectedSpans(page: PageData): ProtectedSpan[] {
       const tok = line.tokens[i];
       if (tok === undefined) continue;
       if (!DOLLAR_RE.test(tok.str)) {
-        for (const m of tok.str.matchAll(/\(?[-+]?\$\d+(?:,\d{3})*(?:\.\d+)?\)?/g)) {
+        for (const m of tok.str.matchAll(/\(?[-−+]?(?:US)?\$\d+(?:,\d{3})*(?:\.\d+)?\)?/gi)) {
           const { bbox, textRange, tokenIndices, value } = selection(page, [{
             tokenIndex: tok.tokenIndex, start: m.index, end: m.index + m[0].length,
           }]);
@@ -638,6 +638,21 @@ export function detectProtectedSpans(page: PageData): ProtectedSpan[] {
       const classified = classifySingleTokenProtection(tok, i, lineLower, isTabular, line.tokens);
       if (classified !== null) {
         addProtectedSpan(spans, page.pageIndex, classified.kind, classified.tier, [tok], tok.str);
+        if (classified.kind === 'DOLLAR' && i > 0) {
+          const prev = line.tokens[i - 1]!;
+          const gapPrev = tok.x - (prev.x + prev.w);
+          if (gapPrev >= -2 && gapPrev <= Math.max(tok.fontSize * 1.8, 16) && /^(?:usd|us\$|\$|[-−(])$/i.test(prev.str.trim())) {
+            addProtectedSpan(spans, page.pageIndex, 'DOLLAR', 'HARD', [prev], prev.str);
+            if (i > 1) {
+              const prev2 = line.tokens[i - 2]!;
+              const gap2 = prev.x - (prev2.x + prev2.w);
+              const p1 = prev.str.trim(), p2 = prev2.str.trim();
+              if (gap2 >= -2 && gap2 <= Math.max(tok.fontSize * 1.8, 16) && ((/^[-−(]$/.test(p1) && /^(?:usd|us\$|\$)$/i.test(p2)) || (/^(?:usd|us\$|\$)$/i.test(p1) && /^[-−(]$/.test(p2)))) {
+                addProtectedSpan(spans, page.pageIndex, 'DOLLAR', 'HARD', [prev2], prev2.str);
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -698,7 +713,7 @@ function isAllowedProtectedOverride(candidate: RedactionSpan, prot: ProtectedSpa
   if (
     candidate.category === 'ACCOUNT_NUMBER' &&
     (candidate.source === 'spatial' || candidate.anchorLabel !== undefined) &&
-    (prot.kind === 'SHARE_COUNT' || prot.kind === 'CUSIP' || prot.kind === 'ISIN')
+    (prot.kind === 'SHARE_COUNT' || prot.kind === 'CUSIP' || prot.kind === 'ISIN' || (prot.kind === 'DOLLAR' && !prot.label.includes('$')))
   ) {
     return true;
   }

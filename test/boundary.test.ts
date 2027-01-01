@@ -1,34 +1,38 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { builtinModules } from 'node:module';
 import { basename, join, resolve } from 'node:path';
+import { parseSync } from 'rolldown/utils';
 import { describe, expect, it } from 'vitest';
 
 const SRC_DIR = resolve(import.meta.dirname, '../src');
 const CORE_DIR = resolve(import.meta.dirname, '../src/core');
 const BROWSER_DIR = resolve(import.meta.dirname, '../src/browser');
 
-const FORBIDDEN_CORE_IMPORTS: readonly RegExp[] = [
-  /from\s+['"]node:/,
-  /from\s+['"](?:fs|path|os|process|child_process|crypto|buffer|url|stream|util|http|https|net|tls|worker_threads)['"]/,
-  /from\s+['"]onnxruntime-node['"]/,
-  /from\s+['"]@napi-rs\/canvas['"]/,
-  /from\s+['"]tesseract\.js['"]/,
-  /from\s+['"]\.\.\/cli\//,
-];
-
-const FORBIDDEN_BROWSER_IMPORTS: readonly RegExp[] = [
-  /from\s+['"]node:/,
-  /from\s+['"](?:fs|path|os|process|child_process|crypto|buffer|url|stream|util|http|https|net|tls|worker_threads)['"]/,
-  /from\s+['"]onnxruntime-node['"]/,
-  /from\s+['"]@napi-rs\/canvas['"]/,
-  /from\s+['"]\.\.\/cli\//,
-];
-
-const FORBIDDEN_GLOBALS: readonly RegExp[] = [
-  /\bprocess\.env\b/,
-  /\bprocess\.cwd\b/,
-  /\bBuffer\.from\b/,
-  /\bBuffer\.alloc\b/,
-];
+const NODE_BUILTINS = new Set<string>(builtinModules.flatMap((m) => [m, `node:${m}`]));
+const FORBIDDEN_CORE_PACKAGES = new Set<string>([
+  'onnxruntime-node',
+  '@napi-rs/canvas',
+  'tesseract.js',
+]);
+const FORBIDDEN_BROWSER_PACKAGES = new Set<string>([
+  'onnxruntime-node',
+  '@napi-rs/canvas',
+]);
+const FORBIDDEN_NODE_GLOBALS = new Set<string>([
+  'process',
+  'Buffer',
+  '__dirname',
+  '__filename',
+  'require',
+]);
+const FORBIDDEN_NETWORK_GLOBALS = new Set<string>([
+  'fetch',
+  'XMLHttpRequest',
+  'WebSocket',
+  'sendBeacon',
+  'EventSource',
+  'WebTransport',
+]);
 
 function listTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -40,95 +44,197 @@ function listTsFiles(dir: string): string[] {
   return out.sort();
 }
 
-/** Strips line and block comments cleanly while preserving string literals. */
-function stripTsComments(src: string): string {
-  let out = '';
-  let i = 0;
-  let quote: string | null = null;
-  while (i < src.length) {
-    const ch = src[i]!;
-    const next = src[i + 1];
-    if (quote !== null) {
-      out += ch;
-      if (ch === '\\' && next !== undefined) {
-        out += next;
-        i += 2;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      i += 1;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      while (i < src.length && src[i] !== '\n') i += 1;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
-      i += 2;
-      out += ' ';
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
+interface AstNode {
+  readonly type?: string;
+  readonly [key: string]: unknown;
 }
 
-/** Extracts static imports/exports, dynamic imports, imported bindings, and property accesses outside comments. */
-function collectModuleDependencies(filePath: string): {
+function walkAst(node: unknown, parent: AstNode | null, parentKey: string, visit: (n: AstNode, p: AstNode | null, k: string) => void): void {
+  if (node === null || node === undefined || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) walkAst(item, parent, parentKey, visit);
+    return;
+  }
+  const astNode = node as AstNode;
+  if (typeof astNode.type === 'string') {
+    visit(astNode, parent, parentKey);
+  }
+  for (const [k, v] of Object.entries(astNode)) {
+    if (k === 'type' || k === 'start' || k === 'end') continue;
+    walkAst(v, typeof astNode.type === 'string' ? astNode : parent, k, visit);
+  }
+}
+
+export interface ModuleAstInfo {
   readonly runtimeSpecifiers: readonly string[];
   readonly specifiers: readonly string[];
   readonly importedNames: readonly string[];
   readonly propertyAccesses: readonly string[];
-} {
-  const code = stripTsComments(readFileSync(filePath, 'utf8'));
+  readonly identifierRefs: readonly string[];
+  readonly memberCalls: readonly string[];
+}
+
+/** Real TypeScript AST dependency & reference extractor (immune to minification, whitespace, comments, or string tricks). */
+function analyzeModuleAst(filePath: string, sourceOverride?: string): ModuleAstInfo {
+  const src = sourceOverride ?? readFileSync(filePath, 'utf8');
+  const parsed = parseSync(filePath, src);
+  if (parsed.errors.length > 0) {
+    throw new Error(`AST parse failed for ${filePath}: ${parsed.errors.map((e) => e.message).join('; ')}`);
+  }
+
   const runtimeSpecifiers: string[] = [];
   const specifiers: string[] = [];
   const importedNames: string[] = [];
   const propertyAccesses: string[] = [];
+  const identifierRefs: string[] = [];
+  const memberCalls: string[] = [];
 
-  // Static import / export ... from '...'
-  for (const m of code.matchAll(/\b(?:import|export)\s+(type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g)) {
-    const isTypeOnly = m[1] !== undefined;
-    const clause = m[2] ?? '';
-    const spec = m[3]!;
-    specifiers.push(spec);
-    if (!isTypeOnly) runtimeSpecifiers.push(spec);
-    for (const brace of clause.matchAll(/\{([^}]*)\}/g)) {
-      for (const item of (brace[1] ?? '').split(',')) {
-        const cleaned = item.trim().replace(/^type\s+/, '').split(/\s+as\s+/)[0]?.trim();
-        if (cleaned && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(cleaned)) importedNames.push(cleaned);
-      }
+  const TS_VALUE_WRAPPER_TYPES = new Set(['TSAsExpression', 'TSSatisfiesExpression', 'TSNonNullExpression', 'TSTypeAssertion', 'TSInstantiationExpression']);
+  const isTypePosition = (parent: AstNode | null, key: string): boolean => {
+    if (parent === null) return false;
+    if (parent.type && TS_VALUE_WRAPPER_TYPES.has(parent.type)) return key !== 'expression';
+    if (parent.type?.startsWith('TS')) return true;
+    if (key === 'typeAnnotation' || key === 'returnType' || key === 'typeParameters' || key === 'typeArguments') return true;
+    return false;
+  };
+  const staticKeyName = (n: AstNode | undefined, computed: boolean): string | null => {
+    if (!n) return null;
+    if (!computed && n.type === 'Identifier' && typeof n.name === 'string') return n.name;
+    if (n.type === 'Literal' && typeof n.value === 'string') return n.value;
+    if (n.type === 'TemplateLiteral') {
+      const exprs = n.expressions as readonly unknown[] | undefined;
+      const quasis = n.quasis as readonly { readonly value?: { readonly cooked?: string; readonly raw?: string } }[] | undefined;
+      if ((!exprs || exprs.length === 0) && quasis && quasis.length === 1) return quasis[0]?.value?.cooked ?? quasis[0]?.value?.raw ?? null;
     }
-  }
-  // Side-effect import '...'
-  for (const m of code.matchAll(/\bimport\s+['"]([^'"]+)['"]/g)) {
-    specifiers.push(m[1]!);
-    runtimeSpecifiers.push(m[1]!);
-  }
-  // Dynamic import('...')
-  for (const m of code.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-    specifiers.push(m[1]!);
-    runtimeSpecifiers.push(m[1]!);
-  }
-  // Property accesses (.foo) outside string literals
-  const noStrings = code.replace(/(["'`])(?:\\[\s\S]|(?!\1)[^\\])*\1/g, '""');
-  for (const m of noStrings.matchAll(/\.([A-Za-z_$][A-Za-z0-9_$]*)\b/g)) {
-    propertyAccesses.push(m[1]!);
-  }
-  return { runtimeSpecifiers, specifiers, importedNames, propertyAccesses };
+    return null;
+  };
+
+  walkAst(parsed.program, null, '', (node, parent, key) => {
+    if (node.type === 'ImportDeclaration') {
+      const source = (node.source as { readonly value?: unknown } | undefined)?.value;
+      if (typeof source === 'string') {
+        specifiers.push(source);
+        const declTypeOnly = node.importKind === 'type';
+        const specs = (node.specifiers as readonly AstNode[] | undefined) ?? [];
+        const hasRuntimeSpec = specs.length === 0 || specs.some((sp) => sp.importKind !== 'type');
+        if (!declTypeOnly && hasRuntimeSpec) runtimeSpecifiers.push(source);
+        for (const sp of specs) {
+          const imported = sp.imported as { readonly name?: unknown } | undefined;
+          const local = sp.local as { readonly name?: unknown } | undefined;
+          if (typeof imported?.name === 'string') importedNames.push(imported.name);
+          else if (typeof local?.name === 'string') importedNames.push(local.name);
+        }
+      }
+      return;
+    }
+
+    if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
+      const source = (node.source as { readonly value?: unknown } | undefined)?.value;
+      if (typeof source === 'string') {
+        specifiers.push(source);
+        const declTypeOnly = node.exportKind === 'type';
+        const specs = (node.specifiers as readonly AstNode[] | undefined) ?? [];
+        const hasRuntimeSpec = node.type === 'ExportAllDeclaration' || specs.length === 0 || specs.some((sp) => sp.exportKind !== 'type');
+        if (!declTypeOnly && hasRuntimeSpec) runtimeSpecifiers.push(source);
+      }
+      return;
+    }
+
+    if (node.type === 'ImportExpression') {
+      const srcNode = node.source as { readonly type?: string; readonly value?: unknown } | undefined;
+      const spec = srcNode?.type === 'Literal' && typeof srcNode.value === 'string' ? srcNode.value : '<dynamic>';
+      specifiers.push(spec);
+      runtimeSpecifiers.push(spec);
+      return;
+    }
+
+    if (node.type === 'CallExpression') {
+      const callee = node.callee as AstNode | undefined;
+      if (callee?.type === 'Identifier' && callee.name === 'require') {
+        const arg0 = (node.arguments as readonly AstNode[] | undefined)?.[0];
+        const spec = arg0?.type === 'Literal' && typeof arg0.value === 'string' ? arg0.value : '<dynamic-require>';
+        specifiers.push(spec);
+        runtimeSpecifiers.push(spec);
+      }
+      return;
+    }
+
+    if (node.type === 'MemberExpression') {
+      const propName = staticKeyName(node.property as AstNode | undefined, node.computed === true);
+      let obj = node.object as AstNode | undefined;
+      while (obj && (obj.type === 'ParenthesizedExpression' || (obj.type && TS_VALUE_WRAPPER_TYPES.has(obj.type)))) obj = obj.expression as AstNode | undefined;
+      if (propName !== null) {
+        propertyAccesses.push(propName);
+        if (obj?.type === 'Identifier' && typeof obj.name === 'string') {
+          memberCalls.push(`${obj.name}.${propName}`);
+        }
+      }
+      return;
+    }
+
+    if (node.type === 'Property' && parent?.type === 'ObjectPattern') {
+      const keyName = staticKeyName(node.key as AstNode | undefined, node.computed === true);
+      if (keyName !== null) propertyAccesses.push(keyName);
+      return;
+    }
+
+    if (node.type === 'Identifier' && typeof node.name === 'string') {
+      if (isTypePosition(parent, key)) return;
+      if (
+        (parent?.type === 'MemberExpression' && key === 'property' && parent.computed !== true) ||
+        (parent?.type === 'Property' && key === 'key' && parent.computed !== true) ||
+        (parent?.type === 'PropertyDefinition' && key === 'key' && parent.computed !== true) ||
+        (parent?.type === 'MethodDefinition' && key === 'key' && parent.computed !== true) ||
+        (parent?.type === 'ImportSpecifier' || parent?.type === 'ImportDefaultSpecifier' || parent?.type === 'ImportNamespaceSpecifier') ||
+        (parent?.type === 'ExportSpecifier') ||
+        (parent?.type === 'VariableDeclarator' && key === 'id') ||
+        (parent?.type === 'FunctionDeclaration' && key === 'id') ||
+        (parent?.type === 'ClassDeclaration' && key === 'id') ||
+        (parent?.type === 'LabeledStatement' && key === 'label')
+      ) {
+        return;
+      }
+      identifierRefs.push(node.name);
+    }
+  });
+
+  return { runtimeSpecifiers, specifiers, importedNames, propertyAccesses, identifierRefs, memberCalls };
 }
 
-describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)', () => {
-  it('outputWitness.ts, outputAudit.ts, and pdfStructure.ts NEVER transitively import detector, zoning, protection-policy, or exemption modules, and enforce output-only data boundaries', () => {
+function isForbiddenSpecifier(spec: string, forbiddenPkgs: ReadonlySet<string>): boolean {
+  if (spec.startsWith('node:') || NODE_BUILTINS.has(spec)) return true;
+  if (forbiddenPkgs.has(spec)) return true;
+  if (spec.includes('/cli/') || spec.endsWith('/cli')) return true;
+  return false;
+}
+
+describe('@tach-tax/redact v0.4.1 architectural hard boundaries (real TypeScript AST-enforced)', () => {
+  it('AST network extractor catches computed property access, destructuring, and TSAsExpression casts (Opus P1-9)', () => {
+    const computedFetch = analyzeModuleAst('synthetic.ts', "globalThis['fetch']('https://x');");
+    expect(computedFetch.propertyAccesses).toContain('fetch');
+    const tplFetch = analyzeModuleAst('synthetic.ts', "globalThis[`fetch`]('https://x');");
+    expect(tplFetch.propertyAccesses).toContain('fetch');
+    const destructFetch = analyzeModuleAst('synthetic.ts', 'const { fetch: f } = globalThis; f(u);');
+    expect(destructFetch.propertyAccesses).toContain('fetch');
+    const castWs = analyzeModuleAst('synthetic.ts', 'new (WebSocket as typeof globalThis.WebSocket)(u);');
+    expect(castWs.identifierRefs).toContain('WebSocket');
+  });
+
+  it('AST extractor catches minified/whitespace-free runtime imports while ignoring type-only imports (Astra P1-05)', () => {
+    const sample = [
+      `import {} from'./patterns.ts';`,
+      `import type { RedactionSpan } from './types.ts';`,
+      `export { foo } from'./spatial.ts';`,
+      `const x = import('./ledger.ts');`,
+      `// import './burn.ts';`,
+      `const s = "import './protect.ts'";`,
+    ].join('\n');
+    const ast = analyzeModuleAst('virtual.ts', sample);
+    expect(ast.runtimeSpecifiers).toEqual(['./patterns.ts', './spatial.ts', './ledger.ts']);
+    expect(ast.specifiers).toEqual(['./patterns.ts', './types.ts', './spatial.ts', './ledger.ts']);
+  });
+
+  it('outputWitness.ts, witnessChecks.ts, outputAudit.ts, and pdfStructure.ts NEVER transitively import detector, zoning, protection-policy, or exemption modules, and enforce output-only data boundaries', () => {
     const forbiddenModules = [
       'patterns',
       'spatial',
@@ -143,9 +249,10 @@ describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)',
       'ocr.ts',
       'pageZones',
       'visualRules',
+      'tokenClass',
+      'disclosurePolicy',
     ];
 
-    // Full transitive RUNTIME import closure (BFS) from each witness entrypoint.
     const collectTransitive = (startFile: string): string[] => {
       const visited = new Set<string>();
       const queue: string[] = [startFile];
@@ -154,7 +261,7 @@ describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)',
         const cur = queue.shift()!;
         if (visited.has(cur)) continue;
         visited.add(cur);
-        const { runtimeSpecifiers } = collectModuleDependencies(cur);
+        const { runtimeSpecifiers } = analyzeModuleAst(cur);
         for (const spec of runtimeSpecifiers) {
           allSpecs.push(`${basename(cur)} -> ${spec}`);
           if (spec.startsWith('./') || spec.startsWith('../')) {
@@ -168,7 +275,7 @@ describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)',
       return allSpecs;
     };
 
-    for (const witnessFile of ['outputWitness.ts', 'outputAudit.ts', 'pdfStructure.ts']) {
+    for (const witnessFile of ['outputWitness.ts', 'witnessChecks.ts', 'outputAudit.ts', 'pdfStructure.ts']) {
       const fullPath = join(CORE_DIR, witnessFile);
       const closure = collectTransitive(fullPath);
       const violations: string[] = [];
@@ -183,18 +290,23 @@ describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)',
       expect(violations).toEqual([]);
     }
 
-    // Strict data-boundary check: witness interfaces must NOT accept detector spans, redactedValues, or burner expectations!
-    const witnessSrc = stripTsComments(readFileSync(join(CORE_DIR, 'outputWitness.ts'), 'utf8'));
-    const auditSrc = stripTsComments(readFileSync(join(CORE_DIR, 'outputAudit.ts'), 'utf8'));
-    expect(witnessSrc).not.toMatch(/\bredactedValues\b|\bapprovedSpans\b|\bexpectedPreservedProtectedTokens\b/);
-    expect(auditSrc).not.toMatch(/\bapprovedSpans\b|\bRedactionSpan\b|\bexpectedPreservedProtectedTokens\b|\bvisibleInputProtectedTokens\b/);
+    const witnessAst = analyzeModuleAst(join(CORE_DIR, 'outputWitness.ts'));
+    const auditAst = analyzeModuleAst(join(CORE_DIR, 'outputAudit.ts'));
+    for (const forbiddenId of ['redactedValues', 'approvedSpans', 'expectedPreservedProtectedTokens']) {
+      expect(witnessAst.identifierRefs).not.toContain(forbiddenId);
+      expect(witnessAst.propertyAccesses).not.toContain(forbiddenId);
+    }
+    for (const forbiddenId of ['approvedSpans', 'RedactionSpan', 'expectedPreservedProtectedTokens', 'visibleInputProtectedTokens']) {
+      expect(auditAst.identifierRefs).not.toContain(forbiddenId);
+      expect(auditAst.importedNames).not.toContain(forbiddenId);
+      expect(auditAst.propertyAccesses).not.toContain(forbiddenId);
+    }
   });
 
   it('assurance.ts takes ZERO coordinates and ZERO layout geometry (AST-enforced)', () => {
     const assurancePath = join(CORE_DIR, 'assurance.ts');
-    const { specifiers, importedNames, propertyAccesses } = collectModuleDependencies(assurancePath);
+    const { specifiers, importedNames, propertyAccesses } = analyzeModuleAst(assurancePath);
 
-    // Must not import geometry, spatial, forms, or any coordinate type
     for (const spec of specifiers) {
       expect(spec).not.toMatch(/geometry|spatial|forms|pageZones|visualRules|burn|protect|patterns|labelRules/i);
     }
@@ -206,14 +318,17 @@ describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)',
     }
   });
 
-  it('ZERO pageZones.ts, visualRules.ts, or legacy coupled audit.ts files exist in src/', () => {
+  it('ZERO legacy or structured-tax-extraction files exist in src/ (v0.5.0 redaction-first)', () => {
     const allFiles = listTsFiles(SRC_DIR).map((f) => basename(f));
-    expect(allFiles).not.toContain('pageZones.ts');
-    expect(allFiles).not.toContain('visualRules.ts');
-    expect(allFiles).not.toContain('audit.ts');
+    for (const forbidden of [
+      'pageZones.ts', 'visualRules.ts', 'audit.ts',
+      'prepare.ts', 'formCells.ts', 'manifestAnchors.ts', 'formManifests.ts', 'yearRoles.ts',
+    ]) {
+      expect(allFiles).not.toContain(forbidden);
+    }
   });
 
-  it('every new/rewritten v0.4.0 module stays small and deep (< 500 lines)', () => {
+  it('every new/rewritten v0.4.x module stays small and deep (<= 500 lines)', () => {
     const boundedModules = [
       'src/core/captions.ts',
       'src/core/tokenClass.ts',
@@ -222,11 +337,19 @@ describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)',
       'src/core/labelRules.ts',
       'src/core/pdfStructure.ts',
       'src/core/outputWitness.ts',
+      'src/core/witnessChecks.ts',
       'src/core/outputAudit.ts',
       'src/core/assurance.ts',
       'src/core/finalize.ts',
       'src/core/workerProtocol.ts',
       'src/core/pipeline.ts',
+      'src/core/moneySyntax.ts',
+      'src/core/amountOwnership.ts',
+      'src/core/signInk.ts',
+      'src/core/amountReconciliation.ts',
+      'src/core/displayedAmount.ts',
+
+      'src/core/formFooters.ts',
       'src/cli/fsSafety.ts',
     ];
     for (const rel of boundedModules) {
@@ -236,58 +359,71 @@ describe('@tach-tax/redact v0.4.0 architectural hard boundaries (AST-enforced)',
   });
 });
 
-describe('@tach-tax/redact runtime-neutral browser boundary', () => {
-  it('src/core imports ZERO Node built-ins or Node-only native packages', () => {
+describe('@tach-tax/redact runtime-neutral browser boundary (AST-enforced)', () => {
+  it('src/core imports ZERO Node built-ins or Node-only native packages and references ZERO Node globals', () => {
     const files = listTsFiles(CORE_DIR);
     expect(files.length).toBeGreaterThanOrEqual(8);
 
     const violations: string[] = [];
     for (const file of files) {
-      const content = readFileSync(file, 'utf8');
-      for (const re of FORBIDDEN_CORE_IMPORTS) {
-        if (re.test(content)) violations.push(`${file}: matched forbidden import ${re.source}`);
+      const ast = analyzeModuleAst(file);
+      for (const spec of ast.specifiers) {
+        if (isForbiddenSpecifier(spec, FORBIDDEN_CORE_PACKAGES)) {
+          violations.push(`${file}: forbidden import "${spec}"`);
+        }
       }
-      for (const re of FORBIDDEN_GLOBALS) {
-        if (re.test(content)) violations.push(`${file}: matched forbidden Node global ${re.source}`);
+      for (const ref of ast.identifierRefs) {
+        if (FORBIDDEN_NODE_GLOBALS.has(ref)) {
+          violations.push(`${file}: forbidden Node global "${ref}"`);
+        }
       }
     }
     expect(violations).toEqual([]);
   });
 
-  it('src/browser imports ZERO Node built-ins or Node-only native packages', () => {
+  it('src/browser imports ZERO Node built-ins or Node-only native packages and references ZERO Node globals', () => {
     const files = listTsFiles(BROWSER_DIR);
     expect(files.length).toBeGreaterThanOrEqual(5);
 
     const violations: string[] = [];
     for (const file of files) {
-      const content = readFileSync(file, 'utf8');
-      for (const re of FORBIDDEN_BROWSER_IMPORTS) {
-        if (re.test(content)) violations.push(`${file}: matched forbidden import ${re.source}`);
+      const ast = analyzeModuleAst(file);
+      for (const spec of ast.specifiers) {
+        if (isForbiddenSpecifier(spec, FORBIDDEN_BROWSER_PACKAGES)) {
+          violations.push(`${file}: forbidden import "${spec}"`);
+        }
       }
-      for (const re of FORBIDDEN_GLOBALS) {
-        if (re.test(content)) violations.push(`${file}: matched forbidden Node global ${re.source}`);
+      for (const ref of ast.identifierRefs) {
+        if (FORBIDDEN_NODE_GLOBALS.has(ref)) {
+          violations.push(`${file}: forbidden Node global "${ref}"`);
+        }
       }
     }
     expect(violations).toEqual([]);
   });
 });
 
-describe('@tach-tax/redact core/browser zero-network invariant', () => {
-  it('forbids direct network calls (fetch, XMLHttpRequest, WebSocket, sendBeacon) in src/core and src/browser', () => {
-    const coreFiles = listTsFiles(CORE_DIR);
-    const browserFiles = listTsFiles(BROWSER_DIR);
-    const forbidden = /\b(?:fetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon)\b/;
+describe('@tach-tax/redact core/browser zero-network invariant (AST-enforced)', () => {
+  it('forbids direct network calls (fetch, XMLHttpRequest, WebSocket, sendBeacon, EventSource, WebTransport) in src/core and src/browser', () => {
+    const files = [...listTsFiles(CORE_DIR), ...listTsFiles(BROWSER_DIR)];
     const hits: string[] = [];
-    for (const file of [...coreFiles, ...browserFiles]) {
-      const src = readFileSync(file, 'utf8');
-      if (forbidden.test(src)) hits.push(file);
+    for (const file of files) {
+      const ast = analyzeModuleAst(file);
+      for (const ref of ast.identifierRefs) {
+        if (FORBIDDEN_NETWORK_GLOBALS.has(ref)) hits.push(`${file}: ${ref}`);
+      }
+      for (const prop of ast.propertyAccesses) {
+        if (FORBIDDEN_NETWORK_GLOBALS.has(prop)) hits.push(`${file}: .${prop}`);
+      }
     }
     expect(hits).toEqual([]);
   });
 });
 
-it('keeps the OCR contract free of runtime dependencies and engine imports', () => {
-  const source = readFileSync(join(CORE_DIR, 'ocrEngine.ts'), 'utf8');
-  expect(source).not.toMatch(/\bimport(?!\s+type\b)|\bexport\s+(?:\*|\{)[^;]*\bfrom\b/);
-  expect(source).not.toMatch(/tesseract|@pdf-lib\/upng/i);
+it('keeps the OCR contract free of runtime dependencies and engine imports (AST-enforced)', () => {
+  const ast = analyzeModuleAst(join(CORE_DIR, 'ocrEngine.ts'));
+  expect(ast.runtimeSpecifiers).toEqual([]);
+  for (const spec of ast.specifiers) {
+    expect(spec).not.toMatch(/tesseract|@pdf-lib\/upng/i);
+  }
 });

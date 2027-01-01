@@ -14,6 +14,7 @@ import {
   type PDFPage,
 } from 'pdf-lib';
 import { projectSurvivingPage, type SurvivingPage } from './document.ts';
+import type { OutputPageTransform } from './displayedAmount.ts';
 import {
   asRasterBBox,
   asUprightBBox,
@@ -90,7 +91,7 @@ export function toWinAnsiSafe(input: string): string {
     const code = input.charCodeAt(i);
     if (code >= 0x20 && code <= 0x7e) {
       out += input[i]!;
-    } else if (code === 0x2013 || code === 0x2014 || code === 0x2212) {
+    } else if ((code >= 0x2010 && code <= 0x2015) || code === 0x2212 || code === 0xfe58 || code === 0xfe63 || code === 0xff0d) {
       out += '-';
     } else if (code === 0x2018 || code === 0x2019) {
       out += "'";
@@ -349,6 +350,8 @@ function drawCleanInvisibleTextLayer(
   pageHeight: number,
   survivingTokens: readonly PageToken[],
   markers: readonly PageToken[],
+  origKeyBySurvivorIdx?: ReadonlyMap<number, string>,
+  emittedTokenBoxes?: Map<string, BBox>,
 ): void {
   outPage.pushOperators(pushGraphicsState(), setTextRenderingMode(TextRenderingMode.Invisible));
 
@@ -391,6 +394,19 @@ function drawCleanInvisibleTextLayer(
       const xPos = Math.max(0, Math.min(pageWidth - 4, runMinX));
       const pdfY = Math.max(1, Math.min(pageHeight - 4, pageHeight - (first.y + first.h * 0.85)));
       outPage.drawText(text, { x: xPos, y: pdfY, size, font: helvetica });
+      if (origKeyBySurvivorIdx !== undefined && emittedTokenBoxes !== undefined) {
+        const spaceW = helvetica.widthOfTextAtSize(' ', size);
+        let curX = xPos;
+        const topY = Math.max(0, pageHeight - pdfY - size);
+        for (let ti = 0; ti < run.length; ti += 1) {
+          const rt = run[ti]!;
+          const part = toWinAnsiSafe(rt.str).trim();
+          const partW = Math.max(1, helvetica.widthOfTextAtSize(part, size));
+          const origKey = origKeyBySurvivorIdx.get(rt.tokenIndex);
+          if (origKey !== undefined) emittedTokenBoxes.set(origKey, { x: curX, y: topY, w: partW, h: size });
+          curX += partW + spaceW;
+        }
+      }
     }
   }
 
@@ -433,6 +449,8 @@ export interface BurnOutput {
   readonly survivingPages: readonly SurvivingPage[];
   readonly burnedBarsByPage: ReadonlyMap<number, readonly RasterBBox[]>;
   readonly burnedSkewByPage: ReadonlyMap<number, number>;
+  readonly pageTransforms: ReadonlyMap<number, OutputPageTransform>;
+  readonly emittedTokenBoxes: ReadonlyMap<string, BBox>;
   readonly visuallyOccludedProtectedCount: number;
   readonly visuallyOccludedProtectedTokens: ReadonlySet<PageToken>;
   readonly imageDecodeFailedPages: readonly number[];
@@ -512,6 +530,8 @@ export async function burnAndRebuildPdf(
   const survivingPages: SurvivingPage[] = [];
   const burnedBarsByPage = new Map<number, RasterBBox[]>();
   const burnedSkewByPage = new Map<number, number>();
+  const pageTransforms = new Map<number, OutputPageTransform>();
+  const emittedTokenBoxes = new Map<string, BBox>();
   const visuallyOccludedProtectedTokens = new Set<PageToken>();
   const imageDecodeFailedPages: number[] = [];
 
@@ -816,10 +836,19 @@ export async function burnAndRebuildPdf(
         return asRasterBBox({ x: rotated.x * sx, y: rotated.y * sy, w: rotated.w * sx, h: rotated.h * sy });
       };
       burnedBarsByPage.set(page.pageIndex, painted.map((b) => project(b, false)));
+      pageTransforms.set(page.pageIndex, {
+        pageWidth,
+        pageHeight,
+        rotationDeg: rotDeg,
+        skewDeg: skew,
+        surfaceWidth: surface.width,
+        surfaceHeight: surface.height,
+      });
 
       // Both masks and tokens undergo the same rigid deskew. Intersect them in
       // their shared local frame, never their enlarged axis-aligned output hulls.
       const survivingTokens: PageToken[] = [];
+      const origKeyBySurvivorIdx = new Map<number, string>();
       for (const tok of visibleTokens) {
         const box = toRaster(bboxFromToken(tok));
         const protectedToken = protectedFragments.has(tok);
@@ -837,6 +866,7 @@ export async function burnAndRebuildPdf(
           bboxIntersects(tok, span.bbox))) continue;
         const rect = project(visible);
         if (!bboxIntersects(rect, { x: 0, y: 0, w: pageWidth, h: pageHeight })) continue;
+        origKeyBySurvivorIdx.set(survivingTokens.length, `${page.pageIndex}:${tok.tokenIndex}`);
         survivingTokens.push({
           ...rect, page: page.pageIndex, tokenIndex: survivingTokens.length, str: tok.str,
           fontSize: tok.fontSize, angleDeg: (tok.angleDeg ?? 0) - rotDeg + skew,
@@ -846,7 +876,7 @@ export async function burnAndRebuildPdf(
         });
       }
 
-      survivingPages.push(projectSurvivingPage(page.pageIndex, pageWidth, pageHeight, survivingTokens));
+      survivingPages.push(projectSurvivingPage(page.pageIndex, pageWidth, pageHeight, survivingTokens, page.ocrUsed, rotDeg, page.ruleSegments));
       const markers: PageToken[] = masks.flatMap(({ categories }, index) => {
         const rect = project(painted[index]!);
         return categories.map((category) => ({
@@ -865,7 +895,7 @@ export async function burnAndRebuildPdf(
         await image.embed();
         outPage.drawImage(image, { x: 0, y: 0, width: pageWidth, height: pageHeight });
       }
-      drawCleanInvisibleTextLayer(outPage, helvetica, pageWidth, pageHeight, survivingTokens, markers);
+      drawCleanInvisibleTextLayer(outPage, helvetica, pageWidth, pageHeight, survivingTokens, markers, origKeyBySurvivorIdx, emittedTokenBoxes);
       pageTexts.push(buildLinePreservingText([...survivingTokens, ...markers], new Set()));
     } finally {
       surface.dispose?.();
@@ -885,6 +915,8 @@ export async function burnAndRebuildPdf(
     survivingPages: Object.freeze(survivingPages),
     burnedBarsByPage,
     burnedSkewByPage,
+    pageTransforms,
+    emittedTokenBoxes,
     visuallyOccludedProtectedCount: visuallyOccludedProtectedTokens.size,
     visuallyOccludedProtectedTokens,
     imageDecodeFailedPages,

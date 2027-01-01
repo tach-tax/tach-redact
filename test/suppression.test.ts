@@ -100,7 +100,7 @@ describe('P0-5: Protection & allowlist lists never veto anchored or uncorroborat
       expect(outText).toContain('$500.00');
       expect(outText).toContain('CA');
       expect(outText).toContain('2025');
-      expect(outText).toContain('12-3456789');
+      expect(outText).not.toContain('12-3456789');
     }
   }, 180_000);
 

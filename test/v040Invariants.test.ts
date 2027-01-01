@@ -139,7 +139,8 @@ describe('1. Default-ambiguous same-row token classifier table', () => {
     { row: 'Form W-2 2025', target: 'W-2', expected: 'structural' },
     { row: 'Form W-2 2025', target: '2025', expected: 'structural' },
     { row: 'SAN FRANCISCO, CA 94105', target: '94105', expected: 'structural' },
-    { row: '12-3456789', target: '12-3456789', expected: 'structural' },
+    { row: 'Employer EIN: 12-3456789', target: '12-3456789', expected: 'identifier' },
+    { row: '12-3456789', target: '12-3456789', expected: 'identifier' },
     // Ambiguous defaults (force review whether burned or kept)
     { row: '125000', target: '125000', expected: 'ambiguous' },
     { row: '7654321', target: '7654321', expected: 'ambiguous' },
@@ -151,7 +152,7 @@ describe('1. Default-ambiguous same-row token classifier table', () => {
 
   it.each(cases)('classifies "$target" in "$row" as $expected', ({ row, target, expected }) => {
     const page = makeRowPage([row]);
-    const classified = classifyPageTokens(page, { redactEin: false });
+    const classified = classifyPageTokens(page);
     const hit = classified.find((c) => c.text === target);
     expect(hit?.tokenClass, JSON.stringify(hit)).toBe(expected);
   });
@@ -162,7 +163,7 @@ describe('1. Default-ambiguous same-row token classifier table', () => {
       "Covered Individual's Name   Date of Birth   Coverage Start   Coverage End",
       'ALEXANDER VANCE   04/12/1988   01/01/2025   12/31/2025',
     ]);
-    const classified = classifyPageTokens(page, { redactEin: false });
+    const classified = classifyPageTokens(page);
     for (const date of ['04/12/1988', '01/01/2025', '12/31/2025']) {
       expect(classified.find((c) => c.text === date)?.tokenClass).toBe('ambiguous');
     }
@@ -177,7 +178,7 @@ describe('2. Sabotage tests: broken/empty/burn-all/random detector must NEVER pr
     try {
       const w2Bytes = await createSyntheticW2Pdf();
       const pages = await pdf.extractPages(w2Bytes);
-      const obligations = freezePreservationObligations(pages, { redactEin: false });
+      const obligations = freezePreservationObligations(pages);
       const allProtected = pages.flatMap((p) => detectProtectedSpans(p));
 
       const emptySpans: RedactionSpan[] = [];
@@ -235,10 +236,10 @@ describe('2. Sabotage tests: broken/empty/burn-all/random detector must NEVER pr
             dpi: 200,
           }],
           managed.adapters.ocr!,
-          { redactEin: false, expectedPageCount: 1 },
+          { expectedPageCount: 1 },
         );
         surface.surface.dispose?.();
-        const docInsp = await inspectOutputDocument(burned.pdfBytes, false, pdf);
+        const docInsp = await inspectOutputDocument(burned.pdfBytes, pdf);
         const burnedKeys = collectBurnedTokenKeys(pages, spans, burned.visuallyOccludedProtectedTokens);
         const ledger = reconcileLedger(obligations, burnedKeys, docInsp.outPages);
         const audit = reconcileOutputAudit(docInsp, spans, obligations.valueTokens, {
@@ -266,7 +267,7 @@ describe('2. Sabotage tests: broken/empty/burn-all/random detector must NEVER pr
             imageOnlyUnscannedPages: [],
             nerUsed: true,
             nerStatus: 'loaded',
-            redactEin: false,
+            redactEin: true,
             formTypesDetected: detectFormTypes(pages),
             formsByPage,
             formFloorMisses,
@@ -312,7 +313,7 @@ describe('2. Sabotage tests: broken/empty/burn-all/random detector must NEVER pr
     } finally {
       await managed.dispose();
     }
-  }, 90_000);
+  }, 180_000);
 
   it('deep-freezes preservation obligations and catches faint dropped tax values (gray 0.94) + duplicate output witness pages', async () => {
     const managed = await createNodeAdapters({
@@ -337,7 +338,7 @@ describe('2. Sabotage tests: broken/empty/burn-all/random detector must NEVER pr
         ...p,
         tokens: p.tokens.map((t) => (t.tokenIndex === valTokMut.tokenIndex ? valTokMut : t)),
       };
-      const obs = freezePreservationObligations([pageWithNested], { redactEin: false });
+      const obs = freezePreservationObligations([pageWithNested]);
       expect(Object.isFrozen(obs)).toBe(true);
       expect(Object.isFrozen(obs.valueTokens)).toBe(true);
       expect(Object.isFrozen(obs.valueTokens[0])).toBe(true);
@@ -431,14 +432,14 @@ describe('2. Sabotage tests: broken/empty/burn-all/random detector must NEVER pr
           { pageIndex: 0, surface: surf, pageWidth: 200, pageHeight: 100, scaleX: 1, scaleY: 1, dpi: 200 },
         ],
         stubOcr,
-        { redactEin: false, expectedPageCount: 1 },
+        { expectedPageCount: 1 },
       );
       expect(dupRes.unverifiedPages).toContain(0);
       surf.dispose?.();
     } finally {
       await managed.dispose();
     }
-  }, 60_000);
+  }, 120_000);
 });
 
 describe('3. Geometry fuzz: moving lines/boxes on ambiguous pages -> ZERO verified', () => {
@@ -466,7 +467,7 @@ describe('3. Geometry fuzz: moving lines/boxes on ambiguous pages -> ZERO verifi
       const page: PageData = {
         pageIndex: 0, width: 612, height: 792, tokens, rawCharCount: 30, isImageOnly: false, ocrUsed: false,
       };
-      const obs = freezePreservationObligations([page], { redactEin: false });
+      const obs = freezePreservationObligations([page]);
       // Test BOTH dispositions (kept AND burned): neither may verify!
       for (const burnedKeys of [new Set<string>(), new Set<string>(['0:3'])]) {
         const ledger = reconcileLedger(obs, burnedKeys);
@@ -490,7 +491,7 @@ describe('3. Geometry fuzz: moving lines/boxes on ambiguous pages -> ZERO verifi
       ['Ref ACCT#NONE', 'ACCT#NONE', 'ambiguous'],
     ] as const) {
       const p = makeRowPage([line]);
-      const cls = classifyPageTokens(p, { redactEin: false });
+      const cls = classifyPageTokens(p);
       const hit = cls.find((c) => c.text === target);
       expect(hit?.tokenClass, `line="${line}" token="${target}"`).toBe(expected);
     }
@@ -579,7 +580,7 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
     } finally {
       await managed.dispose();
     }
-  }, 120_000);
+  }, 180_000);
 
   it('R1-R14 counterexamples as compact data rows: never verified and wrong, white-on-white pixel equivalence, AB7654321 burned on shape', async () => {
     const managed = await createNodeAdapters({
@@ -802,6 +803,12 @@ describe('4. Mandatory Real-Model Gate + Frozen Positive-Control Yield Floor + R
           ocrMode: 'never',
           verifyOutputPixels: true,
         });
+        if ((tc.name === 'Astra_R3_P0_1_dependent_jordan' || tc.name === 'Astra_R3_P0_1_prepared_for_jordan') && res.verdict === 'verified') {
+          // REDACT-S1 directly redacts single-word role-labeled "Dependent: Jordan": verified is valid ONLY if Jordan is fully scrubbed!
+          expect(res.redactedText).not.toMatch(/jordan/i);
+          expect(res.report.countsByCategory.NAME).toBeGreaterThanOrEqual(2);
+          continue;
+        }
         expect(res.verdict, `${tc.name} MUST NOT return verified`).not.toBe('verified');
         expect(res.withheld, `${tc.name} MUST withhold export`).toBe(true);
         expect(

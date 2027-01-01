@@ -32,13 +32,11 @@ export async function burnForTestInspection(
     readonly adapters?: PipelineAdapters;
   } = {},
 ): Promise<{ readonly pdfBytes: Uint8Array; readonly redactedText: string; readonly extractedText: string }> {
-  const redactEin = opts.redactEin ?? false;
   const ocrMode = opts.ocrMode ?? 'auto';
   const enableNer = opts.enableNer ?? false;
   const managed = opts.adapters
     ? null
     : await createNodeAdapters({
-        redactEin,
         ocrMode,
         enableNer,
         ocrEngine: opts.ocrEngine ?? 'tesseract',
@@ -56,16 +54,16 @@ export async function burnForTestInspection(
       adapters.canvas,
       engine,
     );
-    const obligations = freezePreservationObligations(pages, { redactEin });
+    const obligations = freezePreservationObligations(pages);
     const allProtected = pages.flatMap((p) => detectProtectedSpans(p));
     const pageTokensByPage = new Map(pages.map((p) => [p.pageIndex, p.tokens]));
-    const issuerTokensByPage = new Map(pages.map((p) => [p.pageIndex, collectIssuerOwnedTokenIndices(p, redactEin)]));
+    const issuerTokensByPage = new Map(pages.map((p) => [p.pageIndex, collectIssuerOwnedTokenIndices(p)]));
 
     const rawCandidates: RedactionSpan[] = [];
     let bc = 0;
     for (const page of pages) {
-      rawCandidates.push(...detectPatternSpans(page, { redactEin }));
-      rawCandidates.push(...inspectSpatialFields(page, { redactEin }).spans);
+      rawCandidates.push(...detectPatternSpans(page));
+      rawCandidates.push(...inspectSpatialFields(page).spans);
       for (const bb of page.barcodeBoxes ?? []) {
         rawCandidates.push({
           id: `bc_p${page.pageIndex}_${bc++}`,

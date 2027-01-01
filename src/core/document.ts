@@ -1,4 +1,4 @@
-import type { BBox, PageToken } from './types.ts';
+import type { BBox, PageToken, RotationDegrees, RuleSegment } from './types.ts';
 
 export type { AuditedDocument } from './finalize.ts';
 
@@ -16,6 +16,9 @@ export interface SurvivingPage {
   readonly width: number;
   readonly height: number;
   readonly tokens: readonly SurvivingToken[];
+  readonly ocrUsed?: boolean;
+  readonly rotationDeg?: RotationDegrees;
+  readonly ruleSegments?: readonly RuleSegment[];
 }
 
 /** Copy the allowlist explicitly. Never retain a PageToken, even as the rect. */
@@ -24,6 +27,9 @@ export function projectSurvivingPage(
   width: number,
   height: number,
   survivors: readonly PageToken[],
+  ocrUsed?: boolean,
+  rotationDeg?: RotationDegrees,
+  ruleSegments?: readonly RuleSegment[],
 ): SurvivingPage {
   const tokens = survivors.map((t): SurvivingToken => {
     if (t.provenance === 'annot' || t.invisibleText || t.occludedByLaterPaint) {
@@ -36,5 +42,6 @@ export function projectSurvivingPage(
       source: t.provenance === 'ocr' ? 'ocr' : 'text',
     });
   });
-  return Object.freeze({ pageIndex, width, height, tokens: Object.freeze(tokens) });
+  const frozenRules = ruleSegments && ruleSegments.length > 0 ? Object.freeze(ruleSegments.map((r) => Object.freeze({ ...r }))) : undefined;
+  return Object.freeze({ pageIndex, width, height, tokens: Object.freeze(tokens), ...(ocrUsed ? { ocrUsed: true } : {}), ...(rotationDeg !== undefined && rotationDeg !== 0 ? { rotationDeg } : {}), ...(frozenRules ? { ruleSegments: frozenRules } : {}) });
 }

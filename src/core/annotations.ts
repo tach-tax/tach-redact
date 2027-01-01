@@ -1,5 +1,5 @@
 import type { RawTextItem } from './geometry.ts';
-import type { BBox } from './types.ts';
+import type { BBox, RuleSegment } from './types.ts';
 
 export interface PdfViewportLike {
   readonly transform: readonly number[];
@@ -384,6 +384,7 @@ export interface VectorOutlinedGlyphStats {
   readonly curvedGlyphSubpaths: number;
   readonly hasVectorOutlinedText: boolean;
   readonly hasUnparseableOps: boolean;
+  readonly ruleSegments: readonly RuleSegment[];
 }
 
 /**
@@ -399,7 +400,7 @@ export function computeVectorOutlinedGlyphStats(
   textBoxes: readonly BBox[],
 ): VectorOutlinedGlyphStats {
   if (ops.constructPath === undefined) {
-    return { glyphSubpaths: 0, curvedGlyphSubpaths: 0, hasVectorOutlinedText: false, hasUnparseableOps: true };
+    return { glyphSubpaths: 0, curvedGlyphSubpaths: 0, hasVectorOutlinedText: false, hasUnparseableOps: true, ruleSegments: [] };
   }
 
   const paintOps = new Set<number>();
@@ -419,14 +420,23 @@ export function computeVectorOutlinedGlyphStats(
     if (op !== undefined) paintOps.add(op);
   }
   if (paintOps.size === 0) {
-    return { glyphSubpaths: 0, curvedGlyphSubpaths: 0, hasVectorOutlinedText: false, hasUnparseableOps: true };
+    return { glyphSubpaths: 0, curvedGlyphSubpaths: 0, hasVectorOutlinedText: false, hasUnparseableOps: true, ruleSegments: [] };
   }
 
   let ctm: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
   const stack: [number, number, number, number, number, number][] = [];
+  const strokeOps = new Set<number>();
+  for (const op of [ops.stroke, ops.closeStroke, ops.fillStroke, ops.eoFillStroke, ops.closeFillStroke, ops.closeEOFillStroke]) {
+    if (op !== undefined) strokeOps.add(op);
+  }
+  const visiblePaintOps = new Set<number>();
+  for (const op of [ops.fill, ops.eoFill, ops.fillStroke, ops.eoFillStroke, ops.closeFillStroke, ops.closeEOFillStroke, ops.stroke, ops.closeStroke]) {
+    if (op !== undefined) visiblePaintOps.add(op);
+  }
   let glyphSubpaths = 0;
   let curvedGlyphSubpaths = 0;
   let hasUnparseableOps = false;
+  const ruleSegments: RuleSegment[] = [];
 
   const finishSubpath = (
     minX: number,
@@ -436,9 +446,9 @@ export function computeVectorOutlinedGlyphStats(
     lineCount: number,
     curveCount: number,
     m: readonly number[],
+    paintOp: number,
   ): void => {
     if (!Number.isFinite(minX)) return;
-    if (curveCount === 0 && lineCount <= 4) return;
     const a = m[0] ?? 1;
     const b = m[1] ?? 0;
     const c = m[2] ?? 0;
@@ -457,6 +467,23 @@ export function computeVectorOutlinedGlyphStats(
     const by = Math.min(y0, y1, y2, y3);
     const bw = Math.max(x0, x1, x2, x3) - bx;
     const bh = Math.max(y0, y1, y2, y3) - by;
+    if (curveCount === 0 && lineCount <= 4) {
+      if (visiblePaintOps.has(paintOp)) {
+        if (bh <= 3.5 && bw >= 24) {
+          ruleSegments.push({ orientation: 'h', pos: by + bh * 0.5, start: bx, end: bx + bw });
+        } else if (bw <= 3.5 && bh >= 14) {
+          ruleSegments.push({ orientation: 'v', pos: bx + bw * 0.5, start: by, end: by + bh });
+        } else if (strokeOps.has(paintOp) && lineCount >= 3 && bw >= 24 && bh >= 12) {
+          ruleSegments.push(
+            { orientation: 'h', pos: by, start: bx, end: bx + bw },
+            { orientation: 'h', pos: by + bh, start: bx, end: bx + bw },
+            { orientation: 'v', pos: bx, start: by, end: by + bh },
+            { orientation: 'v', pos: bx + bw, start: by, end: by + bh },
+          );
+        }
+      }
+      return;
+    }
     if (bw < 0.5 || bw > 45 || bh < 2 || bh > 45) return;
 
     for (const tb of textBoxes) {
@@ -533,7 +560,7 @@ export function computeVectorOutlinedGlyphStats(
         const cmd = maybeBuf[j];
         j += 1;
         if (cmd === 0) {
-          finishSubpath(minX, minY, maxX, maxY, lineCount, curveCount, m);
+          finishSubpath(minX, minY, maxX, maxY, lineCount, curveCount, m, paintOp);
           minX = Number.POSITIVE_INFINITY;
           minY = Number.POSITIVE_INFINITY;
           maxX = Number.NEGATIVE_INFINITY;
@@ -568,7 +595,7 @@ export function computeVectorOutlinedGlyphStats(
           break;
         }
       }
-      finishSubpath(minX, minY, maxX, maxY, lineCount, curveCount, m);
+      finishSubpath(minX, minY, maxX, maxY, lineCount, curveCount, m, paintOp);
     }
   }
 
@@ -578,7 +605,7 @@ export function computeVectorOutlinedGlyphStats(
       curvedGlyphSubpaths >= VECTOR_GLYPH_MIN_CURVED_SUBPATHS) ||
     glyphSubpaths >= VECTOR_GLYPH_MIN_POLYGONAL_SUBPATHS;
 
-  return { glyphSubpaths, curvedGlyphSubpaths, hasVectorOutlinedText, hasUnparseableOps };
+  return { glyphSubpaths, curvedGlyphSubpaths, hasVectorOutlinedText, hasUnparseableOps, ruleSegments };
 }
 
 export interface TextOpVisibilityRecord {

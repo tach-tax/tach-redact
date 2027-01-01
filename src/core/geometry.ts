@@ -596,3 +596,66 @@ export function estimatePageSkewDegrees(tokens: readonly PageToken[]): number {
   }
   return Math.round(coarseMed * 10) / 10;
 }
+
+/** Splits a visual text line into contiguous horizontal column segments separated by wide gaps. */
+export function splitLineIntoSegments(line: TextLine): readonly (readonly PageToken[])[] {
+  if (line.tokens.length === 0) return [];
+  const segs: PageToken[][] = [[line.tokens[0]!]];
+  for (let i = 1; i < line.tokens.length; i += 1) {
+    const prev = line.tokens[i - 1]!;
+    const cur = line.tokens[i]!;
+    if (readingGapBetweenTokens(prev, cur) > Math.max(prev.fontSize * 2.5, 22)) {
+      segs.push([cur]);
+    } else {
+      segs[segs.length - 1]!.push(cur);
+    }
+  }
+  return segs;
+}
+
+/**
+ * Returns the caption text in the horizontal header column directly above `tok` (within 28pt), if any.
+ * - Splits header lines on tight column gaps (>= 11pt) so adjacent headers like `PAYER'S TIN` and
+ *   `RECIPIENT'S TIN` 14pt apart NEVER merge into one caption (Opus P0-2).
+ * - Skips any segment above that ALREADY carries a populated numeric/ID value (e.g. `Employer's EIN 12-3456789`
+ *   above `98-7654321`) so a value row above never authorizes an unrelated ID on the row below (Opus P0-2).
+ */
+export function columnCaptionAbove(lines: readonly TextLine[], lineIdx: number, tok: PageToken): string {
+  const maxDy = Math.max(tok.h * 3.0, 28);
+  const tokCx = tok.x + tok.w * 0.5;
+  for (let k = lineIdx - 1; k >= Math.max(0, lineIdx - 3); k -= 1) {
+    const prev = lines[k]!;
+    const dy = tok.y - (prev.y + prev.h);
+    if (dy < -4) continue;
+    if (dy > maxDy * (lineIdx - k > 1 ? 1.5 : 1)) break;
+    // Split on tight header-column gap (>= 1.05x font / 9pt) so adjacent 14pt-separated headers NEVER merge (Codex P0-1).
+    const hdrSegs: PageToken[][] = prev.tokens.length > 0 ? [[prev.tokens[0]!]] : [];
+    for (let i = 1; i < prev.tokens.length; i += 1) {
+      const a = prev.tokens[i - 1]!;
+      const b = prev.tokens[i]!;
+      if (readingGapBetweenTokens(a, b) >= Math.max(a.fontSize * 1.05, 9)) hdrSegs.push([b]);
+      else hdrSegs[hdrSegs.length - 1]!.push(b);
+    }
+    let bestSeg: PageToken[] | undefined;
+    let bestDist = Infinity;
+    for (const seg of hdrSegs) {
+      const sMin = seg[0]!.x;
+      const sMax = seg[seg.length - 1]!.x + seg[seg.length - 1]!.w;
+      if (sMin > tok.x + tok.w + 10 || sMax < tok.x - 10) continue;
+      const sCx = (sMin + sMax) * 0.5;
+      const dist = Math.min(Math.abs(sMin - tok.x), Math.abs(sCx - tokCx));
+      if (dist < bestDist) { bestDist = dist; bestSeg = seg; }
+    }
+    if (bestSeg === undefined) continue;
+    const text = bestSeg.map((t) => t.str).join(' ');
+    // If segment above has EIN/SSN/currency OR mixes letters+value (e.g. "Employer's EIN 12-3456789"), stop!
+    if (/\[REDACTED/i.test(text) || /\d{2}-\d{7}|\d{3}-\d{2}-\d{4}|\$\d/.test(text)) return '';
+    if (/\d{4,}|\d{1,3}(?:,\d{3})+|\d+\.\d+/.test(text)) {
+      if (/\p{L}{2}/u.test(text)) return '';
+      // Pure value row in a multi-row column (e.g. row 1 under "Participant ID") -> keep scanning up for column header!
+      continue;
+    }
+    return text;
+  }
+  return '';
+}

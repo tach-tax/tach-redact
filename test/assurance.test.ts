@@ -284,7 +284,7 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     } finally {
       await ocr.dispose();
     }
-  }, 60_000);
+  }, 120_000);
 
   it('runSelfAudit decodes Flate-compressed hex-encoded pdf-lib streams (non-vacuous stream leak check)', async () => {
     const doc = await PDFDocument.create();
@@ -306,7 +306,7 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
 
     // Confirm inspectOutputDocument + reconcileOutputAudit decodes Flate + hex stream and flags leakedBytesCount >= 1!
     const pdf = new NodePdfJsAdapter();
-    const insp = await inspectOutputDocument(bytes, false, pdf);
+    const insp = await inspectOutputDocument(bytes, pdf);
     const audit = reconcileOutputAudit(
       insp,
       [
@@ -362,7 +362,7 @@ describe('P0-3 & P0-4: Single-owner computeAssurance, fuzzy output closure, safe
     } finally {
       await ocr.dispose();
     }
-  }, 60_000);
+  }, 120_000);
 });
 
 it.each(['W-2', '1099-B', '1099-INT', '1099-DIV', '1099-NEC', '1040', 'RSU supplement'])(

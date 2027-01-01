@@ -1,5 +1,7 @@
 import type { OcrEngine } from './ocrEngine.ts';
 import type { AuditedDocument } from './document.ts';
+import type { AmountRead } from './displayedAmount.ts';
+import type { PrivacyClear } from './finalize.ts';
 import type { UprightBBox } from './geometry.ts';
 
 /**
@@ -193,6 +195,13 @@ export interface PageCoverage {
   readonly unreadHandwritingRegions?: number;
 }
 
+export interface RuleSegment {
+  readonly orientation: 'h' | 'v';
+  readonly pos: number;
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface PageData {
   readonly pageIndex: number;
   readonly width: number;
@@ -218,6 +227,9 @@ export interface PageData {
   readonly barcodeBoxes?: readonly UprightBBox[];
   readonly ocrMeanConfidence?: number;
   readonly coverage?: PageCoverage;
+  readonly explainedWidgetTokens?: readonly PageToken[];
+  readonly amountReads?: readonly AmountRead[];
+  readonly ruleSegments?: readonly RuleSegment[];
 }
 
 export interface ProtectedSpan {
@@ -283,6 +295,7 @@ export type AssuranceReasonCode =
   | 'OUTPUT_PIXEL_REBURN'
   | 'IDENTIFIER_REJECTED_BY_PROTECTION'
   | 'PROTECTED_TOKEN_DROPPED'
+  | 'UNRESOLVED_AMOUNT_SIGN'
   | 'UNVERIFIED_RESIDUAL_CONTENT'
   | 'XFA_UNSUPPORTED';
 
@@ -308,6 +321,8 @@ export interface ExpectedPersonRow {
   readonly role: 'taxpayer' | 'spouse' | 'dependent';
   readonly yMin: number;
   readonly yMax: number;
+  readonly xMin?: number;
+  readonly xMax?: number;
   readonly requireTin: boolean;
   readonly requireName?: boolean;
 }
@@ -346,6 +361,8 @@ export interface SelfAuditResult {
   readonly protectedTokensInput: number;
   readonly protectedTokensPreserved: number;
   readonly protectedTokensExpected?: number;
+  readonly unresolvedSignCount?: number;
+  readonly amountSignMismatches?: number;
   readonly visualBarsVerified: boolean;
   readonly issues: readonly string[];
 }
@@ -356,7 +373,7 @@ export interface RedactionReport {
   readonly imageOnlyUnscannedPages: readonly number[];
   readonly nerUsed: boolean;
   readonly nerStatus?: 'loaded' | 'disabled' | 'unavailable';
-  readonly redactEin: boolean;
+  readonly redactEin: true;
   readonly formTypesDetected: readonly string[];
   readonly formsByPage?: readonly PageFormInstance[];
   readonly formFloorMisses?: readonly FormFloorMiss[];
@@ -374,17 +391,17 @@ export interface RedactionReport {
 }
 
 export interface RedactOptions {
-  readonly redactEin?: boolean;
   readonly ocrMode?: OcrMode;
   readonly enableNer?: boolean;
-  readonly checkInk?: boolean;
   readonly verifyOutputPixels?: boolean;
   readonly manualBoxes?: readonly RedactionSpan[];
+  readonly onProgress?: (stage: 'extract' | 'detect' | 'burn' | 'audit', detail: string) => void;
 }
 
 /** Sealed 3-way discriminated union result across core, worker, and CLI. */
 export interface VerifiedRedactResult {
   readonly verdict: 'verified';
+  readonly privacy: PrivacyClear;
   readonly pdf: Uint8Array;
   readonly auditedText: string;
   readonly audited: AuditedDocument;
@@ -409,6 +426,7 @@ export interface PrivacyUncertainReviewResult {
 export interface FidelityReviewResult {
   readonly verdict: 'review';
   readonly privacyUncertain: false;
+  readonly privacy: PrivacyClear;
   readonly reasons: readonly AssuranceReason[];
   readonly previewPdf: Uint8Array;
   readonly pdfBytes: Uint8Array;
@@ -433,6 +451,26 @@ export type RedactResult =
   | PrivacyUncertainReviewResult
   | FidelityReviewResult
   | BlockedRedactResult;
+
+/** Strict release projection where `withheld` carries NO byte or preview fields at all. */
+export type Release =
+  | {
+      readonly verdict: 'verified';
+      readonly privacy: PrivacyClear;
+      readonly pdf: Uint8Array;
+      readonly auditedText: string;
+      readonly audited: AuditedDocument;
+    }
+  | {
+      readonly verdict: 'review';
+      readonly privacy: PrivacyClear;
+      readonly misses: readonly AssuranceReason[];
+      readonly preview: Uint8Array;
+    }
+  | {
+      readonly verdict: 'withheld';
+      readonly reasons: readonly [AssuranceReason, ...AssuranceReason[]];
+    };
 
 export interface RenderedPageImage {
   readonly width: number;

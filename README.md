@@ -8,17 +8,17 @@ Local PDF PII redaction for U.S. tax documents (W-2, 1099-B/DIV/INT/NEC/MISC/R/S
    - **Browser Worker (`@tach-tax/redact/worker`):** Runs inside a `connect-src 'none'` Web Worker using preloaded, SHA-256-verified ArrayBuffers for OCR, ONNX Runtime Web WASM, NER weights, and optional PDF.js WASM image decoders (`openjpeg.wasm`, `jbig2.wasm`, `qcms_bg.wasm`) with zero `fetch()` calls.
    - **Node CLI (`tach-redact`) & Node API (`@tach-tax/redact/cli`):** Sets `ORT_DISABLE_TELEMETRY=1` on the main thread prior to loading optional `onnxruntime-node` so ONNX Runtime telemetry stays off, verifies SHA-256 digests of local OCR and NER assets, and performs zero runtime CDN downloads. When running inside Node `worker_threads` with NER or Paddle enabled, set `ORT_DISABLE_TELEMETRY=1` in the parent process environment before spawning the worker (otherwise NER fails closed to unavailable rather than loading `onnxruntime-node`).
 2. **Three-layer PII detection (including filled AcroForm fields & annotations):**
-   - **Layer 1 (Deterministic patterns):** SSN (dashed, dotted, space/comb-split, label-anchored 9-digit, IRS 9-digit comb widgets), ITIN, masked SSN (`XXX-XX-1234`, `***-**-1234`, `###-##-1234`), label-anchored DOB (`MM/DD/YYYY`, `YYYY-MM-DD`, `Month DD, YYYY`, `DD Month YYYY`), anchored account/checking/savings/customer/ABA routing numbers, valid IBANs, label-anchored driver's license / passport / state ID numbers, email, phone, and opt-in EIN.
+   - **Layer 1 (Deterministic patterns):** SSN (dashed, dotted, space/comb-split, label-anchored 9-digit, IRS 9-digit comb widgets), ITIN, masked SSN (`XXX-XX-1234`, `***-**-1234`, `###-##-1234`), label-anchored DOB (`MM/DD/YYYY`, `YYYY-MM-DD`, `Month DD, YYYY`, `DD Month YYYY`), anchored account/checking/savings/customer/ABA routing numbers, valid IBANs, label-anchored driver's license / passport / state ID numbers, email, phone, and EIN (unconditionally redacted in v0.5.0).
    - **Layer 2 (2D box-anchor spatial engine):** Form-aware IRS box anchors (including taxpayer, spouse, and dependent roles), AcroForm widget field & appearance extraction, inline key-value extraction, rotated text normalization (`0°/90°/180°/270°`), header/footer repetition, and document-wide propagation.
    - **Layer 3 (Optional local ONNX NER):** Plugs into Apache-2.0 `Mozilla/smart-pii-redactor-v1-onnx` (`model_q4.onnx`, SHA-256 verified) on non-tabular blocks for `PERSON` and `STREET_ADDRESS`, paired with a verified financial-institution allowlist and legal-entity suffix guard.
-3. **Tax-figure protection:** Dollar amounts, share counts, percentages, non-DOB trade dates, U.S. state codes (in state/address context), IRS form titles and tax years, W-2 Box 12/14 codes, Form 8949 codes, valid CUSIPs/ISINs, and employer/payer names and EINs (by default) are protected from automated removal during detection, output-pixel re-burn, and overlapping-bar merging. Rebuilt text-layer preservation is audited per page alongside a threshold-based visual check flagging the union of painted bars covering `>= 20%` of an expected protected token's area; any protected-token conflict, drop, or flagged occlusion downgrades assurance to `review`.
+3. **Tax-figure protection:** Dollar amounts, share counts, percentages, non-DOB trade dates, U.S. state codes (in state/address context), IRS form titles and tax years, W-2 Box 12/14 codes, Form 8949 codes, valid CUSIPs/ISINs, and corporate employer/payer names are protected from automated removal during detection, output-pixel re-burn, and overlapping-bar merging. Rebuilt text-layer preservation is audited per page alongside a threshold-based visual check flagging the union of painted bars covering `>= 20%` of an expected protected token's area; any protected-token conflict, drop, or flagged occlusion downgrades assurance to `review`.
 4. **Raster burn + rebuilt clean text layer:** Each page is rendered via `pdfjs-dist` (with local `wasmUrl` in Node and preloaded SHA-256-verified WASM decoders in Browser for CCITT G4 / JBIG2 / JPEG2000 scans; missing decoders on JPX/JBIG2 pages fail closed with `IMAGE_DECODE_FAILED`), redacted with solid black masks (categories remain in the report and synthetic text placeholders), and written into a brand-new `pdf-lib` PDF with no original content streams, XMP `/Metadata`, AcroForm fields, annotations, or `CreationDate`/`ModDate` timestamps (`Producer` is set to `tach-redact`). Render-mode-3/7 (`Tr=3`), zero-opacity (`ca=0`), and later opaque image or white-out rectangle occluded tokens are filtered per word token before rebuilding the text layer or `--text-out`.
 5. **Offline local OCR & post-burn pixel verification:** The CLI defaults to PP-OCRv6 Tiny (Paddle) for scanned, hybrid and vector-outlined pages and for checking the pixels of the rebuilt PDF. PP-OCRv6 Small and Tesseract remain available explicitly.
 6. **Fail-closed assurance & output withholding:** Re-reads the rebuilt PDF text layer and Flate-decoded content streams via an independent output witness (zero detector/zoning/exemption imports), checks per-page and stacked same-page form identifier floors for standard IRS forms (including Form 1040 taxpayer/spouse/dependent rows), verifies bar opacity on re-encoded pages, and enforces a default-`ambiguous` same-row classifier (`value | identifier | structural | ambiguous`). W-2, 1099-B, 1099-DIV, 1099-INT, 1099-NEC, 1040 and RSU statements require a street address mask in addition to name and TIN masks to qualify as verified. Unlabelled all-digit CUSIPs, bare digits, ambiguous layouts, and degraded OCR reads route honestly to `review`. `blocked` jobs and `privacyUncertain: true` `review` jobs withhold shareable output files/bytes across core, browser worker, and CLI.
 
 ## Honest Scope & Limits
 
-- **Supported identifiers:** SSN, ITIN, masked SSN, names (taxpayer, spouse, dependent, recipient, preparer), street addresses & ZIP+4 suffixes, label-anchored DOB, label-anchored account/routing/checking/savings/customer numbers, label-anchored driver's license / passport / state ID numbers, emails, phone numbers, common 1D / USPS IMb / 2D barcodes (QR, and horizontal/vertical ISO/IEC 15438 PDF417 detected via start/stop bar patterns across 144, 288, and 300 DPI scans) on digital and scanned pages, and opt-in EINs.
+- **Supported identifiers:** SSN, ITIN, masked SSN, names (taxpayer, spouse, dependent, recipient, preparer), street addresses & ZIP+4 suffixes, label-anchored DOB, label-anchored account/routing/checking/savings/customer numbers, label-anchored driver's license / passport / state ID numbers, emails, phone numbers, common 1D / USPS IMb / 2D barcodes (QR, and horizontal/vertical ISO/IEC 15438 PDF417 detected via start/stop bar patterns across 144, 288, and 300 DPI scans) on digital and scanned pages, and all EINs unconditionally.
 - **Not reliably covered automatically:** Unlabeled arbitrary ID numbers, handwritten notes or signatures, low-resolution/heavily degraded scans, very small/low-resolution/heavily degraded or non-standard barcodes (e.g., Aztec/MaxiCode/DataBar, ultra-compact PDF417 below ~0.4–0.5 pt typical minimum module width depending on scan resolution, or damaged PDF417 missing intact start/stop guards), and unusual or densely customized multi-form layouts that diverge from standard IRS form structure.
 - **Inspect every redacted page before sharing.** Even when all automated checks pass (`verified` / `CHECKS PASSED`), visual inspection remains essential.
 
@@ -34,40 +34,35 @@ npm install -g @tach-tax/redact @napi-rs/canvas onnxruntime-node
 tach-redact setup
 tach-redact setup --check
 
-# 3. Redact a PDF (deterministic + 2D spatial + OCR; --no-ner produces review -> pass --accept-review for exit 0)
-tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf --no-ner --accept-review
+# 3. Redact a PDF locally (deterministic + 2D spatial + NER + OCR verification; writes output only when verified)
+tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf
 
 # Or run directly via npx
-npx -p @napi-rs/canvas -p onnxruntime-node -p @tach-tax/redact tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf --no-ner --accept-review
+npx -p @napi-rs/canvas -p onnxruntime-node -p @tach-tax/redact tach-redact ./W2_2025.pdf --out ./W2_2025.redacted.pdf
 
 # Redact a folder of tax PDFs (defaults to privacy-safe names: redacted-1.pdf, redacted-2.pdf, ...)
-tach-redact ~/taxes-raw/ --out ~/taxes-redacted/ --text-out ~/taxes-text/ --no-ner --accept-review
+tach-redact ~/taxes-raw/ --out ~/taxes-redacted/ --text-out ~/taxes-text/
 
 # Emit a JSON summary (neutral file IDs like file-1, counts, normalized boxes, assurance; zero raw PII)
-tach-redact ./1099B.pdf --out ./1099B.redacted.pdf --report-json --no-ner --accept-review
+tach-redact ./1099B.pdf --out ./1099B.redacted.pdf --report-json
+# Note: --no-ner marks privacyUncertain: true and ALWAYS withholds output files even with --accept-review.
 ```
 
-### Prepare figures locally
+### Export redacted PDFs and audited layout locally
 
 ```bash
-tach-redact prepare ./forms --out-json ./figures.json
-tach-redact prepare ./forms --approve > figures.json
 tach-redact form.pdf --out clean.pdf --layout-json layout.json --text-stdout
 ```
 
-Tach Redact reviews a PDF or folder in order. It prints neutral labels, available tax years, forms, amounts and page numbers to stderr. In a terminal, answer `y` once to release the batch. Without a terminal, JSON is withheld with exit code 3 unless you pass `--approve`. Use `--out-json` for an atomic file outside the input folder. Omit it for stdout. Only `--include-filenames` puts source basenames in the bundle.
+`--out` is written **only** when the verdict is `verified`. On fidelity-only `review` (`privacyUncertain: false`), `--out` is never written; pass a separate `--preview-out <path>` for local non-verified inspection. For verified documents, `--layout-json` writes surviving words, lines and tables and `--text-stdout` prints surviving lines. Companion files (`--text-out`, `--layout-json`) are published before the PDF, which is published last as the commit marker.
 
-Verified documents can contribute W-2 boxes 1 and 2, 1099-INT box 1, 1099-DIV boxes 1a and 1b, and 1099-NEC box 1. Each value preserves printed digits and points to a one-based page, page-local token IDs and bounds in top-left PDF points. Missing or ambiguous fields are omitted. Unrecognized pages contribute monetary figures only. Review and blocked entries contain only a label and status, even after approval. Approved batches exit 1 if any file was blocked, 3 if any still need review, otherwise 0.
-
-For local inspection, `--layout-json` writes surviving words, lines and tables. `--text-stdout` prints the surviving lines. Both require `verified` and are withheld on `review` and `blocked`. Companion files (`--text-out`, `--layout-json`) are published before the PDF, which is published last as the commit marker. Inspect these sensitive outputs before sharing.
-
-Optionally pass `--layout-provider "/absolute/path/to/program --option"` to `prepare` or `--layout-json`. Use only a trusted, isolated local program. It runs with your system permissions. Each invocation receives one JSON line with `pageIndex`, `width`, `height` and `survivingBoxes` (IDs and rectangles only). Return one JSON array of tables on one line, each with `bounds` and `cells` containing `row`, `column` and `bounds`. Rectangles use `{x,y,w,h}`. Tach Redact rebuilds text from verified words and keeps tables out of approved JSON. Invalid responses, responses over 1 MiB and runs exceeding 30 seconds fail closed.
+Optionally pass `--layout-provider "/absolute/path/to/program --option"` to `--layout-json`. Use only a trusted, isolated local program. It runs with your system permissions. Each invocation receives one JSON line with `pageIndex`, `width`, `height` and `survivingBoxes` (IDs and rectangles only). Return one JSON array of tables on one line, each with `bounds` and `cells` containing `row`, `column` and `bounds`. Rectangles use `{x,y,w,h}`. Tach Redact rebuilds text from verified words and keeps tables out of approved JSON. Invalid responses, responses over 1 MiB and runs exceeding 30 seconds fail closed.
 
 ### Choosing an OCR engine
 
-The CLI uses `--ocr-engine paddle --variant tiny` for both redaction and `prepare`. Only `setup` downloads files. It verifies each detector, recognizer and configuration against a pinned SHA-256 digest before installing it. Setup and processing accept the same `--cache-dir <dir>` (default `$XDG_CACHE_HOME/tach-redact/ppocrv6`, normally `~/.cache/tach-redact/ppocrv6`).
+The CLI uses `--ocr-engine paddle --variant tiny` for local OCR and post-burn pixel verification. Only `setup` downloads files. It verifies each detector, recognizer and configuration against a pinned SHA-256 digest before installing it. Setup and processing accept the same `--cache-dir <dir>` (default `$XDG_CACHE_HOME/tach-redact/ppocrv6`, normally `~/.cache/tach-redact/ppocrv6`).
 
-If a page needs OCR and the selected Paddle files are missing, the CLI stops with exit code 2. Run `tach-redact setup` or explicitly choose Tesseract with local language data. The CLI never switches engines automatically. Native PDFs that need no input OCR still produce output without a model download. Skipping post-burn pixel verification gives `PIXEL_VERIFY_SKIPPED` and requires review (exit 3, or 0 with `--accept-review`). Input OCR policy and post-burn verification remain independent. Both passes use the selected engine and may share recognition errors.
+If a page needs OCR and the selected Paddle files are missing, the CLI stops with exit code 2. Run `tach-redact setup` or explicitly choose Tesseract with local language data. The CLI never switches engines automatically. Native PDFs that need no input OCR still produce output without a model download. Skipping post-burn pixel verification gives `PIXEL_VERIFY_SKIPPED` (`privacyUncertain: true`) and withholds all outputs with exit code 3 even when `--accept-review` is passed. Input OCR policy and post-burn verification remain independent. Both passes use the selected engine and may share recognition errors.
 
 ```bash
 # Use Small instead of Tiny
@@ -102,7 +97,7 @@ Redaction never downloads models. Install `onnxruntime-node` and place verified 
 | `--report-json` | Emit JSON summary to stdout (neutral `file-N` / `output-N.pdf` IDs, counts, normalized boxes, OCR & assurance status) |
 | `--include-filenames` | Include original input/output filenames in `--report-json` and stdout (omitted by default to avoid echoing PII filenames) |
 | `--text-out <path>` | Write line-preserving redacted plain text file or directory |
-| `--redact-ein` | Also redact employer/payer EINs (kept visible by default so forms stay distinguishable) |
+| `--preview-out <path>` | Write a separate local-only preview PDF on fidelity-only review (never `--out`) |
 | `--no-ner` | Disable optional local ONNX NER layer (adds `NER_DISABLED` review reason) |
 | `--model-dir <dir>` | Path to local SHA-256-verified `Mozilla/smart-pii-redactor-v1-onnx` directory (or `TACH_REDACT_MODEL_DIR`) |
 | `--ocr-engine <engine>` | `paddle` (default) or `tesseract` |
@@ -111,7 +106,7 @@ Redaction never downloads models. Install `onnxruntime-node` and place verified 
 | `--ocr-data <path>` | Tesseract only. Path to local SHA-256-verified `eng.traineddata` (or `.gz`) (or `TACH_REDACT_OCR_DATA`) |
 | `--ocr <auto\|always\|never>` | Local input OCR policy for scanned pages (default: `auto`; does not disable post-burn pixel verification) |
 | `--no-pixel-verify` | Skip post-burn output pixel OCR verification (adds `PIXEL_VERIFY_SKIPPED` review reason) |
-| `--accept-review` | Exit `0` (instead of `3`) when assurance level is `review` (never grants file release on `privacyUncertain: true` review) |
+| `--accept-review` | Exit `0` (instead of `3`) on fidelity-only `review` (`privacyUncertain: true` review still exits `3` and withholds files) |
 | `--keep-filenames` | Preserve relative input paths in directory mode instead of privacy-safe `redacted-N.pdf` names |
 | `--force` | Allow overwriting a pre-existing PDF, text or JSON file (refused by default) |
 | `-h, --help` | Show CLI usage and exit `0` |
@@ -120,10 +115,10 @@ Redaction never downloads models. Install `onnxruntime-node` and place verified 
 
 | Exit Code | Meaning | Output Written by Default |
 | --- | --- | --- |
-| `0` | `verified` (all checks including NER and post-burn pixel verification passed), or `review` with `--accept-review` | Yes for `verified` (or fidelity-only `review` preview); withheld on `privacyUncertain: true` review |
+| `0` | `verified` (all checks including NER and post-burn pixel verification passed), or fidelity-only `review` with `--accept-review` (`privacyUncertain: true` review always exits `3`) | `--out` written **only** for `verified`; withheld on all `review` outcomes (use `--preview-out` for fidelity-only previews) |
 | `1` | `blocked` (audit leak, residual pixel finding, unscanned image-only page, image decode failure, or visual bar failure) or fatal runtime error | No |
 | `2` | Invalid arguments, setup failure or missing/corrupt required Paddle assets | No output for the affected file |
-| `3` | `review` required (missing NER, skipped pixel verification, ambiguous tokens, zero redactions, unmet per-page form floor, unread regions, etc.) | Withheld when `privacyUncertain: true`; local non-verified preview PDF only when `privacyUncertain: false` |
+| `3` | `review` required (missing NER, skipped pixel verification, ambiguous tokens, zero redactions, unmet per-page form floor, unread regions, etc.) | `--out` always withheld; separate `--preview-out` written only when `privacyUncertain: false` |
 
 ## Programmatic Usage
 
@@ -138,16 +133,16 @@ Verified in-process results include an `audited` handle (`result.verdict === 've
 
 ### Copy redacted text in the browser
 
-`formatAuditedText` groups surviving lines and figures under one-based page headings. It accepts only the in-process audited handle. For a shorter figures summary, use the existing preparation helper with a neutral label. Inspect the text before pasting it into a chat.
+`formatAuditedText` groups surviving lines and figures under one-based page headings. It accepts only the in-process audited handle. Use `buildAgentExport(result, { includeText: true })` to produce a frozen allowlisted handoff artifact strictly from a `verified` result.
 
 The browser worker sends `auditedText` and `pdfBytes` on `result` (`verdict: 'verified'`) messages only. Fidelity-only `review` (`privacyUncertain: false`) carries `previewPdfBytes` without `auditedText`; `privacyUncertain: true` `review` and `blocked` messages carry reasons and report only (zero PDF bytes, text, or previews).
 
 ```ts
-import { formatAuditedText, formatAuditedFiguresText, prepareAuditedDocument } from '@tach-tax/redact/browser';
+import { buildAgentExport, formatAuditedText } from '@tach-tax/redact/browser';
 
 if (result.audited) {
   const text = formatAuditedText(result.audited);
-  const figures = formatAuditedFiguresText(await prepareAuditedDocument(result.audited, 'doc-1'));
+  const handoff = buildAgentExport(result, { includeText: true });
 }
 ```
 
@@ -166,13 +161,13 @@ const result = await redactPdfBufferNode(inputBytes, {
   ocrMode: 'auto',
 });
 
-if (result.report.assurance.level !== 'blocked') {
-  writeFileSync('sample-w2.redacted.pdf', result.pdfBytes);
+if (result.verdict === 'verified') {
+  writeFileSync('sample-w2.redacted.pdf', result.pdf);
 }
 console.log(result.report.assurance.level, result.report.countsByCategory);
 
 // Or invoke the CLI runner programmatically:
-const exitCode = await runCli(['sample-w2.pdf', '--out', 'out.pdf', '--no-ner', '--accept-review']);
+const exitCode = await runCli(['sample-w2.pdf', '--out', 'out.pdf']);
 ```
 
 ### Runtime-Neutral Core Example
